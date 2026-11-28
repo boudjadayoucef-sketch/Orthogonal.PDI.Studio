@@ -1,7 +1,6 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { doc, setDoc } from 'firebase/firestore';
-import { db } from '../../../../lib/firebase';
+import { mergeWorkspaceProjectInSupabase } from '../../../../lib/supabaseData';
 import {
   Briefcase, Edit3, Shield, CheckCircle, Download, FileText, Upload, Trash2,
   Calendar, Layers, MapPin, Building, Globe, Info, Clock, AlertTriangle,
@@ -930,7 +929,7 @@ export function IdentityTab({
                       }
 
                       try {
-                        await setDoc(doc(db, "projects", selectedProject.id), updatePayload, { merge: true });
+                        await mergeWorkspaceProjectInSupabase(selectedProject.id, updatePayload);
                       } catch (err) {
                         console.error("Error updating contract field:", err);
                       }
@@ -1024,10 +1023,10 @@ export function IdentityTab({
                                             const updatedLots = (selectedProject.lots || []).map(l => 
                                               l.id === lot.id ? { ...l, pkStart: val } : l
                                             );
-                                            setDoc(doc(db, "projects", selectedProject.id), { 
+                                            void mergeWorkspaceProjectInSupabase(selectedProject.id, {
                                               lots: updatedLots,
                                               updatedAt: new Date().toISOString()
-                                            }, { merge: true });
+                                            });
                                           }}
                                           className="w-24 bg-white border border-slate-200 rounded px-2 py-1 font-bold text-slate-800 font-mono text-[11px] outline-none"
                                         />
@@ -1043,10 +1042,10 @@ export function IdentityTab({
                                             const updatedLots = (selectedProject.lots || []).map(l => 
                                               l.id === lot.id ? { ...l, pkEnd: val } : l
                                             );
-                                            setDoc(doc(db, "projects", selectedProject.id), { 
+                                            void mergeWorkspaceProjectInSupabase(selectedProject.id, {
                                               lots: updatedLots,
                                               updatedAt: new Date().toISOString()
-                                            }, { merge: true });
+                                            });
                                           }}
                                           className="w-24 bg-white border border-slate-200 rounded px-2 py-1 font-bold text-slate-800 font-mono text-[11px] outline-none"
                                         />
@@ -1117,10 +1116,10 @@ export function IdentityTab({
                                                 const updatedLots = (selectedProject.lots || []).map(l => 
                                                   l.id === lot.id ? { ...l, postesAffectes: currentList } : l
                                                 );
-                                                setDoc(doc(db, "projects", selectedProject.id), { 
+                                                void mergeWorkspaceProjectInSupabase(selectedProject.id, {
                                                   lots: updatedLots,
                                                   updatedAt: new Date().toISOString()
-                                                }, { merge: true });
+                                                });
                                                 
                                                 e.target.value = "";
                                               }}
@@ -1161,10 +1160,10 @@ export function IdentityTab({
                                                       const updatedLots = (selectedProject.lots || []).map(l => 
                                                         l.id === lot.id ? { ...l, postesAffectes: currentList } : l
                                                       );
-                                                      setDoc(doc(db, "projects", selectedProject.id), { 
+                                                      void mergeWorkspaceProjectInSupabase(selectedProject.id, {
                                                         lots: updatedLots,
                                                         updatedAt: new Date().toISOString()
-                                                      }, { merge: true });
+                                                      });
                                                       e.currentTarget.value = "";
                                                     }
                                                   }
@@ -1197,10 +1196,10 @@ export function IdentityTab({
                                                         const updatedLots = (selectedProject.lots || []).map(l => 
                                                           l.id === lot.id ? { ...l, postesAffectes: updatedList } : l
                                                         );
-                                                        setDoc(doc(db, "projects", selectedProject.id), { 
+                                                        void mergeWorkspaceProjectInSupabase(selectedProject.id, {
                                                           lots: updatedLots,
                                                           updatedAt: new Date().toISOString()
-                                                        }, { merge: true });
+                                                        });
                                                       }}
                                                       className="text-red-500 hover:text-red-700 font-extrabold text-[11px] ml-1.5 focus:outline-none"
                                                     >

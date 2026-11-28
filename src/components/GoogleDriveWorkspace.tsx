@@ -13,7 +13,7 @@ import {
   Lock,
   ArrowRight
 } from 'lucide-react';
-import { googleSignIn, logoutGoogle, initAuth, getAccessToken } from '../lib/googleAuth.ts';
+import { googleSignIn, logoutGoogle, initAuth, getAccessToken, type GoogleDriveUser } from '../lib/googleAuth.ts';
 import { 
   listDriveFiles, 
   createDriveFolder, 
@@ -23,7 +23,6 @@ import {
   downloadDriveFileContent, 
   GoogleDriveFile 
 } from '../lib/googleDriveApi.ts';
-import { User } from 'firebase/auth';
 import { projectsApi } from '../lib/pdiApiClient.ts';
 
 interface GoogleDriveWorkspaceProps {
@@ -35,7 +34,7 @@ export const GoogleDriveWorkspace: React.FC<GoogleDriveWorkspaceProps> = ({
   onLoadProjectToEditor,
   currentIsoState
 }) => {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<GoogleDriveUser | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [files, setFiles] = useState<GoogleDriveFile[]>([]);

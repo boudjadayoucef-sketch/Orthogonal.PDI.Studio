@@ -13,7 +13,8 @@
  *   and never displaying a false success state.
  */
 
-import { auth, type PdiAccountType, type PdiSubscriptionPlan } from "../../lib/firebase.ts";
+import type { PdiAccountType, PdiSubscriptionPlan } from "../../types/pdiAuthTypes.ts";
+import { getSupabaseBrowserClient, isSupabaseBrowserConfigured } from "../../lib/supabase.ts";
 import type { PdiPaymentProvider } from "../../pdi/payment/pdiPaymentGateway.ts";
 import { isValidInternalOrderIdFormat } from "../webhooks/pendingOrderRepository.ts";
 import type { AuthoritativePendingOrder } from "../webhooks/webhookTypes.ts";
@@ -88,16 +89,42 @@ export interface InitiatedOrderCheckoutResult {
 export interface PendingOrderClientDeps {
   apiEndpoint?: string;
   getIdToken?: () => Promise<string | null>;
+  getSupabaseAccessToken?: () => Promise<string | null>;
   fetchImpl?: typeof fetch;
   onLaunchPaddleCheckout?: (payload: PaddleCheckoutLaunchPayload) => Promise<void> | void;
 }
 
-async function resolveDefaultIdToken(): Promise<string | null> {
-  const currentUser = auth?.currentUser;
-  if (!currentUser || typeof currentUser.getIdToken !== "function") {
+/**
+ * MIG-06 :
+ * Récupère exclusivement le `access_token` JWT de la session Supabase active.
+ * Zéro fallback vers Firebase Auth.
+ */
+export async function resolveDefaultOrderBearerToken(
+  deps: Pick<PendingOrderClientDeps, "getSupabaseAccessToken"> = {}
+): Promise<string | null> {
+  if (typeof deps.getSupabaseAccessToken === "function") {
+    const injectedToken = await deps.getSupabaseAccessToken();
+    if (typeof injectedToken === "string" && injectedToken.trim().length > 0) {
+      return injectedToken.trim();
+    }
     return null;
   }
-  return currentUser.getIdToken();
+
+  if (!isSupabaseBrowserConfigured()) {
+    return null;
+  }
+
+  try {
+    const supabaseClient = getSupabaseBrowserClient();
+    const { data, error } = await supabaseClient.auth.getSession();
+    const accessToken = data?.session?.access_token;
+    if (!error && typeof accessToken === "string" && accessToken.trim().length > 0) {
+      return accessToken.trim();
+    }
+  } catch {
+    // Fail-closed
+  }
+  return null;
 }
 
 /**
@@ -108,7 +135,12 @@ export async function createAuthoritativePendingOrder(
   request: CreateOrderClientRequest,
   deps: PendingOrderClientDeps = {}
 ): Promise<AuthoritativePendingOrder> {
-  const getIdToken = deps.getIdToken ?? resolveDefaultIdToken;
+  const getIdToken =
+    deps.getIdToken ??
+    (() =>
+      resolveDefaultOrderBearerToken({
+        getSupabaseAccessToken: deps.getSupabaseAccessToken,
+      }));
   const fetchFn = deps.fetchImpl ?? globalThis.fetch;
   const endpoint = deps.apiEndpoint ?? "/api/payments/orders";
 
@@ -119,7 +151,7 @@ export async function createAuthoritativePendingOrder(
   const token = await getIdToken();
   if (!token || typeof token !== "string" || token.trim().length === 0) {
     throw new Error(
-      "Authentification Firebase requise : impossible de créer une commande sans jeton ID vérifié."
+      "Authentification requise : aucune session active (jeton Bearer Supabase manquant) pour créer une commande."
     );
   }
 

@@ -1,7 +1,6 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { doc, setDoc } from 'firebase/firestore';
-import { db } from '../../../../lib/firebase';
+import { mergeWorkspaceProjectInSupabase } from '../../../../lib/supabaseData';
 import {
   FileCheck, Edit3, X, Save, AlertTriangle, Layers, CheckCircle, Clock,
   Calendar, FileText, Check, Shield, Info, MapPin, RefreshCw, Briefcase
@@ -42,7 +41,7 @@ export function ExpertiseTab({
           [field]: value
         }
       };
-      await setDoc(doc(db, 'projects', selectedProject.id), { contrats: updated }, { merge: true });
+      await mergeWorkspaceProjectInSupabase(selectedProject.id, { contrats: updated });
     } catch (e) {
       console.error(e);
     }

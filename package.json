@@ -5,16 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "build:vercel-api": "esbuild src/server/vercelHandler.ts --bundle --minify --platform=node --format=cjs --target=node20 --alias:firebase-admin/app=./src/server/vercelFirebaseStub.ts --alias:firebase-admin/auth=./src/server/vercelFirebaseStub.ts --alias:@google-cloud/firestore=./src/server/vercelFirebaseStub.ts --alias:pg-native=./src/server/vercelFirebaseStub.ts --outfile=api/_vercelHandler.cjs",
+    "build:vercel-api": "esbuild src/server/vercelHandler.ts --bundle --minify --platform=node --format=cjs --target=node20 --alias:pg-native=./src/server/pgNativeStub.ts --outfile=api/_vercelHandler.cjs",
     "build": "npm run build:vercel-api && vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "lint": "tsc --noEmit",
-    "test": "vitest run --exclude='**/firestoreRulesEmulator.spec.ts'",
-    "test:watch": "vitest",
-    "test:rules": "firebase emulators:exec --project demo-orthogonal-rules-pdi --only firestore \"npx vitest run src/security/tests/firestoreRulesEmulator.spec.ts\""
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
-    "@google-cloud/firestore": "8.7.1",
     "@google/genai": "^2.4.0",
     "@microsoft/clarity": "^1.0.2",
     "@sanity/client": "^8.6.1",
@@ -29,8 +27,6 @@
     "drizzle-kit": "^0.31.10",
     "drizzle-orm": "^0.45.2",
     "express": "^4.21.2",
-    "firebase": "^12.15.0",
-    "firebase-admin": "^14.3.0",
     "html2canvas": "^1.4.1",
     "jspdf": "^4.2.1",
     "jszip": "^3.10.1",
@@ -47,7 +43,6 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.17",
-    "@firebase/rules-unit-testing": "^5.0.2",
     "@types/express": "^4.17.21",
     "@types/jszip": "^3.4.0",
     "@types/leaflet": "^1.9.21",
@@ -56,7 +51,6 @@
     "@types/react-dom": "^19.2.3",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
-    "firebase-tools": "^15.36.0",
     "tailwindcss": "^4.1.14",
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",

@@ -11,6 +11,7 @@
  */
 
 import type { Request, Response } from "express";
+import { classifyServerDatabaseError } from "../../server/supabaseRepositories.js";
 import { authenticatePaddleWebhookRequest } from "../webhookAuth.js";
 import type { PaymentWebhookProcessor } from "./paymentWebhookProcessor.js";
 
@@ -21,6 +22,7 @@ export interface RawBodyWebhookRequest extends Request {
 export interface PaddleWebhookHandlerDeps {
   processor: PaymentWebhookProcessor;
   getPaddleSecret?: () => string | undefined;
+  assertDatabaseReady?: () => void;
 }
 
 export function createPaddleWebhookHandler(deps: PaddleWebhookHandlerDeps) {
@@ -51,9 +53,22 @@ export function createPaddleWebhookHandler(deps: PaddleWebhookHandlerDeps) {
           ? req.body
           : JSON.parse(authResult.rawBody!);
 
+      if (typeof deps.assertDatabaseReady === "function") {
+        deps.assertDatabaseReady();
+      }
+
       const result = await deps.processor.processVerifiedPaddleEvent(payload);
       return res.status(result.statusCode).json(result.body);
     } catch (err: any) {
+      const dbErr = classifyServerDatabaseError(err);
+      if (dbErr) {
+        console.error("[Webhook Paddle Supabase Database Error]:", dbErr.code);
+        return res.status(dbErr.httpStatus).json({
+          error: dbErr.message,
+          code: dbErr.code
+        });
+      }
+
       console.error("[Webhook Paddle Error]:", err?.message || err);
       return res.status(500).json({
         error: "Internal webhook processing error",

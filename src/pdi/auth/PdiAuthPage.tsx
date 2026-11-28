@@ -159,7 +159,7 @@ export const PDI_OFFERS = [
       "Vision IA Sketch-to-ISO (50 esquisses)",
       "Nomenclature BOM & repérage soudures W00x",
       "Export DXF / DWG / PDF haute définition",
-      "Empreinte bancaire obligatoire (0 prélèvement immédiat)"
+      "Aucune saisie de carte bancaire dans l'application (Activation par licence vérifiée)"
     ]
   },
   {
@@ -336,15 +336,12 @@ export default function PdiAuthPage({
   const [regPlan, setRegPlan] = useState("trial");
   const [regActivationKey, setRegActivationKey] = useState("");
 
-  // Payment method and card coordinates state (Mandatory even for trial)
-  const [dzPaymentMethod, setDzPaymentMethod] = useState<"cib_edahabia" | "baridimob">("cib_edahabia");
-  const [cardNumber, setCardNumber] = useState("");
-  const [cardExpiry, setCardExpiry] = useState("");
-  const [cardCvv, setCardCvv] = useState("");
-  const [cardHolder, setCardHolder] = useState("");
-  const [baridiMobPhone, setBaridiMobPhone] = useState("");
-  const [baridiMobRip, setBaridiMobRip] = useState("");
-  const [intlPostalCode, setIntlPostalCode] = useState("");
+  // LOT P0-05 : Zéro collecte de données bancaires brutes (PAN, CVV/CVC, expiration, titulaire, RIP).
+  // Seule l'indication de disponibilité d'un checkout hébergé externe ou l'activation par clé officielle est utilisée.
+  const hostedCheckoutAvailable = useMemo(() => {
+    const envMeta = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    return Boolean(envMeta?.VITE_HOSTED_CHECKOUT_ENABLED === "true");
+  }, []);
 
   // Modals state for legal, tech references and payment policies
   const [activeInfoModal, setActiveInfoModal] = useState<ModalType>(null);
@@ -357,6 +354,7 @@ export default function PdiAuthPage({
 
   // Activation form state
   const [actEmail, setActEmail] = useState("");
+  const [actPassword, setActPassword] = useState("");
   const [actKey, setActKey] = useState("");
 
   // Reset password request state
@@ -393,13 +391,12 @@ export default function PdiAuthPage({
     }
   }, [passwordRecoveryMode]);
 
-  // MIG-04-AUTH-01-FIX-02 & MIG-05-FIX-01 : Charger le module Firebase uniquement de façon
-  // paresseuse lorsque l'onglet d'inscription est effectivement ouvert (0 import statique au boot).
+  // MIG-06 : Charger la liste des pays autorisés depuis l'API Supabase publique (zéro Firebase)
   useEffect(() => {
     if (tab !== "register") return;
     let cancelled = false;
-    void import("../../lib/firebase")
-      .then(({ getCountryRestrictionsFromFirebase }) => getCountryRestrictionsFromFirebase())
+    void import("../../lib/supabaseData")
+      .then(({ fetchPublicCountryRestrictions }) => fetchPublicCountryRestrictions())
       .then((res) => {
         if (!cancelled && isMountedRef.current && res && res.length > 0) {
           setAllCountries(res);
@@ -462,6 +459,10 @@ export default function PdiAuthPage({
       }, 600);
     } catch (err: any) {
       if (!isMountedRef.current) return;
+      if (err?.code === "auth/pending-activation") {
+        setActEmail(loginEmail.trim());
+        setActPassword(loginPassword);
+      }
       setErrorMsg(err?.message || "Erreur de connexion Supabase. Vérifiez vos identifiants.");
     } finally {
       isSubmittingRef.current = false;
@@ -482,62 +483,9 @@ export default function PdiAuthPage({
       return;
     }
 
-    if (regPassword.length < 6) {
-      setErrorMsg("Le mot de passe doit contenir au minimum 6 caractères.");
+    if (regPassword.length < 8) {
+      setErrorMsg("Le mot de passe doit contenir au minimum 8 caractères.");
       return;
-    }
-
-    // MANDATORY PAYMENT / CIB VALIDATION (Even for 30-day Free Trial)
-    const isAlgeria = selectedCountry.code === "DZ";
-    if (isAlgeria) {
-      if (dzPaymentMethod === "cib_edahabia") {
-        const cleanCard = cardNumber.replace(/\s+/g, "");
-        if (cleanCard.length < 15) {
-          setErrorMsg("⚠️ Coordonnées CIB / Edahabia obligatoires : Veuillez renseigner un numéro de carte valide (16 chiffres), même pour l'essai gratuit de 30 jours (0,00 DZD débité).");
-          return;
-        }
-        if (!cardExpiry || cardExpiry.trim().length < 4) {
-          setErrorMsg("⚠️ Date d'expiration de la carte CIB / Edahabia manquante (format MM/AA).");
-          return;
-        }
-        if (!cardCvv || cardCvv.trim().length < 3) {
-          setErrorMsg("⚠️ Code CVV / CVC de sécurité (3 chiffres au dos de la carte) manquant.");
-          return;
-        }
-        if (!cardHolder || cardHolder.trim().length < 3) {
-          setErrorMsg("⚠️ Nom et Prénom du titulaire de la carte CIB / Edahabia requis.");
-          return;
-        }
-      } else {
-        // BaridiMob verification
-        if (!baridiMobPhone || baridiMobPhone.trim().length < 9) {
-          setErrorMsg("⚠️ Numéro de téléphone BaridiMob valide requis pour l'empreinte de sécurité.");
-          return;
-        }
-        if (!baridiMobRip || baridiMobRip.trim().length < 10) {
-          setErrorMsg("⚠️ Numéro de compte / RIP BaridiMob (20 chiffres) obligatoire.");
-          return;
-        }
-      }
-    } else {
-      // International Paddle Card verification
-      const cleanCard = cardNumber.replace(/\s+/g, "");
-      if (cleanCard.length < 15) {
-        setErrorMsg("⚠️ Coordonnées bancaires obligatoires : Veuillez renseigner une carte de crédit valide (Visa / MasterCard / Amex), même pour l'essai de 30 jours (0,00 € débité).");
-        return;
-      }
-      if (!cardExpiry || cardExpiry.trim().length < 4) {
-        setErrorMsg("⚠️ Date d'expiration de la carte manquante (format MM/AA).");
-        return;
-      }
-      if (!cardCvv || cardCvv.trim().length < 3) {
-        setErrorMsg("⚠️ Code CVC / CVV manquant (3 chiffres au dos de votre carte).");
-        return;
-      }
-      if (!cardHolder || cardHolder.trim().length < 3) {
-        setErrorMsg("⚠️ Nom complet du porteur de la carte bancaire requis.");
-        return;
-      }
     }
 
     const finalCity = (regCity === "Autre ville..." || !regCity) ? (customCity.trim() || "Non spécifiée") : regCity;
@@ -547,8 +495,8 @@ export default function PdiAuthPage({
     setLoading(true);
 
     try {
-      const { auth, registerWithEmailAndPasswordSecure } = await import("../../lib/firebase");
-      const profile = await registerWithEmailAndPasswordSecure({
+      const { registerAccountWithSupabase } = await import("../../lib/supabaseData");
+      const profile = await registerAccountWithSupabase({
         email: regEmail,
         password: regPassword,
         name: regName,
@@ -562,22 +510,14 @@ export default function PdiAuthPage({
 
       if (!isMountedRef.current) return;
 
-      if (profile.status === "active" && isCoherentAuthorizedLoginResult({ profile, isSuperAdmin: false }, auth.currentUser)) {
-        setSuccessMsg(`Compte créé et activé avec succès ! Bienvenue ${profile.name}. Formule : ${regPlan.toUpperCase()}.`);
-        transitionTimerRef.current = setTimeout(() => {
-          transitionTimerRef.current = null;
-          if (!isMountedRef.current) return;
-          if (!isCoherentAuthorizedLoginResult({ profile, isSuperAdmin: false }, auth.currentUser)) {
-            setErrorMsg("Session interrompue avant l'ouverture de l'espace de travail.");
-            return;
-          }
-          onSuccess(profile, false);
-        }, 600);
-      } else {
-        setSuccessMsg(`Compte enregistré pour ${profile.name} (${selectedCountry.name}) ! Empreinte bancaire pré-autorisée avec succès. En attente de validation finale.`);
-        setActEmail(profile.email || regEmail);
-        setTab("activation");
-      }
+      // LOT P0-02 : La confirmation email est obligatoire avant tout accès ou activation.
+      // Même si une clé valide a été fournie, on exige la confirmation de l'email.
+      setSuccessMsg(
+        `Compte enregistré sur Supabase pour ${profile.name} (${selectedCountry.name}) ! Un email de confirmation vous a été envoyé. Confirmez votre adresse email puis activez votre licence.`
+      );
+      setActEmail(profile.email || regEmail);
+      setActPassword(regPassword);
+      setTab("activation");
     } catch (err: any) {
       if (!isMountedRef.current) return;
       setErrorMsg(err.message || "Erreur lors de la création du compte.");
@@ -599,23 +539,31 @@ export default function PdiAuthPage({
     setLoading(true);
 
     try {
-      const { auth, activateAccountWithLicenseKey } = await import("../../lib/firebase");
-      const profile = await activateAccountWithLicenseKey(actEmail, actKey);
+      const { activateLicenseKeyWithSupabase } = await import("../../lib/supabaseData");
+      const profile = await activateLicenseKeyWithSupabase(actKey, {
+        email: actEmail,
+        password: actPassword,
+      });
       if (!isMountedRef.current) return;
-      if (!isCoherentAuthorizedLoginResult({ profile, isSuperAdmin: false }, auth.currentUser)) {
+      if (profile.status !== "active") {
         throw new Error(
-          "Activation non confirmée : le profil n'est pas en statut actif ou la session ne correspond pas."
+          "Activation non confirmée : le profil n'est pas en statut actif."
         );
       }
       setSuccessMsg(`Félicitations ! Votre compte a été activé avec la formule ${profile.accountType.toUpperCase()}.`);
       transitionTimerRef.current = setTimeout(() => {
         transitionTimerRef.current = null;
         if (!isMountedRef.current) return;
-        if (!isCoherentAuthorizedLoginResult({ profile, isSuperAdmin: false }, auth.currentUser)) {
-          setErrorMsg("Session interrompue avant l'ouverture de l'espace de travail.");
-          return;
-        }
-        onSuccess(profile, false);
+        onSuccess(profile, false, {
+          provider: "supabase",
+          emailVerified: true,
+          authUser: {
+            uid: profile.uid,
+            email: profile.email,
+            emailVerified: true,
+            provider: "supabase",
+          },
+        });
       }, 700);
     } catch (err: any) {
       if (!isMountedRef.current) return;
@@ -1645,237 +1593,115 @@ export default function PdiAuthPage({
               })()}
             </div>
 
-            {/* MANDATORY PAYMENT / CIB / BARIDIMOB SECTION */}
-            <div style={{
-              background: selectedCountry.code === "DZ"
-                ? "linear-gradient(180deg, rgba(6, 78, 59, 0.18), rgba(15, 23, 42, 0.9))"
-                : "linear-gradient(180deg, rgba(30, 58, 138, 0.18), rgba(15, 23, 42, 0.9))",
-              border: `1.5px solid ${selectedCountry.code === "DZ" ? "rgba(16, 185, 129, 0.45)" : "rgba(56, 189, 248, 0.45)"}`,
-              borderRadius: 16,
-              padding: 16,
-              marginBottom: 16
-            }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            {/* LOT P0-05 : AUCUNE COLLECTE DE DONNÉES BANCAIRES BRUTES (PCI-DSS STRICT) */}
+            <div
+              data-testid="pdi-pci-hosted-payment-notice"
+              style={{
+                background:
+                  selectedCountry.code === "DZ"
+                    ? "linear-gradient(180deg, rgba(6, 78, 59, 0.18), rgba(15, 23, 42, 0.9))"
+                    : "linear-gradient(180deg, rgba(30, 58, 138, 0.18), rgba(15, 23, 42, 0.9))",
+                border: `1.5px solid ${
+                  selectedCountry.code === "DZ"
+                    ? "rgba(16, 185, 129, 0.45)"
+                    : "rgba(56, 189, 248, 0.45)"
+                }`,
+                borderRadius: 16,
+                padding: 16,
+                marginBottom: 16,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  marginBottom: 10,
+                }}
+              >
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontSize: 18 }}>{selectedCountry.code === "DZ" ? "🇩🇿" : "💳"}</span>
+                  <span style={{ fontSize: 18 }}>
+                    {selectedCountry.code === "DZ" ? "🇩🇿" : "🛡️"}
+                  </span>
                   <div>
-                    <div style={{ fontSize: 12, fontWeight: 900, color: "#FFF", textTransform: "uppercase", letterSpacing: "0.04em" }}>
-                      {selectedCountry.code === "DZ" ? "Empreinte Bancaire Algérie (CIB / BaridiMob)" : "Coordonnées Bancaires (Paddle Merchant)"}
+                    <div
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 900,
+                        color: "#FFF",
+                        textTransform: "uppercase",
+                        letterSpacing: "0.04em",
+                      }}
+                    >
+                      {selectedCountry.code === "DZ"
+                        ? "Mode d'Activation Algérie (Slick-Pay / Licence Officielle)"
+                        : "Mode d'Activation International (Paddle / Licence Officielle)"}
                     </div>
-                    <div style={{ fontSize: 10, color: selectedCountry.code === "DZ" ? "#34D399" : "#38BDF8", fontWeight: 700 }}>
-                      🔒 Obligatoire pour validation d'accès (0 {selectedCountry.code === "DZ" ? "DZD" : "€"} débité pour l'essai 30 jours)
+                    <div
+                      style={{
+                        fontSize: 10,
+                        color: selectedCountry.code === "DZ" ? "#34D399" : "#38BDF8",
+                        fontWeight: 700,
+                      }}
+                    >
+                      🔒 Protection PCI-DSS : Aucune donnée bancaire (PAN, CVV, RIP) n'est collectée dans ce formulaire
                     </div>
                   </div>
                 </div>
-                <span style={{
-                  background: "rgba(245, 158, 11, 0.15)",
-                  border: "1px solid rgba(245, 158, 11, 0.3)",
-                  color: "#FCD34D",
-                  fontSize: 10,
-                  fontWeight: 800,
-                  padding: "2px 8px",
-                  borderRadius: 6
-                }}>
-                  PCI-DSS Sécurisé
+                <span
+                  style={{
+                    background: "rgba(16, 185, 129, 0.15)",
+                    border: "1px solid rgba(16, 185, 129, 0.35)",
+                    color: "#6EE7B7",
+                    fontSize: 10,
+                    fontWeight: 800,
+                    padding: "2px 8px",
+                    borderRadius: 6,
+                  }}
+                >
+                  Zéro PAN / CVV
                 </span>
               </div>
 
-              {/* ALGERIA: SLICK-PAY & BARIDIMOB TOGGLE */}
-              {selectedCountry.code === "DZ" ? (
-                <div>
-                  {/* Selector CIB vs BaridiMob */}
-                  <div style={{
-                    display: "grid",
-                    gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)",
-                    gap: 6,
-                    background: "#090E17",
-                    padding: 4,
+              {!hostedCheckoutAvailable ? (
+                <div
+                  data-testid="pdi-hosted-payment-unavailable"
+                  style={{
+                    background: "rgba(15, 23, 42, 0.85)",
+                    border: "1px solid rgba(148, 163, 184, 0.25)",
                     borderRadius: 10,
-                    marginBottom: 12,
-                    width: "100%"
-                  }}>
-                    <button
-                      type="button"
-                      onClick={() => setDzPaymentMethod("cib_edahabia")}
-                      style={{
-                        border: 0,
-                        background: dzPaymentMethod === "cib_edahabia" ? "linear-gradient(135deg, #059669, #10B981)" : "transparent",
-                        color: dzPaymentMethod === "cib_edahabia" ? "#FFF" : "#94A3B8",
-                        fontWeight: 800,
-                        fontSize: 11,
-                        padding: "8px 6px",
-                        borderRadius: 8,
-                        cursor: "pointer"
-                      }}
-                    >
-                      💳 Carte CIB / Edahabia
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDzPaymentMethod("baridimob")}
-                      style={{
-                        border: 0,
-                        background: dzPaymentMethod === "baridimob" ? "linear-gradient(135deg, #059669, #10B981)" : "transparent",
-                        color: dzPaymentMethod === "baridimob" ? "#FFF" : "#94A3B8",
-                        fontWeight: 800,
-                        fontSize: 11,
-                        padding: "8px 6px",
-                        borderRadius: 8,
-                        cursor: "pointer"
-                      }}
-                    >
-                      📱 Virement BaridiMob RIP
-                    </button>
+                    padding: "10px 12px",
+                    fontSize: 11,
+                    color: "#CBD5E1",
+                    lineHeight: 1.45,
+                  }}
+                >
+                  <div style={{ fontWeight: 800, color: "#FCD34D", marginBottom: 4 }}>
+                    ℹ️ Paiement en ligne hébergé non activé sur cet environnement
                   </div>
-
-                  {dzPaymentMethod === "cib_edahabia" ? (
-                    <div>
-                      <div className="pdi-form-group">
-                        <label>Numéro de carte CIB / Edahabia (16 chiffres)</label>
-                        <input
-                          type="text"
-                          required
-                          maxLength={19}
-                          placeholder="6280 XXXX XXXX XXXX"
-                          value={cardNumber}
-                          onChange={(e) => setCardNumber(e.target.value)}
-                          style={{ letterSpacing: "0.08em", fontFamily: "monospace" }}
-                        />
-                      </div>
-
-                      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr)", gap: 8, width: "100%" }}>
-                        <div className="pdi-form-group">
-                          <label>Titulaire carte</label>
-                          <input
-                            type="text"
-                            required
-                            placeholder="Nom &amp; Prénom"
-                            value={cardHolder}
-                            onChange={(e) => setCardHolder(e.target.value)}
-                          />
-                        </div>
-                        <div className="pdi-form-group">
-                          <label>Expiration</label>
-                          <input
-                            type="text"
-                            required
-                            maxLength={5}
-                            placeholder="MM/AA"
-                            value={cardExpiry}
-                            onChange={(e) => setCardExpiry(e.target.value)}
-                            style={{ textAlign: "center" }}
-                          />
-                        </div>
-                        <div className="pdi-form-group">
-                          <label>CVV (3 chiffres)</label>
-                          <input
-                            type="password"
-                            required
-                            maxLength={3}
-                            placeholder="•••"
-                            value={cardCvv}
-                            onChange={(e) => setCardCvv(e.target.value)}
-                            style={{ textAlign: "center" }}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <div>
-                      <div className="pdi-form-group">
-                        <label>N° Téléphone BaridiMob émetteur</label>
-                        <input
-                          type="tel"
-                          required
-                          placeholder="0550 XX XX XX / 0660 XX XX XX"
-                          value={baridiMobPhone}
-                          onChange={(e) => setBaridiMobPhone(e.target.value)}
-                        />
-                      </div>
-                      <div className="pdi-form-group">
-                        <label>RIP BaridiMob (20 chiffres CCP)</label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="0079999900XXXXXXXXXX"
-                          value={baridiMobRip}
-                          onChange={(e) => setBaridiMobRip(e.target.value)}
-                          style={{ letterSpacing: "0.05em", fontFamily: "monospace" }}
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  <div style={{ fontSize: 10, color: "#94A3B8", marginTop: 6, lineHeight: 1.4 }}>
-                    🏛️ Passerelle de paiement agréée <strong style={{ color: "#34D399" }}>Slick-Pay Algérie</strong> (GIE Monétique &amp; SATIM). Vos données de paiement sont strictement chiffrées selon les standards bancaires algériens.
+                  <div>
+                    Votre compte sera créé en statut{" "}
+                    <code style={{ color: "#38BDF8" }}>pending_activation</code>. Après
+                    confirmation de votre adresse email, vous pourrez débloquer votre accès à
+                    l'aide d'une clé de licence officielle délivrée par l'administration
+                    ORTHOGONAL - ENG.
                   </div>
                 </div>
               ) : (
-                /* INTERNATIONAL: PADDLE MERCHANT CARD CHECKOUT */
-                <div>
-                  <div className="pdi-form-group">
-                    <label>Numéro de carte bancaire (Visa, MasterCard, Amex)</label>
-                    <input
-                      type="text"
-                      required
-                      maxLength={19}
-                      placeholder="4000 1234 5678 9010"
-                      value={cardNumber}
-                      onChange={(e) => setCardNumber(e.target.value)}
-                      style={{ letterSpacing: "0.08em", fontFamily: "monospace" }}
-                    />
-                  </div>
-
-                  <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr)", gap: 8, width: "100%" }}>
-                    <div className="pdi-form-group">
-                      <label>Nom sur la carte</label>
-                      <input
-                        type="text"
-                        required
-                        placeholder="Ex: John Dupont"
-                        value={cardHolder}
-                        onChange={(e) => setCardHolder(e.target.value)}
-                      />
-                    </div>
-                    <div className="pdi-form-group">
-                      <label>Expiration</label>
-                      <input
-                        type="text"
-                        required
-                        maxLength={5}
-                        placeholder="MM/AA"
-                        value={cardExpiry}
-                        onChange={(e) => setCardExpiry(e.target.value)}
-                        style={{ textAlign: "center" }}
-                      />
-                    </div>
-                    <div className="pdi-form-group">
-                      <label>CVC / CVV</label>
-                      <input
-                        type="password"
-                        required
-                        maxLength={4}
-                        placeholder="•••"
-                        value={cardCvv}
-                        onChange={(e) => setCardCvv(e.target.value)}
-                        style={{ textAlign: "center" }}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="pdi-form-group">
-                    <label>Code Postal / ZIP</label>
-                    <input
-                      type="text"
-                      placeholder="Ex: 75008, 10001..."
-                      value={intlPostalCode}
-                      onChange={(e) => setIntlPostalCode(e.target.value)}
-                    />
-                  </div>
-
-                  <div style={{ fontSize: 10, color: "#94A3B8", marginTop: 6, lineHeight: 1.4 }}>
-                    🌐 Traité de manière sécurisée par <strong style={{ color: "#38BDF8" }}>Paddle.com</strong> (Merchant of Record). Chiffrement bancaire TLS 1.3 &amp; conformité TVA locale.
-                  </div>
+                <div
+                  data-testid="pdi-hosted-payment-ready"
+                  style={{
+                    background: "rgba(15, 23, 42, 0.85)",
+                    border: "1px solid rgba(56, 189, 248, 0.3)",
+                    borderRadius: 10,
+                    padding: "10px 12px",
+                    fontSize: 11,
+                    color: "#CBD5E1",
+                    lineHeight: 1.45,
+                  }}
+                >
+                  Le règlement s'effectue exclusivement via redirection ou widget hébergé externe
+                  certifié PCI-DSS après confirmation de votre compte Supabase.
                 </div>
               )}
             </div>
@@ -1894,7 +1720,7 @@ export default function PdiAuthPage({
             </div>
 
             <button type="submit" className="pdi-btn-submit" disabled={loading}>
-              {loading ? "Traitement et vérification..." : `Valider et Débloquer mon Compte (${regPlan === "trial" ? "Essai 30 Jours" : regPlan.toUpperCase()}) →`}
+              {loading ? "Traitement et vérification..." : `Valider et Créer mon Compte (${regPlan === "trial" ? "Essai 30 Jours" : regPlan.toUpperCase()}) →`}
             </button>
           </form>
         )}
@@ -1904,10 +1730,10 @@ export default function PdiAuthPage({
           <form onSubmit={handleActivationSubmit}>
             <div style={{ background: "rgba(14, 165, 233, 0.08)", border: "1px solid rgba(14, 165, 233, 0.25)", borderRadius: 12, padding: 12, marginBottom: 16 }}>
               <div style={{ fontWeight: 800, color: "#67E8F9", fontSize: 12, marginBottom: 4 }}>
-                🔑 Validation de Licence PD&amp;I
+                🔑 Validation de Licence PD&amp;I (Email Confirmé Requis)
               </div>
               <div style={{ fontSize: 11, color: "#94A3B8", lineHeight: 1.4 }}>
-                Saisissez la clé d'activation officielle générée par le Super Administrateur pour débloquer votre compte.
+                Après avoir confirmé votre adresse email via le lien reçu, saisissez vos identifiants et la clé d'activation officielle générée par le Super Administrateur pour activer votre compte.
               </div>
             </div>
 
@@ -1916,9 +1742,19 @@ export default function PdiAuthPage({
               <input
                 type="email"
                 required
-                placeholder="Votre adresse email enregistrée"
+                placeholder="Votre adresse email confirmée"
                 value={actEmail}
                 onChange={(e) => setActEmail(e.target.value)}
+              />
+            </div>
+
+            <div className="pdi-form-group">
+              <label>Mot de passe du compte</label>
+              <input
+                type="password"
+                placeholder="Votre mot de passe Supabase"
+                value={actPassword}
+                onChange={(e) => setActPassword(e.target.value)}
               />
             </div>
 

@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { doc, setDoc } from 'firebase/firestore';
-import { db } from '../../../lib/firebase';
+import { mergeWorkspaceProjectInSupabase } from '../../../lib/supabaseData';
 import { pdiAlert } from '../../../pdi/ui/PdiNotice';
 import {
   Sliders, Plus, Search, Filter, Printer, FileText, Download,
@@ -75,15 +74,14 @@ export function PlanDeChargeView({
     if (!editingConstraintsProjectId) return;
     setIsSavingConstraints(true);
     try {
-      const projectRef = doc(db, 'projects', editingConstraintsProjectId);
       const targetProj = projects.find(p => p.id === editingConstraintsProjectId);
-      await setDoc(projectRef, {
+      await mergeWorkspaceProjectInSupabase(editingConstraintsProjectId, {
         identity: {
           ...targetProj?.identity,
           contraintes: tempConstraintsText
         },
         updatedAt: new Date().toISOString()
-      }, { merge: true });
+      });
       setEditingConstraintsProjectId(null);
     } catch (err) {
       console.error('Error saving constraints quickly:', err);

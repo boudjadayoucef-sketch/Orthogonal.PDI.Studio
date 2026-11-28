@@ -30,8 +30,8 @@ export function PdiFeedbackModal({
 
     setSubmitting(true);
     try {
-      const { submitUserFeedback } = await import("../../lib/firebase");
-      await submitUserFeedback({
+      const { submitFeedbackToSupabase } = await import("../../lib/supabaseData");
+      await submitFeedbackToSupabase({
         userEmail: userEmail || "visiteur@pdi-vision.dz",
         userName: userName || "Utilisateur PD&I",
         category,
@@ -39,7 +39,7 @@ export function PdiFeedbackModal({
         title,
         message
       });
-      await pdiAlert("Merci pour votre retour d'expérience ! Il a bien été transmis et enregistré dans Firebase.");
+      await pdiAlert("Merci pour votre retour d'expérience ! Il a bien été transmis et enregistré sur Supabase.");
       setTitle("");
       setMessage("");
       setRating(5);

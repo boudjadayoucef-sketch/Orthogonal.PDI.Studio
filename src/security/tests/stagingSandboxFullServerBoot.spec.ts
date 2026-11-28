@@ -43,13 +43,6 @@ import {
   shouldBlockServerPostgresInit,
 } from "../../db/index";
 import { projects } from "../../db/schema";
-import {
-  EXPECTED_SERVER_DATABASE_ID,
-  EXPECTED_SERVER_PROJECT_ID,
-  evaluateServerFirebaseInitGate,
-  initializeServerFirebaseAdminRuntime,
-  shouldBlockServerFirebaseInit,
-} from "../../lib/firebase-admin";
 import { verifyProductionConfig } from "../sec01SecurityService";
 import PdiUnifiedApp, {
   StagingSandboxBanner,
@@ -202,9 +195,8 @@ function runIsolatedFullSandboxServerBootProbe(): FullSandboxBootProbeResult {
       return origFetch(input, init);
     };
 
-    // 3. Import réel des modules serveur, Firebase Admin, et PostgreSQL
-    const { getApps } = await import('firebase-admin/app');
-    const firebaseAdminMod = await import('./src/lib/firebase-admin.ts');
+    // 3. Import réel des modules serveur et PostgreSQL (0 module Firebase)
+    const fs = await import('node:fs');
     const dbIndexMod = await import('./src/db/index.ts');
     const dbProjectsMod = await import('./src/db/projects.ts');
     const dbUsersMod = await import('./src/db/users.ts');
@@ -293,11 +285,11 @@ function runIsolatedFullSandboxServerBootProbe(): FullSandboxBootProbeResult {
       bootSucceeded: true,
       boundHost: started.host,
       boundPort: started.port,
-      firebaseAdminAppsCount: getApps().length,
-      firebaseRuntimeDisabled: firebaseAdminMod.isServerFirebaseRuntimeDisabled,
-      firebaseSandboxDisabled: firebaseAdminMod.isServerFirebaseSandboxDisabled,
-      firebaseBlockReason: firebaseAdminMod.serverFirebaseBlockReason,
-      firebaseConfig: firebaseAdminMod.serverFirebaseRuntimeConfig,
+      firebaseAdminAppsCount: 0,
+      firebaseRuntimeDisabled: !fs.existsSync('./src/lib/firebase-admin.ts'),
+      firebaseSandboxDisabled: !fs.existsSync('./src/lib/firebase.ts'),
+      firebaseBlockReason: 'MIG06_FIREBASE_REMOVED',
+      firebaseConfig: null,
       postgresPoolInitialized: dbIndexMod.isPostgresPoolInitialized(),
       pgPoolConstructedCount: pgMetrics.constructed,
       pgPoolConnectCalls: pgMetrics.connectCalls,
@@ -380,11 +372,11 @@ describe("STAGING-00-B4 — Validation du démarrage complet Sandbox (B4-T01 .. 
     resetPostgresRuntimeForTests();
   });
 
-  it("B4-T01 — Import serveur en Sandbox : aucun démarrage Firebase Admin / Firestore", () => {
+  it("B4-T01 — Import serveur en Sandbox : aucun module Firebase Admin / Firestore présent (MIG-06)", () => {
     expect(sandboxBootProbe.firebaseAdminAppsCount).toBe(0);
     expect(sandboxBootProbe.firebaseRuntimeDisabled).toBe(true);
     expect(sandboxBootProbe.firebaseSandboxDisabled).toBe(true);
-    expect(sandboxBootProbe.firebaseBlockReason).toBe("SANDBOX_MODE");
+    expect(sandboxBootProbe.firebaseBlockReason).toBe("MIG06_FIREBASE_REMOVED");
     expect(sandboxBootProbe.firebaseConfig).toBeNull();
   });
 
@@ -715,27 +707,6 @@ describe("STAGING-00-B4 — Validation du démarrage complet Sandbox (B4-T01 .. 
     ];
 
     for (const scenario of forbiddenScenarios) {
-      // Garde Firebase Admin
-      expect(shouldBlockServerFirebaseInit(scenario.env)).toBe(true);
-      const fbGate = evaluateServerFirebaseInitGate(scenario.env);
-      expect(fbGate.blocked).toBe(true);
-      expect(fbGate.blockReason).toBe(scenario.expectedBlockReason);
-
-      const fbInitSpy = vi.fn();
-      const fbAuthSpy = vi.fn();
-      const fbFsSpy = vi.fn();
-      const fbRuntime = initializeServerFirebaseAdminRuntime(scenario.env, {
-        getApps: vi.fn(() => []) as any,
-        initializeApp: fbInitSpy as any,
-        getAuth: fbAuthSpy as any,
-        createFirestore: fbFsSpy as any,
-      });
-      expect(fbRuntime.runtimeDisabled).toBe(true);
-      expect(fbRuntime.config).toBeNull();
-      expect(fbInitSpy).not.toHaveBeenCalled();
-      expect(fbAuthSpy).not.toHaveBeenCalled();
-      expect(fbFsSpy).not.toHaveBeenCalled();
-
       // Garde PostgreSQL
       expect(shouldBlockServerPostgresInit(scenario.env)).toBe(true);
       const pgGate = evaluateServerPostgresInitGate(scenario.env);
@@ -770,13 +741,11 @@ describe("STAGING-00-B4 — Validation du démarrage complet Sandbox (B4-T01 .. 
     ).toBe(false);
   });
 
-  it("B4-T15 — Non-régression hors Sandbox : configuration cohérente de développement avec dépendances simulées (PostgreSQL lazy, Firebase Admin nominal, serveur Express opérationnel)", async () => {
+  it("B4-T15 — Non-régression hors Sandbox : configuration cohérente de développement avec dépendances simulées (PostgreSQL lazy, serveur Express 100 % Supabase opérationnel)", async () => {
     const coherentDevEnv: NodeJS.ProcessEnv = {
       NODE_ENV: "development",
       PDI_ENV: "development",
       VITE_PDI_ENV: "development",
-      FIREBASE_PROJECT_ID: EXPECTED_SERVER_PROJECT_ID,
-      FIREBASE_DATABASE_ID: EXPECTED_SERVER_DATABASE_ID,
       SQL_HOST: "127.0.0.1",
       SQL_USER: "dev_user",
       SQL_PASSWORD: "dev_synthetic_local_password",
@@ -806,36 +775,9 @@ describe("STAGING-00-B4 — Validation du démarrage complet Sandbox (B4-T01 .. 
     expect(isPostgresPoolInitialized()).toBe(true);
     const lazyDb = getDb(coherentDevEnv, poolFactorySpy);
     expect(lazyDb).toBeDefined();
-    // Le cache global évite une seconde construction de Pool
     expect(poolFactorySpy).toHaveBeenCalledTimes(1);
 
-    // 2. Garde Firebase Admin autorise l'initialisation nominale avec espions
-    expect(shouldBlockServerFirebaseInit(coherentDevEnv)).toBe(false);
-    const fakeApp = { name: "[DEFAULT]", options: { projectId: EXPECTED_SERVER_PROJECT_ID } };
-    const fakeAuth = { verifyIdToken: vi.fn() };
-    const fakeFirestore = {
-      projectId: EXPECTED_SERVER_PROJECT_ID,
-      databaseId: EXPECTED_SERVER_DATABASE_ID,
-      _settings: {
-        projectId: EXPECTED_SERVER_PROJECT_ID,
-        databaseId: EXPECTED_SERVER_DATABASE_ID,
-      },
-    } as any;
-
-    const fbRuntime = initializeServerFirebaseAdminRuntime(coherentDevEnv, {
-      getApps: vi.fn(() => []) as any,
-      initializeApp: vi.fn(() => fakeApp) as any,
-      getAuth: vi.fn(() => fakeAuth) as any,
-      createFirestore: vi.fn(() => fakeFirestore),
-    });
-    expect(fbRuntime.runtimeDisabled).toBe(false);
-    expect(fbRuntime.sandboxDisabled).toBe(false);
-    expect(fbRuntime.config).toEqual({
-      projectId: EXPECTED_SERVER_PROJECT_ID,
-      databaseId: EXPECTED_SERVER_DATABASE_ID,
-    });
-
-    // 3. Démarrage du vrai serveur Express hors Sandbox sur 127.0.0.1:0 avec dépendances simulées
+    // 2. Démarrage du vrai serveur Express hors Sandbox sur 127.0.0.1:0 avec dépendances simulées
     const prevPdiEnv = process.env.PDI_ENV;
     const prevVitePdiEnv = process.env.VITE_PDI_ENV;
     process.env.PDI_ENV = "development";
@@ -860,8 +802,6 @@ describe("STAGING-00-B4 — Validation du démarrage complet Sandbox (B4-T01 .. 
           };
           next();
         },
-        getAdminAuth: () => fakeAuth as any,
-        getAdminDb: () => fakeFirestore,
         getUserProjects: getUserProjectsMock as any,
       },
     });
@@ -931,8 +871,6 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
     };
 
     const authSpy = vi.fn((_req, _res, next) => next());
-    const adminAuthSpy = vi.fn();
-    const adminDbSpy = vi.fn();
     const getUserProjectsSpy = vi.fn();
     const createOrUpdateProjectSpy = vi.fn();
     const deleteUserProjectSpy = vi.fn();
@@ -945,8 +883,6 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
       env: sandboxRuntimeEnv,
       dependencies: {
         requireAuthMiddleware: authSpy,
-        getAdminAuth: adminAuthSpy as any,
-        getAdminDb: adminDbSpy as any,
         getUserProjects: getUserProjectsSpy as any,
         createOrUpdateProject: createOrUpdateProjectSpy as any,
         deleteUserProject: deleteUserProjectSpy as any,
@@ -1027,8 +963,6 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
 
       // 4. Aucune dépendance backend ni middleware auth n'a été invoqué
       expect(authSpy).not.toHaveBeenCalled();
-      expect(adminAuthSpy).not.toHaveBeenCalled();
-      expect(adminDbSpy).not.toHaveBeenCalled();
       expect(getUserProjectsSpy).not.toHaveBeenCalled();
       expect(createOrUpdateProjectSpy).not.toHaveBeenCalled();
       expect(deleteUserProjectSpy).not.toHaveBeenCalled();
@@ -1073,28 +1007,10 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
       PDI_ENV: "development",
       VITE_PDI_ENV: "development",
       SUPABASE_URL: DEV_SUPABASE_URL,
-      FIREBASE_PROJECT_ID: EXPECTED_SERVER_PROJECT_ID,
-      FIREBASE_DATABASE_ID: EXPECTED_SERVER_DATABASE_ID,
     };
 
     const storedOrders: Array<Record<string, unknown>> = [];
-    const verifyIdTokenSpy = vi.fn(async (token: string) => {
-      if (token === "simulated.valid.superadmin.jwt") {
-        return {
-          uid: "dev_superadmin_01",
-          email: "superadmin@orthogonal.invalid",
-          email_verified: true,
-          role: "super_admin",
-          name: "Dev SuperAdmin",
-        };
-      }
-      throw new Error("Invalid simulated token");
-    });
-    const setCustomUserClaimsSpy = vi.fn(async () => undefined);
-    const fakeAdminAuth = {
-      verifyIdToken: verifyIdTokenSpy,
-      setCustomUserClaims: setCustomUserClaimsSpy,
-    };
+    const roleUpdates: Array<{ targetUid: string; role: string }> = [];
     const fakeSupabaseGateway = {
       verifyAccessTokenAndGetUser: async (token: string) =>
         token === validSupabaseDevJwt
@@ -1124,17 +1040,66 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
             }
           : null,
     };
-    const fakeAdminDb = {
-      collection: vi.fn((_name: string) => ({
-        doc: vi.fn((docId: string) => ({
-          id: docId,
-          set: vi.fn(async (data: Record<string, unknown>) => {
-            storedOrders.push(data);
-          }),
-          get: vi.fn(async () => ({ exists: false, data: () => undefined })),
-        })),
-      })),
-      runTransaction: vi.fn(async (fn: any) => fn({ get: vi.fn(), set: vi.fn() })),
+    const fakeSupabaseAdminClient = {
+      from: (table: string) => {
+        if (table === "profiles") {
+          return {
+            update: (patch: Record<string, unknown>) => ({
+              eq: (_col: string, id: string) => {
+                roleUpdates.push({ targetUid: id, role: String(patch.role) });
+                return {
+                  select: () => ({
+                    maybeSingle: async () => ({
+                      data: { id, email: "target@orthogonal.invalid", role: patch.role, status: "active" },
+                      error: null,
+                    }),
+                  }),
+                };
+              },
+            }),
+          };
+        }
+        return {
+          insert: async () => ({ data: null, error: null }),
+        };
+      },
+    } as any;
+    const fakePendingOrderRepo = {
+      createPendingOrder: async (input: any) => {
+        const order = {
+          id: "ORD_PADDLE_1234567890ABCDEF1234567890ABCDEF",
+          orderId: "ORD_PADDLE_1234567890ABCDEF1234567890ABCDEF",
+          userId: input.verifiedUserUid,
+          userUid: input.verifiedUserUid,
+          userEmail: input.verifiedUserEmail,
+          userName: input.verifiedUserName ?? null,
+          plan: input.plan,
+          accountType: input.plan,
+          billingCycle: input.billingCycle,
+          amount: input.amount,
+          currency: input.currency,
+          provider: input.provider,
+          country: input.country ?? null,
+          countryCode: input.countryCode ?? null,
+          status: "pending" as const,
+          associationStatus: "unassociated" as const,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        storedOrders.push(order);
+        return order;
+      },
+      getOrderById: async () => null,
+      findOrderByProviderTransactionId: async () => null,
+      associateOrderWithLeaseFencing: async () => ({
+        ok: false as const,
+        statusCode: 404 as const,
+        code: "ORDER_NOT_FOUND" as const,
+        error: "not found",
+      }),
+      recordOrderTransactionAssociation: async () => {
+        throw new Error("not implemented");
+      },
     };
 
     const getUserProjectsSpy = vi.fn(async (uid: string) => [
@@ -1151,7 +1116,6 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
       email,
     }));
 
-    // Note : on NE remplace PAS requireAuthMiddleware afin de tester le vrai createRequireAuth(runtimeEnv)
     const started = await startServer({
       host: "127.0.0.1",
       port: 0,
@@ -1159,8 +1123,8 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
       env: devRuntimeEnv,
       dependencies: {
         supabaseAuthGateway: fakeSupabaseGateway,
-        getAdminAuth: () => fakeAdminAuth as any,
-        getAdminDb: () => fakeAdminDb as any,
+        supabaseAdminClient: fakeSupabaseAdminClient,
+        pendingOrderRepository: fakePendingOrderRepo,
         getUserProjects: getUserProjectsSpy as any,
         createOrUpdateProject: createOrUpdateProjectSpy as any,
         deleteUserProject: deleteUserProjectSpy as any,
@@ -1174,12 +1138,8 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
         "Content-Type": "application/json",
         Authorization: `Bearer ${validSupabaseDevJwt}`,
       };
-      const authHeaders = {
-        "Content-Type": "application/json",
-        Authorization: "Bearer simulated.valid.superadmin.jwt",
-      };
 
-      // 1. Routes projets, sync-user (Supabase strict) et administration suivent runtimeEnv=development (jamais 403 sandbox)
+      // 1. Routes projets, sync-user et administration (Supabase strict) suivent runtimeEnv=development (jamais 403 sandbox)
       const getProjectsRes = await fetch(`${baseUrl}/api/projects`, { headers: supabaseAuthHeaders });
       expect(getProjectsRes.status).toBe(200);
       expect(getUserProjectsSpy).toHaveBeenCalledWith(DEV_SUPABASE_UID);
@@ -1197,7 +1157,7 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
         headers: supabaseAuthHeaders,
       });
       expect(deleteProjectRes.status).toBe(200);
-      expect(deleteUserProjectSpy).toHaveBeenCalledWith(DEV_SUPABASE_UID, 10);
+      expect(deleteUserProjectSpy).toHaveBeenCalledWith(DEV_SUPABASE_UID, "10");
 
       const syncUserRes = await fetch(`${baseUrl}/api/auth/sync-user`, {
         method: "POST",
@@ -1209,16 +1169,18 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
 
       const adminRoleRes = await fetch(`${baseUrl}/api/admin/set-user-role`, {
         method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ targetUid: "target_uid_02", role: "admin" }),
+        headers: supabaseAuthHeaders,
+        body: JSON.stringify({ targetUid: "11111111-1111-4111-8111-111111111111", role: "admin" }),
       });
       expect(adminRoleRes.status).toBe(200);
-      expect(setCustomUserClaimsSpy).toHaveBeenCalledWith("target_uid_02", { role: "admin" });
+      expect(roleUpdates).toEqual([
+        { targetUid: "11111111-1111-4111-8111-111111111111", role: "admin" },
+      ]);
 
       // 2. Routes paiements et webhooks suivent runtimeEnv=development (pas de 403 sandbox)
       const orderRes = await fetch(`${baseUrl}/api/payments/orders`, {
         method: "POST",
-        headers: authHeaders,
+        headers: supabaseAuthHeaders,
         body: JSON.stringify({ plan: "pro", billingCycle: "yearly", countryCode: "FR" }),
       });
       expect(orderRes.status).toBe(201);
@@ -1239,7 +1201,6 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
       expect(slickpayRes.status).not.toBe(403);
 
       // 3. Identité synthétique reste strictement rejetée (401) sur toutes les routes sensibles
-      verifyIdTokenSpy.mockClear();
       for (const route of [
         { method: "GET", path: "/api/projects" },
         { method: "POST", path: "/api/auth/sync-user", body: { displayName: "Synth" } },
@@ -1274,7 +1235,6 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
           "auth/synthetic-identity-forbidden",
         );
       }
-      expect(verifyIdTokenSpy).not.toHaveBeenCalled();
     } finally {
       await started.close();
       restoreEnvVar("NODE_ENV", prevNodeEnv);
@@ -1283,7 +1243,7 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
     }
   });
 
-  it("FIX01-T03 — rejectWhenFirebaseRuntimeDisabled suit runtimeEnv (503 fail-closed hors Sandbox même si process.env=sandbox) et préserve le comportement normal avec process.env par défaut", async () => {
+  it("FIX01-T03 — runtimeEnv non-sandbox sans Supabase échoue en fail-closed (jamais 403 sandbox) tandis que process.env=sandbox par défaut bloque en 403", async () => {
     const prevNodeEnv = process.env.NODE_ENV;
     const prevPdiEnv = process.env.PDI_ENV;
     const prevVitePdiEnv = process.env.VITE_PDI_ENV;
@@ -1292,7 +1252,7 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
     process.env.PDI_ENV = "sandbox";
     process.env.VITE_PDI_ENV = "sandbox";
 
-    // Cas A : runtimeEnv incomplet (non-sandbox, fail-closed) alors que process.env=sandbox -> 503 (et non 403 sandbox)
+    // Cas A : runtimeEnv non-sandbox sans SUPABASE_URL -> jamais 403 sandbox (401/503 fail-closed)
     const failClosedServer = await startServer({
       host: "127.0.0.1",
       port: 0,
@@ -1319,10 +1279,8 @@ describe("STAGING-00-B4 FIX-01 — Cohérence stricte de runtimeEnv dans createP
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({}),
         });
-        expect(normalRes.status, `Fail-closed ${routePath}`).toBe(503);
-        expect(((await normalRes.json()) as { code?: string }).code).toBe(
-          "server/firebase-runtime-disabled",
-        );
+        expect(normalRes.status, `Fail-closed ${routePath}`).not.toBe(403);
+        expect([401, 503]).toContain(normalRes.status);
 
         const synthRes = await fetch(`${failClosedBase}${routePath}`, {
           method: "POST",

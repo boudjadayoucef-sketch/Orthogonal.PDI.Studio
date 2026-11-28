@@ -23,9 +23,6 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import type { FirebaseApp } from "firebase/app";
-import type { Firestore } from "firebase/firestore";
-import type { Auth } from "firebase/auth";
 
 import {
   PDI_RUNTIME_CONFIG_GLOBAL_KEY,
@@ -45,16 +42,6 @@ import {
   validateAllowedOrigins,
   verifyProductionConfig,
 } from "../sec01SecurityService";
-import {
-  CLIENT_FIREBASE_FAIL_CLOSED_CONFIG,
-  EXPECTED_FIREBASE_PROJECT_ID,
-  EXPECTED_FIRESTORE_DATABASE_ID,
-  SANDBOX_DISABLED_FIREBASE_CONFIG,
-  evaluateClientFirebaseInitGate,
-  initializeClientFirebaseRuntime,
-  resolveClientFirebaseConfig,
-  testConnection,
-} from "../../lib/firebase";
 import { createRequireAuth } from "../../middleware/auth";
 import {
   createPool,
@@ -328,26 +315,12 @@ describe("STAGING-00-B4 — FIX-ENV-02 : Séparation Sandbox / Livraison Cloud R
     expect(buildPublicBrowserRuntimeConfig(incompleteServerEnv)).toBeNull();
 
     // Côté client : si le bundle a été compilé avec VITE_PDI_ENV=production mais le serveur injecte sandbox -> bloqué fail-closed
-    const sdkSpy = {
-      getApps: vi.fn(() => []),
-      getApp: vi.fn(),
-      initializeApp: vi.fn(),
-      initializeFirestore: vi.fn(),
-      getAuth: vi.fn(),
-    };
-
-    const mismatchedClientRuntime = initializeClientFirebaseRuntime(
-      {
-        VITE_PDI_ENV: "production",
-        [PDI_RUNTIME_CONFIG_GLOBAL_KEY]: { pdiEnv: "sandbox" },
-      },
-      sdkSpy
-    );
-    expect(mismatchedClientRuntime.runtimeDisabled).toBe(true);
-    expect(mismatchedClientRuntime.blockReason).toBe("FRONTEND_SERVER_ENV_MISMATCH");
-    expect(sdkSpy.initializeApp).not.toHaveBeenCalled();
-    expect(sdkSpy.initializeFirestore).not.toHaveBeenCalled();
-    expect(sdkSpy.getAuth).not.toHaveBeenCalled();
+    const mismatchedClientResolution = resolvePdiEnvironmentMode({
+      VITE_PDI_ENV: "production",
+      [PDI_RUNTIME_CONFIG_GLOBAL_KEY]: { pdiEnv: "sandbox" },
+    });
+    expect(mismatchedClientResolution.isValid).toBe(false);
+    expect(mismatchedClientResolution.errorCode).toBe("FRONTEND_SERVER_ENV_MISMATCH");
 
     // Valeur invalide injectée dans __PDI_RUNTIME_CONFIG__ -> rejetée fail-closed
     const invalidInjectedRead = readInjectedBrowserRuntimeConfig({
@@ -356,154 +329,19 @@ describe("STAGING-00-B4 — FIX-ENV-02 : Séparation Sandbox / Livraison Cloud R
     expect(invalidInjectedRead.present).toBe(true);
     expect(invalidInjectedRead.isValid).toBe(false);
 
-    const invalidInjectedRuntime = initializeClientFirebaseRuntime(
-      {
-        [PDI_RUNTIME_CONFIG_GLOBAL_KEY]: { pdiEnv: "staging_invalid" },
-      },
-      sdkSpy
-    );
-    expect(invalidInjectedRuntime.runtimeDisabled).toBe(true);
-    expect(invalidInjectedRuntime.blockReason).toBe("AMBIGUOUS_PDI_ENV");
-    expect(sdkSpy.initializeApp).not.toHaveBeenCalled();
+    const invalidInjectedResolution = resolvePdiEnvironmentMode({
+      [PDI_RUNTIME_CONFIG_GLOBAL_KEY]: { pdiEnv: "staging_invalid" },
+    });
+    expect(invalidInjectedResolution.isValid).toBe(false);
+    expect(invalidInjectedResolution.errorCode).toBe("AMBIGUOUS_PDI_ENV");
   });
 
   // =========================================================================
-  // 5. Configuration runtime absente -> client Firebase fail-closed
+  // 5-7. Suppression complète Firebase (MIG-06) & injection runtime publique production/sandbox
   // =========================================================================
-  it("5. applique un coupe-circuit fail-closed dans firebase.ts lorsque la configuration runtime est absente (zéro bascule Production)", async () => {
-    const emptyRuntimeEnv: Record<string, unknown> = {};
-    const gate = evaluateClientFirebaseInitGate(emptyRuntimeEnv);
-    expect(gate.blocked).toBe(true);
-    expect(gate.runtimeDisabled).toBe(true);
-    expect(gate.sandboxDisabled).toBe(false);
-    expect(gate.blockReason).toBe("MISSING_RUNTIME_ENV");
-
-    expect(() => resolveClientFirebaseConfig(emptyRuntimeEnv)).toThrow(
-      /Fail-Closed Client.*MISSING_RUNTIME_ENV/i
-    );
-
-    const sdkSpy = {
-      getApps: vi.fn(() => []),
-      getApp: vi.fn(),
-      initializeApp: vi.fn(),
-      initializeFirestore: vi.fn(),
-      getAuth: vi.fn(),
-    };
-
-    const runtime = initializeClientFirebaseRuntime(emptyRuntimeEnv, sdkSpy);
-    expect(runtime.runtimeDisabled).toBe(true);
-    expect(runtime.sandboxDisabled).toBe(false);
-    expect(runtime.blockReason).toBe("MISSING_RUNTIME_ENV");
-    expect(runtime.activeConfig).toEqual(CLIENT_FIREBASE_FAIL_CLOSED_CONFIG);
-    expect(runtime.activeConfig.projectId).not.toBe(EXPECTED_FIREBASE_PROJECT_ID);
-    expect(sdkSpy.initializeApp).not.toHaveBeenCalled();
-    expect(sdkSpy.initializeFirestore).not.toHaveBeenCalled();
-    expect(sdkSpy.getAuth).not.toHaveBeenCalled();
-
-    // testConnection() ne doit jamais toucher Firestore en mode fail-closed
-    await expect(testConnection(emptyRuntimeEnv)).resolves.toBeUndefined();
-  });
-
-  // =========================================================================
-  // 6. Configuration runtime Sandbox -> zéro initialisation Firebase client
-  // =========================================================================
-  it("6. garantit zéro initialisation Firebase client en Sandbox via VITE_PDI_ENV ou via window.__PDI_RUNTIME_CONFIG__ (VITE_PDI_ENV absent au build)", () => {
-    const sdkSpy = {
-      getApps: vi.fn(() => []),
-      getApp: vi.fn(),
-      initializeApp: vi.fn(),
-      initializeFirestore: vi.fn(),
-      getAuth: vi.fn(),
-    };
-
-    // Cas 6A : configuration runtime injectée par le serveur dans index.html alors que VITE_PDI_ENV est absent du bundle
-    const injectedOnlySandboxRuntime = initializeClientFirebaseRuntime(
-      {
-        [PDI_RUNTIME_CONFIG_GLOBAL_KEY]: Object.freeze({ pdiEnv: "sandbox" }),
-      },
-      sdkSpy
-    );
-    expect(injectedOnlySandboxRuntime.sandboxDisabled).toBe(true);
-    expect(injectedOnlySandboxRuntime.runtimeDisabled).toBe(true);
-    expect(injectedOnlySandboxRuntime.blockReason).toBe("SANDBOX_MODE");
-    expect(injectedOnlySandboxRuntime.activeConfig).toEqual(SANDBOX_DISABLED_FIREBASE_CONFIG);
-
-    // Cas 6B : configuration explicite Sandbox cohérente
-    const explicitSandboxRuntime = initializeClientFirebaseRuntime(
-      {
-        NODE_ENV: "staging",
-        PDI_ENV: "sandbox",
-        VITE_PDI_ENV: "sandbox",
-      },
-      sdkSpy
-    );
-    expect(explicitSandboxRuntime.sandboxDisabled).toBe(true);
-    expect(explicitSandboxRuntime.runtimeDisabled).toBe(true);
-    expect(explicitSandboxRuntime.blockReason).toBe("SANDBOX_MODE");
-
-    expect(sdkSpy.initializeApp).not.toHaveBeenCalled();
-    expect(sdkSpy.initializeFirestore).not.toHaveBeenCalled();
-    expect(sdkSpy.getAuth).not.toHaveBeenCalled();
-  });
-
-  // =========================================================================
-  // 7. Configuration runtime production explicite -> fonctionnement normal préservé
-  // =========================================================================
-  it("7. préserve le fonctionnement normal de Firebase client lorsque la configuration runtime production est explicite", () => {
-    const fakeApp = {
-      name: "[DEFAULT]",
-      options: { projectId: EXPECTED_FIREBASE_PROJECT_ID },
-    } as unknown as FirebaseApp;
-    const fakeDb = { type: "firestore-prod" } as unknown as Firestore;
-    const fakeAuth = { name: "auth-prod" } as unknown as Auth;
-
-    const sdkSpy = {
-      getApps: vi.fn(() => []),
-      getApp: vi.fn(() => fakeApp),
-      initializeApp: vi.fn(() => fakeApp),
-      initializeFirestore: vi.fn(() => fakeDb),
-      getAuth: vi.fn(() => fakeAuth),
-    };
-
-    // Cas 7A : variables build/runtime production explicites
-    const prodRuntime = initializeClientFirebaseRuntime(
-      {
-        NODE_ENV: "production",
-        PDI_ENV: "production",
-        VITE_PDI_ENV: "production",
-      },
-      sdkSpy
-    );
-    expect(prodRuntime.sandboxDisabled).toBe(false);
-    expect(prodRuntime.runtimeDisabled).toBe(false);
-    expect(prodRuntime.blockReason).toBeNull();
-    expect(prodRuntime.activeConfig.projectId).toBe(EXPECTED_FIREBASE_PROJECT_ID);
-    expect(prodRuntime.activeConfig.firestoreDatabaseId).toBe(EXPECTED_FIRESTORE_DATABASE_ID);
-    expect(sdkSpy.initializeApp).toHaveBeenCalledTimes(1);
-    expect(sdkSpy.initializeFirestore).toHaveBeenCalledTimes(1);
-    expect(sdkSpy.getAuth).toHaveBeenCalledTimes(1);
-
-    // Cas 7B : configuration runtime production injectée par le serveur alors que VITE_PDI_ENV est absent au build
-    const sdkSpyInjected = {
-      getApps: vi.fn(() => []),
-      getApp: vi.fn(() => fakeApp),
-      initializeApp: vi.fn(() => fakeApp),
-      initializeFirestore: vi.fn(() => fakeDb),
-      getAuth: vi.fn(() => fakeAuth),
-    };
-    const injectedProdRuntime = initializeClientFirebaseRuntime(
-      {
-        [PDI_RUNTIME_CONFIG_GLOBAL_KEY]: Object.freeze({ pdiEnv: "production" }),
-      },
-      sdkSpyInjected
-    );
-    expect(injectedProdRuntime.sandboxDisabled).toBe(false);
-    expect(injectedProdRuntime.runtimeDisabled).toBe(false);
-    expect(injectedProdRuntime.blockReason).toBeNull();
-    expect(injectedProdRuntime.activeConfig.projectId).toBe(EXPECTED_FIREBASE_PROJECT_ID);
-    expect(sdkSpyInjected.initializeApp).toHaveBeenCalledTimes(1);
-    expect(sdkSpyInjected.initializeFirestore).toHaveBeenCalledTimes(1);
-    expect(sdkSpyInjected.getAuth).toHaveBeenCalledTimes(1);
+  it("5-7. vérifie l'absence totale de Firebase (client/serveur) et la sérialisation HTML runtime en production et sandbox", () => {
+    expect(fs.existsSync(path.resolve(process.cwd(), "src/lib/firebase.ts"))).toBe(false);
+    expect(fs.existsSync(path.resolve(process.cwd(), "src/lib/firebase-admin.ts"))).toBe(false);
 
     // Sérialisation HTML en production valide
     const prodConfig = buildPublicBrowserRuntimeConfig({
@@ -653,8 +491,10 @@ describe("STAGING-00-B4 — FIX-ENV-02 : Séparation Sandbox / Livraison Cloud R
         createOrUpdateProject: dbSpy,
         deleteUserProject: dbSpy,
         getOrCreateUser: dbSpy,
-        getAdminAuth: adminSpy,
-        getAdminDb: adminSpy,
+        supabaseAuthGateway: {
+          verifyAccessTokenAndGetUser: adminSpy,
+          findProfileByUserId: adminSpy,
+        } as any,
       },
     });
     startedServers.push(started);
@@ -715,10 +555,10 @@ describe("STAGING-00-B4 — FIX-ENV-02 : Séparation Sandbox / Livraison Cloud R
   // =========================================================================
   // 12. Identités synthétiques -> zéro authentification serveur accordée (401)
   // =========================================================================
-  it("12. rejette toute identité synthétique (jeton ou header) avec 401 auth/synthetic-identity-forbidden sans jamais appeler Firebase Admin", async () => {
-    const adminAuthSpy = vi.fn();
+  it("12. rejette toute identité synthétique (jeton ou header) avec 401 auth/synthetic-identity-forbidden sans jamais appeler le vérificateur Supabase", async () => {
+    const verifySupabaseSpy = vi.fn();
     const requireAuthStaging = createRequireAuth(CLOUD_RUN_STAGING_SANDBOX_ENV, {
-      getAdminAuth: adminAuthSpy,
+      verifySupabaseToken: verifySupabaseSpy,
     });
 
     const invokeMiddleware = async (headers: Record<string, string>) => {
@@ -754,20 +594,20 @@ describe("STAGING-00-B4 — FIX-ENV-02 : Séparation Sandbox / Livraison Cloud R
     expect((syntheticHeaderResult.body as any)?.code).toBe("auth/synthetic-identity-forbidden");
     expect(syntheticHeaderResult.nextCalled).toBe(false);
 
-    expect(adminAuthSpy).not.toHaveBeenCalled();
+    expect(verifySupabaseSpy).not.toHaveBeenCalled();
   });
 
   // =========================================================================
   // Preuve intégrale en sous-processus isolé Node/tsx avec la configuration cible Cloud Run
   // =========================================================================
-  it("démarre le serveur complet dans un processus Node isolé avec la configuration cible Cloud Run (NODE_ENV=staging, PDI_ENV=sandbox, VITE_PDI_ENV=sandbox, TRUST_PROXY=1, PDI_SERVE_STATIC_DIST=true) avec 0 Firebase Admin, 0 PostgreSQL, 0 Vite et injection HTML vérifiée", async () => {
+  it("démarre le serveur complet dans un processus Node isolé avec la configuration cible Cloud Run (NODE_ENV=staging, PDI_ENV=sandbox, VITE_PDI_ENV=sandbox, TRUST_PROXY=1, PDI_SERVE_STATIC_DIST=true) avec 0 Firebase, 0 PostgreSQL, 0 Vite et injection HTML vérifiée", async () => {
     const distDir = createTemporaryDistDir();
     tempDirs.push(distDir);
 
     const probeScript = `
+      import fs from "node:fs";
       import pg from "pg";
       import { startServer } from "./server.ts";
-      import { isServerFirebaseRuntimeDisabled } from "./src/lib/firebase-admin.ts";
       import { evaluateServerPostgresInitGate, isPostgresPoolInitialized } from "./src/db/index.ts";
 
       (async () => {
@@ -814,7 +654,7 @@ describe("STAGING-00-B4 — FIX-ENV-02 : Séparation Sandbox / Livraison Cloud R
         const projJson = await projRes.json();
 
         const report = {
-          firebaseAdminDisabled: isServerFirebaseRuntimeDisabled,
+          firebaseAdminDisabled: !fs.existsSync("./src/lib/firebase-admin.ts"),
           pgGate: evaluateServerPostgresInitGate(),
           pgPoolInitialized: isPostgresPoolInitialized(),
           pgPoolCalls,

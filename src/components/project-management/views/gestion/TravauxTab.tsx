@@ -1,7 +1,6 @@
 import React from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { doc, setDoc } from 'firebase/firestore';
-import { db, createNotification } from '../../../../lib/firebase';
+import { mergeWorkspaceProjectInSupabase, createSupabaseNotification } from '../../../../lib/supabaseData';
 import { pdiAlert } from '../../../../pdi/ui/PdiNotice';
 import {
   Activity, TrendingUp, Layers, CheckCircle, Clock, AlertTriangle,
@@ -100,7 +99,7 @@ export function TravauxTab({
           }
           return l;
         });
-        await setDoc(doc(db, 'projects', selectedProject.id), { lots: updatedLots }, { merge: true });
+        await mergeWorkspaceProjectInSupabase(selectedProject.id, { lots: updatedLots });
         return;
       }
       const currentContracts = selectedProject.contrats || {};
@@ -112,7 +111,7 @@ export function TravauxTab({
           [field]: value
         }
       };
-      await setDoc(doc(db, 'projects', selectedProject.id), { contrats: updated }, { merge: true });
+      await mergeWorkspaceProjectInSupabase(selectedProject.id, { contrats: updated });
     } catch (e) {
       console.error(e);
     }
@@ -600,18 +599,19 @@ export function TravauxTab({
 
                                     setProjects(prev => prev.map(p => p.id === selectedProject.id ? updatedProj : p));
 
-                                    await setDoc(doc(db, "projects", selectedProject.id), updatedProj);
+                                    await mergeWorkspaceProjectInSupabase(selectedProject.id, updatedProj as unknown as Record<string, unknown>);
 
-                                    await createNotification({
+                                    await createSupabaseNotification({
+                                      title: "Mise à jour avancement physique",
                                       projectId: selectedProject.id,
                                       projectName: selectedProject.name || "Ouvrage",
                                       message: `Avancement physique mis à jour : GC ${computed.avancementGC}%, Méca ${computed.avancementMeca}% ➔ Global ${computed.avancementPhysique}%`,
-                                      category: "update",
-                                      authorName: userProfile?.name || currentUser?.displayName || "Superviseur",
-                                      authorEmail: currentUser?.email || "",
-                                      authorRole: userProfile?.role || "Superviseur",
-                                      pole: selectedProject.identity?.pole || "",
-                                      region: selectedProject.identity?.region || ""
+                                      severity: "info",
+                                      author: userProfile?.name || currentUser?.displayName || "Superviseur",
+                                      metadata: {
+                                        pole: selectedProject.identity?.pole || "",
+                                        region: selectedProject.identity?.region || ""
+                                      }
                                     });
 
                                     setIsEditingTravauxProgress(false);
@@ -1065,8 +1065,7 @@ export function TravauxTab({
                                       disponibiliteMateriel: tempMateriel,
                                       updatedAt: new Date().toISOString()
                                     };
-                                    // Save to firestore
-                                    await setDoc(doc(db, "projects", selectedProject.id), updatedProj);
+                                    await mergeWorkspaceProjectInSupabase(selectedProject.id, updatedProj as unknown as Record<string, unknown>);
                                     setIsEditingMateriel(false);
                                   } catch (error) {
                                     console.error("Error saving material availability:", error);

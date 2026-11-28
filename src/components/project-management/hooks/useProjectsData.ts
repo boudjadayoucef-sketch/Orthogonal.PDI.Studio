@@ -1,6 +1,9 @@
 import { useState, useEffect, useMemo } from 'react';
-import { collection, onSnapshot, addDoc } from 'firebase/firestore';
-import { db, getPaginatedProfilesFromFirebase } from '../../../lib/firebase';
+import {
+  subscribeWorkspaceProjectsFromSupabase,
+  createWorkspaceProjectInSupabase,
+  fetchAccessibleProfilesFromSupabase,
+} from '../../../lib/supabaseData';
 import { Project } from '../types';
 import { POLES_ALGERIE, REGIONS_ALGERIE, WILAYAS_ALGERIE, SAMPLE_PROJECTS } from '../constants';
 
@@ -15,37 +18,35 @@ export function useProjectsData(initialSelectedProjectId?: string | null) {
   const userRole = userProfile?.role || 'Superviseur';
 
   const hasPrivilege = (key: string): boolean => {
-    if (userProfile?.role === 'Super Administrateur' || currentUser?.email === 'boudjada.youcef@gmail.com') return true;
+    if (userProfile?.role === 'Super Administrateur' || userProfile?.role === 'super_admin') return true;
     if (userProfile?.privileges && userProfile.privileges[key] !== undefined) {
       return !!userProfile.privileges[key];
     }
     return true;
   };
 
-  // Sync user profiles from Firestore (Paginated for 10K+ scale)
+  // Sync user profiles from Supabase (RLS-protected)
   useEffect(() => {
     let isMounted = true;
-    getPaginatedProfilesFromFirebase(100)
-      .then((res) => {
-        if (isMounted && res.items) {
-          setProfilesList(res.items);
+    fetchAccessibleProfilesFromSupabase(100)
+      .then((items) => {
+        if (isMounted && items) {
+          setProfilesList(items);
         }
       })
-      .catch((err) => console.warn('Paginated profiles fetch error:', err));
+      .catch((err) => console.warn('Supabase profiles fetch error:', err));
     return () => {
       isMounted = false;
     };
   }, []);
 
-  // Sync projects from Firestore
+  // Sync projects from Supabase PostgreSQL (RLS-protected)
   useEffect(() => {
-    const unsubscribe = onSnapshot(collection(db, "projects"), async (snapshot) => {
+    const unsubscribe = subscribeWorkspaceProjectsFromSupabase(async (rawProjects) => {
       const projectsList: Project[] = [];
-      snapshot.forEach((doc) => {
-        const rawData = doc.data() as any;
+      rawProjects.forEach((rawData: any) => {
         const data = { ...rawData };
         if (data.identity) {
-          // Map old poles to new ones
           if (!data.identity.pole || data.identity.pole === "Pôle Est - Constantine" || data.identity.pole === "Pôle Centre - Alger" || data.identity.pole === "Pôle Est") {
             data.identity.pole = "Pôle ACO (Alger - Constantine - Ouargla)";
           } else if (data.identity.pole === "Pôle Ouest - Oran" || data.identity.pole === "Pôle Sud - Ouargla" || data.identity.pole === "Pôle Ouest") {
@@ -53,8 +54,7 @@ export function useProjectsData(initialSelectedProjectId?: string | null) {
           } else if (!POLES_ALGERIE.includes(data.identity.pole)) {
             data.identity.pole = "Pôle ACO (Alger - Constantine - Ouargla)";
           }
-          
-          // Map old regions to new ones
+
           if (data.identity.region === "DR Constantine" || data.identity.region === "Région de transport gaz Constantine") {
             data.identity.region = "Région Constantine";
           } else if (data.identity.region === "DR Alger" || data.identity.region === "Direction de Région TG" || data.identity.region === "DR Centre" || data.identity.region === "Région de transport gaz Alger") {
@@ -71,7 +71,6 @@ export function useProjectsData(initialSelectedProjectId?: string | null) {
             data.identity.region = "Région Alger";
           }
 
-          // Map old plain wilayas to numbered ones
           if (data.identity.wilaya) {
             const rawWilaya = data.identity.wilaya;
             if (!/^\d+ - /.test(rawWilaya)) {
@@ -83,27 +82,29 @@ export function useProjectsData(initialSelectedProjectId?: string | null) {
             }
           }
         }
-        projectsList.push({ id: doc.id, ...data } as Project);
+        projectsList.push(data as Project);
       });
-      
-      // Auto-seed if empty
-      if (projectsList.length === 0 && snapshot.metadata.fromCache === false) {
-        console.log("Seeding project collection with default sample PD&I data...");
+
+      if (projectsList.length === 0) {
         try {
+          const seeded: Project[] = [];
           for (const sample of SAMPLE_PROJECTS) {
-            await addDoc(collection(db, "projects"), sample);
+            const created = await createWorkspaceProjectInSupabase(sample as unknown as Record<string, unknown>);
+            if (created) seeded.push(created as unknown as Project);
           }
-        } catch (err) {
-          console.error("Error seeding projects:", err);
+          const finalProjects = seeded.length > 0 ? seeded : (SAMPLE_PROJECTS as unknown as Project[]);
+          setProjects(finalProjects);
+          setSelectedProjectId(prev => prev || (finalProjects.length > 0 ? finalProjects[0].id : null));
+        } catch {
+          setProjects(SAMPLE_PROJECTS as unknown as Project[]);
         }
       } else {
         setProjects(projectsList);
-        // Automatically select the first project if none is selected
         setSelectedProjectId(prev => prev || (projectsList.length > 0 ? projectsList[0].id : null));
       }
       setLoading(false);
     }, (error) => {
-      console.error("Error loading projects from firestore:", error);
+      console.error("Error loading projects from Supabase:", error);
       setLoading(false);
     });
 

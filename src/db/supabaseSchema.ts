@@ -33,6 +33,12 @@ export const MIG02_MIGRATION_FILES = [
   "supabase/migrations/20261123000300_mig02_fix01_security_definer_service_role_guard.sql",
 ] as const;
 
+export const MIG06_MIGRATION_FILES = [
+  ...MIG02_MIGRATION_FILES,
+  "supabase/migrations/20261128000100_mig06_supabase_complete_schema.sql",
+  "supabase/migrations/20261128000200_mig06_supabase_rls_and_storage.sql",
+] as const;
+
 export const MIG02_SUPABASE_TABLES = [
   "profiles",
   "user_identity_mappings",
@@ -46,6 +52,19 @@ export const MIG02_SUPABASE_TABLES = [
   "subscriber_usage",
   "audit_logs",
   "feedback",
+] as const;
+
+export const MIG06_NEW_TABLES = [
+  "payment_webhook_events",
+  "app_settings",
+  "commercial_visits",
+  "notifications",
+  "interactive_diagrams",
+] as const;
+
+export const MIG06_ALL_RLS_PROTECTED_TABLES = [
+  ...MIG02_SUPABASE_TABLES,
+  ...MIG06_NEW_TABLES,
 ] as const;
 
 export const MIG02_RLS_PROTECTED_TABLES = MIG02_SUPABASE_TABLES;

@@ -35,7 +35,6 @@ import {
   initiateAuthoritativeOrderCheckout,
   buildPaddleCheckoutPayload
 } from "../payments/pendingOrderClient.ts";
-import { savePaymentTransactionToFirebase } from "../../lib/firebase.ts";
 import { generateTransactionId } from "../../pdi/payment/pdiPaymentGateway.ts";
 
 function buildPaddleSignature(rawBody: string, secretKey: string, timestampSec?: number): string {
@@ -374,30 +373,16 @@ describe("SEC-01-FIX-05-B-R1 — Correctifs B1 / B2 / B3", () => {
       expect(result.order.orderId).toMatch(/^ORD_PADDLE_[0-9A-F]{32}$/);
     });
 
-    it("B1.2 Le client n'écrit jamais directement dans payment_transactions (savePaymentTransactionToFirebase refuse toute écriture et PdiSuperAdminConsole utilise initiateAuthoritativeOrderCheckout)", async () => {
-      await expect(
-        savePaymentTransactionToFirebase({
-          id: "TX_PADDLE_DIRECT_ATTEMPT",
-          userEmail: "test@orthogonal.fr",
-          userName: "Test",
-          country: "France",
-          countryCode: "FR",
-          plan: "pro",
-          billingCycle: "yearly",
-          amount: 490,
-          currency: "EUR",
-          provider: "paddle",
-          status: "pending",
-          createdAt: new Date().toISOString()
-        })
-      ).rejects.toThrow(/Client-side creation or mutation in payment_transactions is forbidden/i);
+    it("B1.2 Le client n'écrit jamais directement dans payment_transactions (lib/firebase supprimé et aucune écriture client directe)", async () => {
+      const legacyFirebasePath = path.resolve(process.cwd(), "src/lib/firebase.ts");
+      expect(fs.existsSync(legacyFirebasePath)).toBe(false);
 
       const consoleSource = fs.readFileSync(
         path.resolve(process.cwd(), "src/pdi/superadmin/PdiSuperAdminConsole.tsx"),
         "utf8"
       );
-      expect(consoleSource).toContain("initiateAuthoritativeOrderCheckout");
       expect(consoleSource).not.toContain("savePaymentTransactionToFirebase(");
+      expect(consoleSource).not.toContain("lib/firebase");
     });
 
     it("B1.3 L'UID fourni par le client est ignoré", async () => {

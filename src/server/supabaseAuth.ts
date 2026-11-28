@@ -188,7 +188,7 @@ export interface SupabaseAuthRequest extends Request {
     role?: string;
     name?: string;
     picture?: string;
-    auth_provider?: "firebase" | "supabase";
+    auth_provider?: "supabase";
     [key: string]: unknown;
   };
 }
@@ -209,12 +209,7 @@ const ALLOWED_JWT_ALGORITHMS = new Set([
   "EdDSA",
 ]);
 
-export const LEGACY_FIRESTORE_MODULES_PENDING_MIGRATION = [
-  "payments_and_webhooks_ledger (Firestore pending_orders / payment_transactions)",
-  "country_restrictions (Firestore settings/country_restrictions)",
-  "commercial_visits_and_subscriber_usage (Firestore commercial_visits / subscriber_usage)",
-  "legacy_firebase_license_keys_and_feedbacks (Firestore license_keys / user_feedbacks)",
-] as const;
+export const LEGACY_FIRESTORE_MODULES_PENDING_MIGRATION: readonly string[] = [] as const;
 
 function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
   if (!segment || !JWT_SEGMENT_REGEX.test(segment)) {
@@ -420,6 +415,7 @@ export async function verifySupabaseSessionFromBearerToken(
     gateway: SupabaseServerAuthGateway;
     expectedSupabaseUrl?: string;
     nowEpochSeconds?: number;
+    allowPendingActivation?: boolean;
   }
 ): Promise<SupabaseSessionVerificationResult> {
   if (typeof token !== "string" || token.trim().length === 0) {
@@ -550,17 +546,28 @@ export async function verifySupabaseSessionFromBearerToken(
     };
   }
 
-  if (profile.status === "pending_activation") {
-    return {
-      ok: false,
-      httpStatus: 403,
-      code: "auth/pending-activation",
-      error: "Forbidden: Account is pending activation.",
-      profileStatus: profile.status,
-    };
-  }
+  const emailConfirmed = isEmailConfirmed(authUser);
 
-  if (profile.status !== "active") {
+  if (profile.status === "pending_activation") {
+    if (!options.allowPendingActivation) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: "auth/pending-activation",
+        error: "Forbidden: Account is pending activation.",
+        profileStatus: profile.status,
+      };
+    }
+    if (!emailConfirmed) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: "auth/unverified-email",
+        error: "Forbidden: Email confirmation is mandatory before license activation.",
+        profileStatus: profile.status,
+      };
+    }
+  } else if (profile.status !== "active") {
     return {
       ok: false,
       httpStatus: 403,
@@ -569,8 +576,6 @@ export async function verifySupabaseSessionFromBearerToken(
       profileStatus: profile.status,
     };
   }
-
-  const emailConfirmed = isEmailConfirmed(authUser);
 
   // Règle critique : un rôle `super_admin` exige obligatoirement un email confirmé côté Supabase Auth
   if (profile.role === "super_admin" && !emailConfirmed) {
@@ -597,7 +602,7 @@ export async function verifySupabaseSessionFromBearerToken(
     emailConfirmedAt: authUser.email_confirmed_at ?? null,
     role: profile.role,
     status: profile.status,
-    isSuperAdmin: authority.isEffectiveSuperAdmin,
+    isSuperAdmin: profile.status === "active" && authority.isEffectiveSuperAdmin,
     tokenExp: jwtCheck.jwt.payload.exp as number,
     tokenIat: typeof jwtCheck.jwt.payload.iat === "number" ? jwtCheck.jwt.payload.iat : null,
     profile: mapProfileRecordToPayload(profile),
@@ -735,6 +740,7 @@ export function createSupabaseServerAuthGateway(
 export interface CreateRequireSupabaseAuthOptions {
   gateway?: SupabaseServerAuthGateway;
   nowEpochSeconds?: () => number;
+  allowPendingActivation?: boolean;
 }
 
 /**
@@ -834,6 +840,7 @@ export function createRequireSupabaseAuth(
       gateway: cachedGateway.gateway,
       expectedSupabaseUrl: cachedGateway.expectedSupabaseUrl,
       nowEpochSeconds: options.nowEpochSeconds?.(),
+      allowPendingActivation: options.allowPendingActivation === true,
     });
 
     if ("code" in verification) {

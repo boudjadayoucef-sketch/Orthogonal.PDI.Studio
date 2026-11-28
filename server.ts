@@ -1,7 +1,7 @@
 /**
  * ORTHOGONAL - ENG · PIPING DESIGN & ISOMETRICS (PD&I)
  * COPYRIGHT (C) 2026 ORTHOGONAL - ENG. ALL RIGHTS RESERVED.
- * SECURE ENTERPRISE CAD APPLICATION SERVER.
+ * SECURE ENTERPRISE CAD APPLICATION SERVER (100 % SUPABASE BACKEND).
  * UNAUTHORIZED DUPLICATION OR USAGE IS STRICTLY PROHIBITED.
  */
 
@@ -10,28 +10,19 @@ import express from "express";
 import type { Server } from "http";
 import type { AddressInfo } from "net";
 import path from "path";
-// PATCH 017G : inspection reelle du dossier dist/assets.
 import fs from "fs";
 import type { createServer as CreateViteServerFn } from "vite";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   createRequireAuth,
-  requireSuperAdmin,
-  requireEmailVerified,
   createRejectInStagingSandboxMode,
   type AuthRequest,
 } from "./src/middleware/auth.js";
 import {
-  getServerAdminAuth,
-  getServerAdminDb,
-  isServerFirebaseRuntimeDisabled,
-  shouldBlockServerFirebaseInit,
-} from "./src/lib/firebase-admin.js";
-import {
   buildPublicBrowserRuntimeConfig,
   injectPublicRuntimeConfigIntoHtml,
-  isStagingSandboxMode,
 } from "./src/lib/stagingSandbox.js";
-import { 
+import {
   createBoundedRateLimiter,
   verifyProductionConfig,
   resolveServerDeliveryMode,
@@ -42,22 +33,19 @@ import {
   createPaddleWebhookBodyParser,
   createStandardJsonParser,
   createStandardUrlencodedParser,
-  createGlobalExpressErrorHandler
+  createGlobalExpressErrorHandler,
 } from "./src/security/sec01SecurityService.js";
-import { createPendingOrderRepository } from "./src/security/webhooks/pendingOrderRepository.js";
-import { createWebhookIdempotencyRepository } from "./src/security/webhooks/webhookIdempotencyRepository.js";
+import type { PendingOrderRepository } from "./src/security/webhooks/pendingOrderRepository.js";
+import type { WebhookIdempotencyRepository } from "./src/security/webhooks/webhookIdempotencyRepository.js";
+import type { WebhookAdminAuth } from "./src/security/webhooks/webhookTypes.js";
 import { createPaymentWebhookProcessor } from "./src/security/webhooks/paymentWebhookProcessor.js";
 import { createPaddleWebhookHandler } from "./src/security/webhooks/paddleWebhookHandler.js";
 import { createSlickPayWebhookHandler } from "./src/security/webhooks/slickPayWebhookHandler.js";
 import { createPendingOrderRoute } from "./src/security/payments/pendingOrderRoute.js";
-import { 
-  getUserProjects, 
-  createOrUpdateProject, 
-  deleteUserProject, 
-  getDriveFiles, 
-  saveDriveFileRecord 
-} from "./src/db/projects.js";
-import { getOrCreateUser } from "./src/db/users.js";
+import {
+  createSupabaseAdminClient,
+  SupabaseAdminConfigError,
+} from "./src/server/supabaseAdmin.js";
 import {
   createRequireSupabaseAuth,
   requireSupabaseSuperAdmin,
@@ -66,16 +54,35 @@ import {
   type SupabaseAuthRequest,
   type SupabaseServerAuthGateway,
 } from "./src/server/supabaseAuth.js";
+import {
+  classifyServerDatabaseError,
+  createSupabaseBusinessActionsService,
+  createSupabasePendingOrderRepository,
+  createSupabaseProjectsService,
+  createSupabaseStorageService,
+  createSupabaseWebhookAuthAdapter,
+  createSupabaseWebhookIdempotencyRepository,
+  ServerDatabaseUnavailableError,
+  StorageAuthorizationError,
+} from "./src/server/supabaseRepositories.js";
+import { PDI_DEFAULT_COUNTRIES } from "./src/pdi/data/pdiGeoData.js";
 
 export interface PdiServerDependencies {
   requireAuthMiddleware?: express.RequestHandler;
-  getAdminAuth?: typeof getServerAdminAuth;
-  getAdminDb?: typeof getServerAdminDb;
+  supabaseAdminClient?: SupabaseClient;
   supabaseAuthGateway?: SupabaseServerAuthGateway;
-  getUserProjects?: typeof getUserProjects;
-  createOrUpdateProject?: typeof createOrUpdateProject;
-  deleteUserProject?: typeof deleteUserProject;
-  getOrCreateUser?: typeof getOrCreateUser;
+  pendingOrderRepository?: PendingOrderRepository;
+  webhookIdempotencyRepository?: WebhookIdempotencyRepository;
+  webhookAdminAuth?: WebhookAdminAuth;
+  getUserProjects?: (userId: string) => Promise<unknown[]>;
+  createOrUpdateProject?: (userId: string, payload: Record<string, any>) => Promise<unknown>;
+  deleteUserProject?: (userId: string, projectId: string) => Promise<unknown>;
+  getOrCreateUser?: (
+    userId: string,
+    email: string,
+    displayName?: string,
+    photoUrl?: string
+  ) => Promise<unknown>;
   createViteServer?: typeof CreateViteServerFn;
 }
 
@@ -103,10 +110,6 @@ export interface StartedPdiServer {
   close: () => Promise<void>;
 }
 
-// Keep unused DB helpers explicitly referenced without invoking PostgreSQL
-void getDriveFiles;
-void saveDriveFileRecord;
-
 /**
  * VERCEL-API-01 :
  * Garantit qu'une route `/api/*` inconnue retourne toujours un JSON 404 strict
@@ -121,10 +124,34 @@ export function createApiNotFoundHandler(): express.RequestHandler {
   };
 }
 
+function sendClassifiedServerError(
+  res: express.Response,
+  err: unknown,
+  fallbackMessage: string,
+  fallbackCode: string
+) {
+  if (err instanceof StorageAuthorizationError) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+    });
+  }
+  const classified = classifyServerDatabaseError(err);
+  if (classified) {
+    return res.status(classified.httpStatus).json({
+      error: classified.message,
+      code: classified.code,
+    });
+  }
+  return res.status(500).json({
+    error: fallbackMessage,
+    code: fallbackCode,
+  });
+}
+
 /**
- * STAGING-00-B4-C :
- * Construit la véritable application Express avec tous les middlewares de sécurité,
- * les routes santé, les routes protégées et le coupe-circuit Sandbox/Fail-Closed.
+ * Construit l'application Express 100 % Supabase avec tous les middlewares de sécurité,
+ * les routes santé, les routes protégées, les paiements/webhooks et le coupe-circuit Sandbox/Fail-Closed.
  */
 export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): express.Express {
   const runtimeEnv = options.env ?? process.env;
@@ -151,8 +178,6 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   app.disable("x-powered-by");
 
   // Protection Globale contre Path Traversal, Dotfiles et sondes de fichiers sensibles (SEC-01-FIX-02)
-  // En mode serveur de développement Vite (hors mode strict/production/Serverless), autoriser uniquement
-  // les dépendances pré-bundlées `/node_modules/.vite/...` indispensables au chargement de React dans la preview.
   const allowViteDevDeps =
     !deliveryMode.serveStaticDist &&
     !deliveryMode.strictSecurityMode &&
@@ -160,52 +185,55 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     runtimeEnv.VERCEL !== "true";
   app.use((req, res, next) => {
     if (isSuspiciousRequestPath(req.originalUrl || req.url, { allowViteDevDeps })) {
-      return res.status(403).type("text/plain").send("Forbidden: Invalid request path or file probe");
+      return res
+        .status(403)
+        .type("text/plain")
+        .send("Forbidden: Invalid request path or file probe");
     }
     next();
   });
 
-  // Configuration explicite et validée Trust Proxy pour Cloud Run / Hostinger VPS / Nginx / LiteSpeed (Section E1, FIX-ENV-02 & FIX-ENV-03)
+  // Configuration explicite et validée Trust Proxy (Cloud Run / Vercel / Reverse Proxy)
   const trustProxyResolution = resolveTrustProxyConfig(runtimeEnv.TRUST_PROXY, {
     strictSecurityMode: deliveryMode.strictSecurityMode,
   });
   app.set("trust proxy", trustProxyResolution.value);
 
-  // Whitelist CORS dynamique contrôlée et validée via environnement (Section E2, SEC-01-FIX-07-R1 D1.2 & FIX-ENV-02)
+  // Whitelist CORS dynamique contrôlée et validée via environnement
   const allowedOriginsValidation = validateAllowedOrigins(runtimeEnv.ALLOWED_ORIGINS, {
     isProduction: deliveryMode.strictSecurityMode,
-    appUrl: runtimeEnv.APP_URL
+    appUrl: runtimeEnv.APP_URL,
   });
   const ALLOWED_ORIGINS = allowedOriginsValidation.origins;
 
-  // In-Memory Rate Limiter BORNÉ pour protéger l'API sans fuite mémoire (Section F1)
+  // In-Memory Rate Limiter BORNÉ pour protéger l'API sans fuite mémoire
   const apiRateLimiter = createBoundedRateLimiter({
-    windowMs: 60000, // 1 minute
-    maxRequests: 100, // Max 100 requêtes/min par IP
-    maxEntries: 5000 // Borne supérieure stricte
+    windowMs: 60000,
+    maxRequests: 100,
+    maxEntries: 5000,
   });
 
   // Middleware Global de Sécurité (Headers, CORS, CSP, HSTS)
   app.use((req, res, next) => {
-    // CORS sécurisé dynamique
     const origin = req.headers.origin;
     if (origin && ALLOWED_ORIGINS.includes(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Access-Control-Allow-Credentials", "true");
     }
     res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,Paddle-Signature,X-SlickPay-Signature,X-Signature");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type,Authorization,Paddle-Signature,X-SlickPay-Signature,X-Signature"
+    );
 
     if (req.method === "OPTIONS") {
       return res.sendStatus(200);
     }
 
-    // Headers de sécurité
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload");
 
-    // Content-Security-Policy durcie et centralisée (SEC-01-FIX-07-R1 D1.1, FIX-ENV-02 & FIX-ENV-03)
     const cspPolicy = buildContentSecurityPolicy(runtimeEnv);
     res.setHeader("Content-Security-Policy", cspPolicy.headerValue);
     res.setHeader("X-Engine-Vendor", "ORTHOGONAL - ENG");
@@ -213,29 +241,49 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     next();
   });
 
-  // Appliquer le rate limiter borné sur toutes les requêtes API (Section F1)
+  // Rate limiter borné sur toutes les requêtes API
   app.use("/api", apiRateLimiter.middleware());
 
-  // Limites strictes des corps HTTP (256kb max, sans capture rawBody globale — SEC-01-FIX-07-R1 D2.1)
+  // Limites strictes des corps HTTP (256kb max, sans capture rawBody globale)
   app.use(createStandardJsonParser());
   app.use(createStandardUrlencodedParser());
 
-  // Endpoints santé minimaux (Section E5)
+  // Endpoints santé minimaux
   const handleHealthCheck = (_req: express.Request, res: express.Response) => {
     res.json({
       status: "ok",
       service: "pdi-industrial-cad",
       vendor: "ORTHOGONAL - ENG",
+      backend: "supabase",
       engineVersion: "4.8d",
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
     });
   };
   app.get("/api/health", handleHealthCheck);
   app.get("/healthz", handleHealthCheck);
 
   const sandboxGuard = createRejectInStagingSandboxMode(runtimeEnv);
-  const resolveAdminAuth = deps.getAdminAuth ?? getServerAdminAuth;
-  const resolveAdminDb = deps.getAdminDb ?? getServerAdminDb;
+
+  // Résolution paresseuse (lazy) du client Supabase Admin serveur (aucun appel réseau au boot)
+  let cachedAdminClient: SupabaseClient | null = deps.supabaseAdminClient ?? null;
+  const getSupabaseAdminClient = (): SupabaseClient => {
+    if (cachedAdminClient) {
+      return cachedAdminClient;
+    }
+    try {
+      cachedAdminClient = createSupabaseAdminClient(runtimeEnv).client;
+      return cachedAdminClient;
+    } catch (err) {
+      const classified = classifyServerDatabaseError(err);
+      if (classified) {
+        throw new ServerDatabaseUnavailableError(classified.code, classified.message);
+      }
+      throw new ServerDatabaseUnavailableError(
+        "server/supabase-unconfigured",
+        "Service Unavailable: Supabase server configuration (SUPABASE_URL / SUPABASE_SECRET_KEY) is missing or invalid."
+      );
+    }
+  };
 
   let cachedSupabaseGateway: ReturnType<typeof resolveSupabaseServerAuthGateway> = null;
   const getSupabaseGateway = () => {
@@ -252,6 +300,13 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     gateway: deps.supabaseAuthGateway,
   });
 
+  // LOT P0-02 : Middleware dédié EXCLUSIVEMENT à `POST /api/licenses/activate`
+  // Autorise un compte `pending_activation` UNIQUEMENT si son email est confirmé (`email_confirmed_at IS NOT NULL`).
+  const supabasePendingActivationAuthMiddleware = createRequireSupabaseAuth(runtimeEnv, {
+    gateway: deps.supabaseAuthGateway,
+    allowPendingActivation: true,
+  });
+
   const verifySupabaseTokenForRoutes = async (token: string) => {
     const resolved = getSupabaseGateway();
     if (!resolved) {
@@ -263,31 +318,16 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     });
   };
 
-  // MIG-05-FIX-01 : Authentification Supabase stricte (sans fallback Firebase) pour /api/auth/sync-user et /api/projects
+  // Authentification 100 % Supabase stricte (ZÉRO fallback Firebase)
   const strictSupabaseApiAuthMiddleware =
     deps.requireAuthMiddleware ??
     createRequireAuth(runtimeEnv, {
-      allowFirebaseFallback: false,
       expectedSupabaseUrl: runtimeEnv.SUPABASE_URL || runtimeEnv.VITE_SUPABASE_URL,
       verifySupabaseToken: verifySupabaseTokenForRoutes,
     });
-
-  // Fallback Firebase conservé exclusivement pour la route héritée POST /api/admin/set-user-role
-  const authMiddleware =
-    deps.requireAuthMiddleware ??
-    createRequireAuth(runtimeEnv, {
-      allowFirebaseFallback: true,
-      getAdminAuth: resolveAdminAuth,
-      expectedSupabaseUrl: runtimeEnv.SUPABASE_URL || runtimeEnv.VITE_SUPABASE_URL,
-      verifySupabaseToken: verifySupabaseTokenForRoutes,
-    });
-  const fetchProjects = deps.getUserProjects ?? getUserProjects;
-  const upsertProject = deps.createOrUpdateProject ?? createOrUpdateProject;
-  const removeProject = deps.deleteUserProject ?? deleteUserProject;
-  const syncUser = deps.getOrCreateUser ?? getOrCreateUser;
 
   // =========================================================================
-  // MIG-04-AUTH-01 : Routes sécurisées Supabase Auth & Console Super Admin
+  // 1. ROUTES AUTHENTIFICATION SUPABASE & CONSOLE SUPER ADMIN (PROTÉGÉES)
   // =========================================================================
   app.get(
     "/api/auth/supabase/session",
@@ -314,7 +354,8 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
         const resolved = getSupabaseGateway();
         if (!session || !resolved || !resolved.gateway.getSuperAdminOverview) {
           return res.status(503).json({
-            error: "Service Unavailable: Supabase Super Admin overview gateway is not configured.",
+            error:
+              "Service Unavailable: Supabase Super Admin overview gateway is not configured.",
             code: "server/supabase-auth-unconfigured",
           });
         }
@@ -324,7 +365,10 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           overview,
         });
       } catch (err: any) {
-        console.error("Error loading Supabase Super Admin overview:", err?.message || "unknown");
+        console.error(
+          "Error loading Supabase Super Admin overview:",
+          err?.message || "unknown"
+        );
         return res.status(500).json({
           error: "Internal server error while loading Supabase Super Admin overview.",
           code: "server/supabase-admin-overview-failed",
@@ -333,190 +377,748 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     }
   );
 
-  // Cloud SQL User Sync & Projects Endpoints (MIG-05-FIX-01: strict Supabase auth + C2 sandboxGuard)
-  app.post("/api/auth/sync-user", sandboxGuard, strictSupabaseApiAuthMiddleware, async (req: AuthRequest, res) => {
+  // =========================================================================
+  // 2. ROUTES PUBLIQUES & INSCRIPTION / LICENCES / FEEDBACK (100 % SUPABASE)
+  // =========================================================================
+  app.get("/api/public/countries", async (_req, res) => {
     try {
-      const uid = req.user?.uid;
-      const email = req.user?.email || "unknown@domain.com";
-      if (!uid) return res.status(401).json({ error: "Missing user uid" });
-
-      const user = await syncUser(
-        uid,
-        email,
-        req.body?.displayName || req.user?.name,
-        req.body?.photoUrl || req.user?.picture
-      );
-      res.json({ user });
-    } catch (err: any) {
-      console.error("Error syncing user to Cloud SQL:", err);
-      res.status(500).json({ error: "Failed to sync user profile." });
+      const adminClient = getSupabaseAdminClient();
+      const business = createSupabaseBusinessActionsService(adminClient);
+      const countries = await business.getPublicCountryRestrictions();
+      return res.json({ ok: true, countries });
+    } catch {
+      // Fallback gracieux vers la table géographique par défaut si Supabase n'est pas configuré
+      return res.json({ ok: true, countries: PDI_DEFAULT_COUNTRIES });
     }
   });
 
-  // Admin: Assign Custom Claims (Role) securely via Firebase Admin SDK (Section A3 & Protection C2)
-  app.post("/api/admin/set-user-role", sandboxGuard, authMiddleware, requireSuperAdmin, requireEmailVerified, async (req: AuthRequest, res) => {
+  app.post("/api/auth/supabase/register", sandboxGuard, async (req, res) => {
     try {
-      if (req.supabaseSession) {
-        return res.status(403).json({
-          error: "Cette route concerne uniquement les Custom Claims Firebase hérités.",
-          code: "auth/firebase-only-route",
+      const { email, password, name, company, country, countryCode, city, requestedPlan, activationKey } =
+        req.body ?? {};
+      if (typeof email !== "string" || !email.includes("@") || email.length > 200) {
+        return res.status(400).json({
+          error: "Adresse email valide requise.",
+          code: "auth/invalid-email",
         });
       }
-      const { targetUid, role } = req.body;
-      if (!targetUid || typeof targetUid !== "string" || targetUid.trim().length === 0 || targetUid.length > 128) {
-        return res.status(400).json({ error: "Paramètre targetUid valide requis." });
+      if (typeof password !== "string" || password.length < 8 || password.length > 128) {
+        return res.status(400).json({
+          error: "Le mot de passe doit contenir au moins 8 caractères.",
+          code: "auth/weak-password",
+        });
       }
-      if (!role || typeof role !== "string") {
-        return res.status(400).json({ error: "Paramètre role requis." });
-      }
-
-      // Alignment strictly with PdiUserRole ("super_admin" | "admin" | "client" | "guest" | "demo")
-      const validRoles = ["super_admin", "admin", "client", "guest", "demo"];
-      if (!validRoles.includes(role)) {
-        return res.status(400).json({ error: `Rôle invalide. Rôles autorisés: ${validRoles.join(", ")}` });
-      }
-
-      // Protection anti-escalade / anti-verrouillage : un administrateur ne peut pas rétrograder son propre compte directement
-      if (req.user?.uid === targetUid && role !== "super_admin") {
-        return res.status(400).json({ error: "Un super-administrateur ne peut pas rétrograder son propre compte via cette route." });
+      if (typeof name !== "string" || name.trim().length < 2) {
+        return res.status(400).json({
+          error: "Nom complet requis.",
+          code: "auth/invalid-name",
+        });
       }
 
-      await resolveAdminAuth().setCustomUserClaims(targetUid, { role });
-      console.log(`[Admin] Custom Claim 'role: ${role}' assigned to UID: ${targetUid} by verified super_admin UID: ${req.user?.uid}`);
-      
-      res.json({ 
-        success: true, 
-        targetUid, 
-        role, 
-        message: "Rôle attribué via Firebase Custom Claim. Un rafraîchissement du token client (getIdToken(true)) est nécessaire pour appliquer le rôle." 
+      const business = createSupabaseBusinessActionsService(getSupabaseAdminClient());
+      const result = await business.registerUserAccount({
+        email,
+        password,
+        name,
+        company,
+        country,
+        countryCode,
+        city,
+        requestedPlan,
+        activationKey,
       });
-    } catch (err: any) {
-      console.error("Error setting custom user claim:", err?.message || err);
-      res.status(500).json({
-        error: "Internal server error",
-        code: "ADMIN_ROLE_UPDATE_FAILED"
+
+      if (!result.ok) {
+        return res.status(result.statusCode).json({
+          error: result.error,
+          code: result.code,
+        });
+      }
+
+      return res.status(result.statusCode).json({
+        ok: true,
+        profile: result.profile,
+        emailConfirmationRequired: result.emailConfirmationRequired ?? true,
+        confirmationEmailDispatched: result.confirmationEmailDispatched ?? false,
       });
+    } catch (err) {
+      return sendClassifiedServerError(
+        res,
+        err,
+        "Erreur serveur lors de l'inscription Supabase.",
+        "auth/registration-error"
+      );
     }
   });
 
-  // ==========================================
-  // Slick-Pay & Paddle Webhook IPN & Pending Order Endpoints (SEC-01-FIX-05-B & Protection C2 STAGING-00-B3-R1/R2/B4)
-  // ==========================================
-  const hasInjectedFirebaseDeps = Boolean(deps.getAdminDb && deps.getAdminAuth);
-  const sandboxModeActive = isStagingSandboxMode(runtimeEnv);
-  const firebaseRuntimeBlocked =
-    sandboxModeActive ||
-    shouldBlockServerFirebaseInit(runtimeEnv) ||
-    (!hasInjectedFirebaseDeps && isServerFirebaseRuntimeDisabled);
-
-  if (firebaseRuntimeBlocked) {
-    // STAGING-00-B3-R1 / R2 / B4-B / FIX-01: Do NOT instantiate Firebase-backed repositories or processors when Sandbox or fail-closed gate is active for runtimeEnv.
-    const rejectWhenFirebaseRuntimeDisabled: express.RequestHandler = (req, res, _next) => {
-      return sandboxGuard(req, res, () => {
-        if (sandboxModeActive) {
+  app.post(
+    "/api/licenses/activate",
+    sandboxGuard,
+    supabasePendingActivationAuthMiddleware,
+    async (req: SupabaseAuthRequest, res) => {
+      try {
+        const session = req.supabaseSession;
+        const licenseCode =
+          typeof req.body?.licenseCode === "string" ? req.body.licenseCode.trim() : "";
+        if (!session) {
+          return res.status(401).json({ error: "Unauthorized", code: "auth/missing-session" });
+        }
+        // LOT P0-02 : La confirmation d'email est obligatoire avant toute activation de licence
+        if (!session.emailConfirmed) {
           return res.status(403).json({
-            error:
-              "Forbidden: Server-side administrative, payment, webhook, and database persistence routes are disabled in Sandbox mode.",
-            code: "sandbox/server-mutation-forbidden",
+            error: "Forbidden: Email confirmation is mandatory before license activation.",
+            code: "auth/unverified-email",
           });
         }
-        return res.status(503).json({
-          error:
-            "Service Unavailable: Server Firebase Admin runtime is disabled (explicit coherent PDI_ENV and VITE_PDI_ENV required).",
-          code: "server/firebase-runtime-disabled",
+        if (!licenseCode || licenseCode.length < 6 || licenseCode.length > 64) {
+          return res.status(400).json({
+            error: "Code de licence invalide.",
+            code: "license/invalid-code",
+          });
+        }
+
+        const business = createSupabaseBusinessActionsService(getSupabaseAdminClient());
+        const result = await business.activateLicenseKey({
+          userId: session.userId,
+          userEmail: session.email,
+          licenseCode,
         });
-      });
-    };
-    app.post("/api/payments/orders", rejectWhenFirebaseRuntimeDisabled);
-    app.post("/api/webhooks/slickpay", rejectWhenFirebaseRuntimeDisabled);
-    app.post("/api/webhooks/paddle", rejectWhenFirebaseRuntimeDisabled);
-  } else {
-    const activeAdminDb = resolveAdminDb();
-    const activeAdminAuth = resolveAdminAuth();
 
-    const pendingOrderRepository = createPendingOrderRepository({
-      adminDb: activeAdminDb
-    });
+        if (!result.ok) {
+          return res.status(result.statusCode || 400).json({
+            error: result.error || "Activation de licence refusée.",
+            code: result.code || "license/activation-rejected",
+          });
+        }
 
-    const webhookIdempotencyRepository = createWebhookIdempotencyRepository({
-      adminDb: activeAdminDb
-    });
-
-    const paymentWebhookProcessor = createPaymentWebhookProcessor({
-      adminDb: activeAdminDb,
-      adminAuth: activeAdminAuth,
-      idempotencyRepository: webhookIdempotencyRepository,
-      pendingOrderRepository
-    });
-
-    // Authoritative Pending Order Creation (Server-side UID & unguessable orderId)
-    app.post(
-      "/api/payments/orders",
-      sandboxGuard,
-      ...createPendingOrderRoute({
-        pendingOrderRepository,
-        verifyIdToken: deps.getAdminAuth
-          ? (token) => activeAdminAuth.verifyIdToken(token)
-          : undefined,
-      })
-    );
-
-    // Slick-Pay Webhook (Algeria - BaridiMob / Edahabia) — Strict Fail-Closed
-    app.post("/api/webhooks/slickpay", sandboxGuard, createSlickPayWebhookHandler());
-
-    // Paddle Webhook (International EUR/USD) — Strict Isolated RawBody Parser (256kb) & Order Association (SEC-01-FIX-07-R1 D2.2)
-    app.post(
-      "/api/webhooks/paddle",
-      sandboxGuard,
-      createPaddleWebhookBodyParser(),
-      createPaddleWebhookHandler({
-        processor: paymentWebhookProcessor
-      })
-    );
-  }
-
-  app.get("/api/projects", sandboxGuard, strictSupabaseApiAuthMiddleware, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) return res.status(401).json({ error: "Unauthorized" });
-      const userProjects = await fetchProjects(uid);
-      res.json({ projects: userProjects });
-    } catch (err: any) {
-      console.error("Error fetching projects from Cloud SQL:", err);
-      res.status(500).json({ error: "Failed to fetch projects." });
+        return res.json({
+          ok: true,
+          profile: result.profile,
+          licenseKey: result.licenseKey,
+        });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Erreur serveur lors de l'activation de la licence.",
+          "license/activation-failed"
+        );
+      }
     }
-  });
+  );
 
-  app.post("/api/projects", sandboxGuard, strictSupabaseApiAuthMiddleware, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      if (!uid) return res.status(401).json({ error: "Unauthorized" });
-      const saved = await upsertProject(uid, req.body);
-      res.json({ project: saved });
-    } catch (err: any) {
-      console.error("Error saving project to Cloud SQL:", err);
-      res.status(500).json({ error: "Failed to save project." });
-    }
-  });
+  app.post(
+    "/api/feedback",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    async (req: SupabaseAuthRequest, res) => {
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({ error: "Unauthorized", code: "auth/missing-session" });
+        }
+        const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+        const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+        if (!title || !message) {
+          return res.status(400).json({
+            error: "Titre et message requis pour envoyer un retour.",
+            code: "feedback/invalid-payload",
+          });
+        }
 
-  app.delete("/api/projects/:id", sandboxGuard, strictSupabaseApiAuthMiddleware, async (req: AuthRequest, res) => {
-    try {
-      const uid = req.user?.uid;
-      const projectId = Number(req.params.id);
-      if (!uid || isNaN(projectId)) return res.status(400).json({ error: "Invalid request" });
-      await removeProject(uid, projectId);
-      res.json({ success: true });
-    } catch (err: any) {
-      console.error("Error deleting project from Cloud SQL:", err);
-      res.status(500).json({ error: "Failed to delete project." });
+        const business = createSupabaseBusinessActionsService(getSupabaseAdminClient());
+        const saved = await business.submitFeedback({
+          userId: session.userId,
+          userEmail: session.email,
+          userName: session.profile.name,
+          category: typeof req.body?.category === "string" ? req.body.category : "general_feedback",
+          rating: Number(req.body?.rating ?? 5),
+          title,
+          message,
+        });
+
+        return res.status(201).json({ ok: true, feedback: saved });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Erreur serveur lors de l'enregistrement du retour.",
+          "feedback/save-failed"
+        );
+      }
     }
-  });
+  );
 
   // =========================================================================
-  // PIPELINE OCR & DÉTECTION TOPOLOGIQUE ISOMÉTRIE (0 API EXTERNE / LOCAL)
+  // 3. GESTION DES RÔLES UTILISATEURS (100 % SUPABASE, SUPER ADMIN UNIQUEMENT)
+  // =========================================================================
+  app.post(
+    "/api/admin/set-user-role",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    async (req: SupabaseAuthRequest, res) => {
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({ error: "Unauthorized", code: "auth/missing-session" });
+        }
+
+        const targetUid =
+          typeof req.body?.targetUid === "string" ? req.body.targetUid.trim() : "";
+        const role = typeof req.body?.role === "string" ? req.body.role.trim() : "";
+        if (!targetUid || targetUid.length > 128) {
+          return res.status(400).json({ error: "Paramètre targetUid valide requis." });
+        }
+
+        const validRoles = ["super_admin", "admin", "client", "guest", "demo"] as const;
+        if (!validRoles.includes(role as (typeof validRoles)[number])) {
+          return res
+            .status(400)
+            .json({ error: `Rôle invalide. Rôles autorisés: ${validRoles.join(", ")}` });
+        }
+
+        const business = createSupabaseBusinessActionsService(getSupabaseAdminClient());
+        const result = await business.setUserRole({
+          actorUserId: session.userId,
+          targetUserId: targetUid,
+          role: role as (typeof validRoles)[number],
+        });
+
+        if (!result.ok) {
+          return res.status(result.statusCode).json({
+            error: result.error,
+            code: result.code,
+          });
+        }
+
+        return res.json({
+          success: true,
+          targetUid,
+          role,
+          profile: result.profile,
+          message: "Rôle mis à jour de façon autoritative dans Supabase (`public.profiles`).",
+        });
+      } catch (err) {
+        if (err instanceof ServerDatabaseUnavailableError || err instanceof SupabaseAdminConfigError) {
+          return sendClassifiedServerError(
+            res,
+            err,
+            "Internal server error",
+            "ADMIN_ROLE_UPDATE_FAILED"
+          );
+        }
+        return res.status(500).json({
+          error: "Internal server error",
+          code: "ADMIN_ROLE_UPDATE_FAILED",
+        });
+      }
+    }
+  );
+
+  // =========================================================================
+  // 4. COMMANDES DE PAIEMENT & WEBHOOKS PADDLE / SLICK-PAY (100 % SUPABASE)
+  // =========================================================================
+  let cachedPendingOrderRepo: PendingOrderRepository | null = deps.pendingOrderRepository ?? null;
+  const resolvePendingOrderRepository = (): PendingOrderRepository => {
+    if (cachedPendingOrderRepo) return cachedPendingOrderRepo;
+    cachedPendingOrderRepo = createSupabasePendingOrderRepository(getSupabaseAdminClient());
+    return cachedPendingOrderRepo;
+  };
+
+  let cachedWebhookIdempotencyRepo: WebhookIdempotencyRepository | null =
+    deps.webhookIdempotencyRepository ?? null;
+  const resolveWebhookIdempotencyRepository = (): WebhookIdempotencyRepository => {
+    if (cachedWebhookIdempotencyRepo) return cachedWebhookIdempotencyRepo;
+    cachedWebhookIdempotencyRepo = createSupabaseWebhookIdempotencyRepository(
+      getSupabaseAdminClient()
+    );
+    return cachedWebhookIdempotencyRepo;
+  };
+
+  const resolveWebhookAdminAuth = (): WebhookAdminAuth => {
+    if (deps.webhookAdminAuth) return deps.webhookAdminAuth;
+    const resolvedGateway = getSupabaseGateway();
+    if (!resolvedGateway) {
+      throw new ServerDatabaseUnavailableError(
+        "server/supabase-unconfigured",
+        "Service Unavailable: Supabase Auth gateway is not configured for webhook verification."
+      );
+    }
+    return createSupabaseWebhookAuthAdapter(resolvedGateway.gateway);
+  };
+
+  const lazyPendingOrderRepository: PendingOrderRepository = {
+    createPendingOrder: (input) => resolvePendingOrderRepository().createPendingOrder(input),
+    getOrderById: (orderId) => resolvePendingOrderRepository().getOrderById(orderId),
+    findOrderByProviderTransactionId: (provider, txId) =>
+      resolvePendingOrderRepository().findOrderByProviderTransactionId(provider, txId),
+    associateOrderWithLeaseFencing: (input) =>
+      resolvePendingOrderRepository().associateOrderWithLeaseFencing(input),
+    recordOrderTransactionAssociation: (input) =>
+      resolvePendingOrderRepository().recordOrderTransactionAssociation(input),
+  };
+
+  const lazyWebhookIdempotencyRepository: WebhookIdempotencyRepository = {
+    deriveDocumentId: (provider, eventId) =>
+      resolveWebhookIdempotencyRepository().deriveDocumentId(provider, eventId),
+    getNowMs: () => resolveWebhookIdempotencyRepository().getNowMs(),
+    acquireEventLease: (input) => resolveWebhookIdempotencyRepository().acquireEventLease(input),
+    completeEventLease: (input) => resolveWebhookIdempotencyRepository().completeEventLease(input),
+    failEventLease: (input) => resolveWebhookIdempotencyRepository().failEventLease(input),
+    getEventRecord: (provider, eventId) =>
+      resolveWebhookIdempotencyRepository().getEventRecord(provider, eventId),
+  };
+
+  const lazyWebhookAdminAuth: WebhookAdminAuth = {
+    getUser: (uid) => resolveWebhookAdminAuth().getUser(uid),
+  };
+
+  const assertSupabasePersistenceReady = () => {
+    if (!deps.pendingOrderRepository) {
+      getSupabaseAdminClient();
+    }
+  };
+
+  const paymentWebhookProcessor = createPaymentWebhookProcessor({
+    adminAuth: lazyWebhookAdminAuth,
+    idempotencyRepository: lazyWebhookIdempotencyRepository,
+    pendingOrderRepository: lazyPendingOrderRepository,
+  });
+
+  // Création autoritative de commande de paiement (100 % JWT Supabase, zéro fallback Firebase)
+  app.post(
+    "/api/payments/orders",
+    sandboxGuard,
+    ...createPendingOrderRoute({
+      pendingOrderRepository: lazyPendingOrderRepository,
+      verifySupabaseToken: verifySupabaseTokenForRoutes,
+      expectedSupabaseUrl: runtimeEnv.SUPABASE_URL || runtimeEnv.VITE_SUPABASE_URL,
+      assertDatabaseReady: assertSupabasePersistenceReady,
+    })
+  );
+
+  // Slick-Pay Webhook (Algeria - BaridiMob / Edahabia) — Strict Fail-Closed
+  app.post(
+    "/api/webhooks/slickpay",
+    sandboxGuard,
+    createSlickPayWebhookHandler({
+      getSlickPaySecret: () =>
+        Object.prototype.hasOwnProperty.call(runtimeEnv, "SLICKPAY_WEBHOOK_SECRET")
+          ? runtimeEnv.SLICKPAY_WEBHOOK_SECRET
+          : process.env.SLICKPAY_WEBHOOK_SECRET,
+    })
+  );
+
+  // Paddle Webhook (International EUR/USD) — Strict Isolated RawBody Parser (256kb) & Supabase Atomic Lease Fencing
+  app.post(
+    "/api/webhooks/paddle",
+    sandboxGuard,
+    createPaddleWebhookBodyParser(),
+    createPaddleWebhookHandler({
+      processor: paymentWebhookProcessor,
+      assertDatabaseReady: () => {
+        if (!deps.pendingOrderRepository && !deps.webhookIdempotencyRepository) {
+          getSupabaseAdminClient();
+        }
+      },
+      getPaddleSecret: () =>
+        Object.prototype.hasOwnProperty.call(runtimeEnv, "PADDLE_WEBHOOK_SECRET_KEY") ||
+        Object.prototype.hasOwnProperty.call(runtimeEnv, "PADDLE_WEBHOOK_SECRET")
+          ? runtimeEnv.PADDLE_WEBHOOK_SECRET_KEY || runtimeEnv.PADDLE_WEBHOOK_SECRET
+          : process.env.PADDLE_WEBHOOK_SECRET_KEY || process.env.PADDLE_WEBHOOK_SECRET,
+    })
+  );
+
+  // =========================================================================
+  // 5. SYNCHRONISATION PROFIL & PROJETS SUPABASE (`public.profiles` / `public.projects`)
+  // =========================================================================
+  app.post(
+    "/api/auth/sync-user",
+    sandboxGuard,
+    strictSupabaseApiAuthMiddleware,
+    async (req: AuthRequest, res) => {
+      try {
+        const uid = req.user?.uid;
+        const email = req.user?.email || "unknown@domain.com";
+        if (!uid) return res.status(401).json({ error: "Missing user uid" });
+
+        const user = deps.getOrCreateUser
+          ? await deps.getOrCreateUser(
+              uid,
+              email,
+              req.body?.displayName || req.user?.name,
+              req.body?.photoUrl || req.user?.picture
+            )
+          : await createSupabaseProjectsService(getSupabaseAdminClient()).syncUserProfile(
+              uid,
+              email,
+              req.body?.displayName || req.user?.name,
+              req.body?.photoUrl || req.user?.picture
+            );
+        return res.json({ user });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to sync user profile.",
+          "server/sync-user-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/projects",
+    sandboxGuard,
+    strictSupabaseApiAuthMiddleware,
+    async (req: AuthRequest, res) => {
+      try {
+        const uid = req.user?.uid;
+        if (!uid) return res.status(401).json({ error: "Unauthorized" });
+        const userProjects = deps.getUserProjects
+          ? await deps.getUserProjects(uid)
+          : await createSupabaseProjectsService(getSupabaseAdminClient()).getUserProjects(uid);
+        return res.json({ projects: userProjects });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to fetch projects.",
+          "server/projects-fetch-failed"
+        );
+      }
+    }
+  );
+
+  app.post(
+    "/api/projects",
+    sandboxGuard,
+    strictSupabaseApiAuthMiddleware,
+    async (req: AuthRequest, res) => {
+      try {
+        const uid = req.user?.uid;
+        if (!uid) return res.status(401).json({ error: "Unauthorized" });
+        const saved = deps.createOrUpdateProject
+          ? await deps.createOrUpdateProject(uid, req.body)
+          : await createSupabaseProjectsService(getSupabaseAdminClient()).createOrUpdateProject(
+              uid,
+              req.body
+            );
+        return res.json({ project: saved });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to save project.",
+          "server/projects-save-failed"
+        );
+      }
+    }
+  );
+
+  app.delete(
+    "/api/projects/:id",
+    sandboxGuard,
+    strictSupabaseApiAuthMiddleware,
+    async (req: AuthRequest, res) => {
+      try {
+        const uid = req.user?.uid;
+        const projectId = String(req.params.id ?? "").trim();
+        if (!uid || !projectId || projectId.length > 128) {
+          return res.status(400).json({ error: "Invalid request" });
+        }
+        if (deps.deleteUserProject) {
+          await deps.deleteUserProject(uid, projectId);
+        } else {
+          await createSupabaseProjectsService(getSupabaseAdminClient()).deleteUserProject(
+            uid,
+            projectId
+          );
+        }
+        return res.json({ success: true });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to delete project.",
+          "server/projects-delete-failed"
+        );
+      }
+    }
+  );
+
+  // =========================================================================
+  // 6. SUPABASE STORAGE PRIVÉ (`pdi-project-files` + `public.project_files`)
+  //    LOT P0-03 : Protection anti-IDOR stricte & vérification `project_members`
+  // =========================================================================
+  app.get(
+    "/api/files",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    async (req: SupabaseAuthRequest, res) => {
+      try {
+        const session = req.supabaseSession;
+        if (!session) return res.status(401).json({ error: "Unauthorized" });
+
+        // Rejet explicite de toute tentative d'injection d'ownerId dans la query
+        const requestedOwnerId =
+          typeof req.query?.ownerId === "string"
+            ? req.query.ownerId.trim()
+            : typeof req.query?.owner_id === "string"
+              ? req.query.owner_id.trim()
+              : "";
+        if (requestedOwnerId && requestedOwnerId !== session.userId) {
+          return res.status(403).json({
+            error: "Forbidden: Client ownerId override is strictly prohibited.",
+            code: "storage/forbidden-owner-override",
+          });
+        }
+
+        const projectId =
+          typeof req.query?.projectId === "string" && req.query.projectId.trim().length > 0
+            ? req.query.projectId.trim()
+            : undefined;
+        const storage = createSupabaseStorageService(getSupabaseAdminClient());
+        const files = await storage.listUserFiles(
+          session.userId,
+          projectId,
+          session.isSuperAdmin
+        );
+        return res.json({ ok: true, files });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Impossible de lister les fichiers projet.",
+          "storage/list-failed"
+        );
+      }
+    }
+  );
+
+  app.post(
+    "/api/files",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    async (req: SupabaseAuthRequest, res) => {
+      try {
+        const session = req.supabaseSession;
+        if (!session) return res.status(401).json({ error: "Unauthorized" });
+
+        // Rejet explicite de toute tentative d'injection d'ownerId / userId dans le corps de la requête
+        const bodyOwnerId =
+          typeof req.body?.ownerId === "string"
+            ? req.body.ownerId.trim()
+            : typeof req.body?.owner_id === "string"
+              ? req.body.owner_id.trim()
+              : typeof req.body?.userId === "string"
+                ? req.body.userId.trim()
+                : "";
+        if (bodyOwnerId && bodyOwnerId !== session.userId) {
+          return res.status(403).json({
+            error: "Forbidden: Client ownerId override is strictly prohibited.",
+            code: "storage/forbidden-owner-override",
+          });
+        }
+
+        const { projectId, fileName, mimeType, contentBase64 } = req.body ?? {};
+        if (
+          typeof projectId !== "string" ||
+          typeof fileName !== "string" ||
+          typeof contentBase64 !== "string"
+        ) {
+          return res.status(400).json({
+            error: "Paramètres projectId, fileName et contentBase64 requis.",
+            code: "storage/invalid-upload",
+          });
+        }
+        const storage = createSupabaseStorageService(getSupabaseAdminClient());
+        const file = await storage.uploadProjectFile({
+          userId: session.userId,
+          projectId,
+          fileName,
+          mimeType: typeof mimeType === "string" ? mimeType : "application/octet-stream",
+          contentBase64,
+          isSuperAdmin: session.isSuperAdmin,
+          requestedOwnerId: bodyOwnerId || undefined,
+        });
+        return res.status(201).json({ ok: true, file });
+      } catch (err: any) {
+        if (err instanceof StorageAuthorizationError) {
+          return res.status(err.statusCode).json({
+            error: err.message,
+            code: err.code,
+          });
+        }
+        if (
+          err instanceof Error &&
+          /Invalid file name|Unsupported MIME type|File size must be|Invalid owner UUID/i.test(
+            err.message
+          )
+        ) {
+          return res.status(400).json({
+            error: err.message,
+            code: "storage/validation-error",
+          });
+        }
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Impossible de téléverser le fichier dans Supabase Storage.",
+          "storage/upload-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/files/:id/signed-url",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    async (req: SupabaseAuthRequest, res) => {
+      try {
+        const session = req.supabaseSession;
+        if (!session) return res.status(401).json({ error: "Unauthorized" });
+        const fileId = String(req.params.id ?? "").trim();
+        if (!fileId || fileId.length > 128) {
+          return res.status(400).json({ error: "Identifiant de fichier invalide." });
+        }
+        const expectedProjectId =
+          typeof req.query?.projectId === "string" && req.query.projectId.trim().length > 0
+            ? req.query.projectId.trim()
+            : undefined;
+        const storage = createSupabaseStorageService(getSupabaseAdminClient());
+        const signed = await storage.createSignedDownloadUrl(
+          session.userId,
+          fileId,
+          session.isSuperAdmin,
+          expectedProjectId
+        );
+        if (!signed) {
+          return res.status(404).json({
+            error: "Fichier introuvable ou accès refusé.",
+            code: "storage/not-found",
+          });
+        }
+        return res.json({ ok: true, ...signed });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Impossible de générer une URL signée Supabase Storage.",
+          "storage/signed-url-failed"
+        );
+      }
+    }
+  );
+
+  app.delete(
+    "/api/files/:id",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    async (req: SupabaseAuthRequest, res) => {
+      try {
+        const session = req.supabaseSession;
+        if (!session) return res.status(401).json({ error: "Unauthorized" });
+        const fileId = String(req.params.id ?? "").trim();
+        if (!fileId || fileId.length > 128) {
+          return res.status(400).json({ error: "Identifiant de fichier invalide." });
+        }
+        const expectedProjectId =
+          typeof req.query?.projectId === "string" && req.query.projectId.trim().length > 0
+            ? req.query.projectId.trim()
+            : undefined;
+        const storage = createSupabaseStorageService(getSupabaseAdminClient());
+        const deleted = await storage.deleteProjectFile(
+          session.userId,
+          fileId,
+          session.isSuperAdmin,
+          expectedProjectId
+        );
+        if (!deleted) {
+          return res.status(404).json({
+            error: "Fichier introuvable ou accès refusé.",
+            code: "storage/not-found",
+          });
+        }
+        return res.json({ ok: true, deleted: true });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Impossible de supprimer le fichier.",
+          "storage/delete-failed"
+        );
+      }
+    }
+  );
+
+  // =========================================================================
+  // 6-BIS. PARTAGE CONTRÔLÉ DES DIAGRAMMES INTERACTIFS (LOT P0-04)
+  // =========================================================================
+  app.post(
+    "/api/diagrams/:id/share",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    async (req: SupabaseAuthRequest, res) => {
+      try {
+        const session = req.supabaseSession;
+        if (!session) return res.status(401).json({ error: "Unauthorized" });
+        const diagramId = String(req.params.id ?? "").trim();
+        if (!diagramId || diagramId.length > 128) {
+          return res.status(400).json({
+            error: "Identifiant de diagramme invalide.",
+            code: "diagram/invalid-id",
+          });
+        }
+        if (typeof req.body?.isShared !== "boolean") {
+          return res.status(400).json({
+            error: "Le paramètre booléen 'isShared' est requis.",
+            code: "diagram/invalid-share-payload",
+          });
+        }
+
+        const business = createSupabaseBusinessActionsService(getSupabaseAdminClient());
+        const result = await business.setInteractiveDiagramSharing({
+          actorUserId: session.userId,
+          isSuperAdmin: session.isSuperAdmin,
+          diagramId,
+          isShared: req.body.isShared,
+          projectId:
+            req.body?.projectId !== undefined
+              ? typeof req.body.projectId === "string"
+                ? req.body.projectId
+                : null
+              : undefined,
+        });
+
+        if (!result.ok) {
+          return res.status(result.statusCode).json({
+            error: result.error,
+            code: result.code,
+          });
+        }
+
+        return res.json({
+          ok: true,
+          diagram: result.diagram,
+        });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Impossible de mettre à jour l'état de partage du diagramme.",
+          "diagram/share-failed"
+        );
+      }
+    }
+  );
+
+  // =========================================================================
+  // 7. PIPELINE OCR & DÉTECTION TOPOLOGIQUE ISOMÉTRIE (0 API EXTERNE / LOCAL)
   // =========================================================================
   app.post("/api/sketch/detect-iso", async (_req, res) => {
-    // L'application fonctionne en 0 API externe (détection locale autonome / pointage assisté)
     return res.json({
       success: true,
       data: null,
@@ -566,7 +1168,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     } else {
       const distPath = options.distPath ?? path.join(process.cwd(), "dist");
 
-      // Protection Path Traversal & Dotfiles pour les requêtes statiques (Section E4)
       app.use((req, res, next) => {
         if (req.path.includes("..") || req.path.includes("/.") || req.path.startsWith("/.")) {
           return res.status(403).type("text/plain").send("Forbidden: Invalid path syntax");
@@ -574,9 +1175,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         next();
       });
 
-      // STAGING-00-B4-FIX-ENV-02 (Partie C) :
-      // Sert index.html avec injection de la configuration publique runtime minimale validée
-      // AVANT le chargement des modules frontend (zéro secret, zéro URL DB, zéro identifiant).
       const sendRuntimeConfiguredIndexHtml = (_req: express.Request, res: express.Response) => {
         try {
           const indexPath = path.join(distPath, "index.html");
@@ -598,8 +1196,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
 
       app.get(["/", "/index.html"], sendRuntimeConfiguredIndexHtml);
 
-      // PATCH 017G : index.html ne doit jamais etre mis en cache, sinon il
-      // continue de pointer vers des assets haches qui n existent plus.
       app.use(
         express.static(distPath, {
           index: false,
@@ -610,12 +1206,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         })
       );
 
-      // PATCH 017G : sonde de diagnostic des assets (Section E6 & FIX-ENV-02 : minimisée en mode strict/Cloud Run)
       app.get("/api/health/assets", (_req, res) => {
         if (deliveryMode.strictSecurityMode && !runtimeEnv.ENABLE_ASSET_DIAGNOSTICS) {
           return res.json({
             status: "ok",
-            ready: fs.existsSync(distPath) && fs.existsSync(path.join(distPath, "index.html"))
+            ready: fs.existsSync(distPath) && fs.existsSync(path.join(distPath, "index.html")),
           });
         }
         try {
@@ -633,9 +1228,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         }
       });
 
-      // PATCH 017H : route de secours pour les styles. Certaines plateformes
-      // repondent 403 sur /assets/*.css ; /api/* reste accessible. On concatene
-      // les CSS presents dans dist/assets et on les sert en text/css.
       app.get("/api/style/main.css", (_req, res) => {
         try {
           const assetsDir = path.join(distPath, "assets");
@@ -658,13 +1250,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
         }
       });
 
-      // VERCEL-API-01 : aucune route /api/* inconnue ne doit tomber dans le fallback HTML SPA
       app.use("/api", createApiNotFoundHandler());
 
       app.get("*", (req, res) => {
-        // PATCH 017G : ne jamais renvoyer index.html a la place d un asset.
-        // C est ce fallback qui masquait l absence du bundle CSS : le navigateur
-        // recevait du HTML en text/html et ignorait la feuille sans erreur.
         if (path.extname(req.path)) {
           res.status(404).type("text/plain").send("Asset not found");
           return;
@@ -676,7 +1264,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
     app.use("/api", createApiNotFoundHandler());
   }
 
-  // Middleware global de gestion des erreurs de parsing (400 / 413) et d'erreurs internes (500) en fin de chaîne (SEC-01-FIX-07-R1 D2.4 & D3)
   app.use(createGlobalExpressErrorHandler());
 
   const server = await new Promise<Server>((resolve, reject) => {

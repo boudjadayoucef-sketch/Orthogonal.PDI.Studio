@@ -29,7 +29,7 @@ import {
   resolveStageTransition
 } from "../../pdi/app/PdiUnifiedApp";
 import { isCoherentAuthorizedLoginResult } from "../../pdi/auth/PdiAuthPage";
-import type { PdiUserProfile, WorkspaceSessionResolution } from "../../lib/firebase";
+import type { PdiUserProfile, WorkspaceSessionResolution } from "../../types/pdiAuthTypes";
 
 interface Deferred<T> {
   promise: Promise<T>;

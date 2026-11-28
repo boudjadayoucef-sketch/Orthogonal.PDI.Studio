@@ -31,8 +31,11 @@ import {
   Trash2,
   Plus
 } from "lucide-react";
-import { onSnapshot, collection, doc, setDoc, deleteDoc } from "firebase/firestore";
-import { db } from "../lib/firebase";
+import {
+  fetchInteractiveDiagramsFromSupabase,
+  upsertInteractiveDiagramInSupabase,
+  deleteInteractiveDiagramFromSupabase,
+} from "../lib/supabaseData";
 import { COLD_BENDING_DATA } from "../data/fascicules";
 import DriveLinkConverter from "./DriveLinkConverter";
 
@@ -138,49 +141,41 @@ export default function InteractiveDiagrams({ isAdmin = false, isSuperAdmin = fa
   const [activeTab, setActiveTab] = useState<"interactif" | "officiel" | "sync">("interactif");
   const [plansList, setPlansList] = useState(ORIGINAL_PLANS);
   
-  // Real-time Firestore sync
+  // Supabase sync for interactive diagrams (`public.interactive_diagrams`)
   useEffect(() => {
-    const unsubscribe = onSnapshot(collection(db, "plans"), async (snapshot) => {
-      if (snapshot.empty) {
-        console.log("Firestore collection empty, seeding with default plans...");
-        for (const plan of ORIGINAL_PLANS) {
-          try {
-            await setDoc(doc(db, "plans", plan.id), plan);
-          } catch (e) {
-            console.error("Seeding error for plan: " + plan.id, e);
-          }
+    let active = true;
+    const loadPlans = async () => {
+      try {
+        const remotePlans = await fetchInteractiveDiagramsFromSupabase();
+        if (!active) return;
+        if (remotePlans.length === 0) {
+          setPlansList(ORIGINAL_PLANS);
+          return;
         }
-        setPlansList(ORIGINAL_PLANS);
-      } else {
-        const list: any[] = [];
-        snapshot.forEach((doc) => {
-          const data = doc.data();
-          const id = doc.id;
-          const src = LOCAL_IMAGE_MAP[id] || data.src;
-          list.push({ id, ...data, src });
-        });
-
-        // Merge keeping local image assets for official plans
-        const mergedList = [...ORIGINAL_PLANS];
-        list.forEach(p => {
+        const mergedList: any[] = [...ORIGINAL_PLANS];
+        remotePlans.forEach((p: any) => {
+          const src = LOCAL_IMAGE_MAP[p.id] || p.src;
           const idx = mergedList.findIndex(orig => orig.id === p.id);
           if (idx !== -1) {
-            mergedList[idx] = { 
-              ...mergedList[idx], 
-              ...p, 
-              src: LOCAL_IMAGE_MAP[p.id] || mergedList[idx].src 
+            mergedList[idx] = {
+              ...mergedList[idx],
+              ...p,
+              src: LOCAL_IMAGE_MAP[p.id] || mergedList[idx].src
             };
           } else {
-            mergedList.push(p);
+            mergedList.push({ ...p, src });
           }
         });
         setPlansList(mergedList);
+      } catch (err) {
+        console.warn("Supabase diagrams loading error (using offline default fallback): ", err);
+        if (active) setPlansList(ORIGINAL_PLANS);
       }
-    }, (err) => {
-      console.warn("Firestore loading error (using offline default fallback): ", err);
-      setPlansList(ORIGINAL_PLANS);
-    });
-    return () => unsubscribe();
+    };
+    void loadPlans();
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Plan Edit states
@@ -197,7 +192,7 @@ export default function InteractiveDiagrams({ isAdmin = false, isSuperAdmin = fa
     e.preventDefault();
     if (!editTitle.trim() || !editSrc.trim()) return;
     try {
-      await setDoc(doc(db, "plans", editingPlan.id), {
+      const updatedPlan = {
         id: editingPlan.id,
         title: editTitle,
         fascicule: editFascicule,
@@ -206,7 +201,9 @@ export default function InteractiveDiagrams({ isAdmin = false, isSuperAdmin = fa
         src: editSrc,
         caption: editCaption,
         tags: editTags.split(",").map(t => t.trim()).filter(Boolean)
-      });
+      };
+      await upsertInteractiveDiagramInSupabase(updatedPlan);
+      setPlansList(prev => prev.map(p => (p.id === updatedPlan.id ? { ...p, ...updatedPlan } : p)));
       setEditingPlan(null);
     } catch (err) {
       console.error("Error saving plan edit: ", err);
@@ -214,11 +211,12 @@ export default function InteractiveDiagrams({ isAdmin = false, isSuperAdmin = fa
   };
 
   const handleDeletePlan = async (planId: string) => {
-    if (!confirm("Voulez-vous vraiment supprimer ce document technique ? Cette action est irréversible dans Firestore.")) return;
+    if (!confirm("Voulez-vous vraiment supprimer ce document technique ? Cette action est irréversible dans Supabase.")) return;
     try {
-      await deleteDoc(doc(db, "plans", planId));
+      await deleteInteractiveDiagramFromSupabase(planId);
+      setPlansList(prev => prev.filter(p => p.id !== planId));
     } catch (err) {
-      console.error("Error deleting plan from Firestore: ", err);
+      console.error("Error deleting plan from Supabase: ", err);
     }
   };
   
@@ -1749,7 +1747,8 @@ export default function InteractiveDiagrams({ isAdmin = false, isSuperAdmin = fa
                     };
 
                     try {
-                      await setDoc(doc(db, "plans", newPlan.id), newPlan);
+                      await upsertInteractiveDiagramInSupabase(newPlan);
+                      setPlansList(prev => [...prev, newPlan]);
                       setUploadSuccess(true);
                       setUploadError(null);
                       

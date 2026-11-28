@@ -324,31 +324,19 @@ describe("MIG-05-FIX-01 — Test A : Absence d'initialisation Firebase au démar
     expect(unifiedSource).toContain('import("../../components/GoogleDriveWorkspace")');
     expect(unifiedSource).toContain('import("../feedback/PdiFeedbackModal")');
 
-    // PdiAuthPage et PdiFeedbackModal conservent leurs capacités Firebase en import dynamique paresseux
-    expect(authPageSource).not.toMatch(/^\s*import\s+.*from\s+["']\.\.\/\.\.\/lib\/firebase["']/m);
-    expect(authPageSource).toContain('import("../../lib/firebase")');
-    expect(feedbackSource).not.toMatch(/^\s*import\s+.*from\s+["']\.\.\/\.\.\/lib\/firebase["']/m);
-    expect(feedbackSource).toContain('import("../../lib/firebase")');
+    // MIG-06 : Plus aucun import Firebase (ni statique ni dynamique) dans PdiAuthPage et PdiFeedbackModal
+    expect(authPageSource).not.toContain("lib/firebase");
+    expect(feedbackSource).not.toContain("lib/firebase");
+    expect(authPageSource).toContain("supabaseData");
+    expect(feedbackSource).toContain("supabaseData");
   });
 
-  it("A4 — Serveur Express : /api/auth/sync-user et /api/projects exigent strictement Supabase (0 fallback Firebase) tandis que /api/admin/set-user-role préserve le fallback Firebase", async () => {
+  it("A4 — Serveur Express : /api/auth/sync-user, /api/projects et /api/admin/set-user-role exigent strictement Supabase (0 fallback Firebase)", async () => {
     const TEST_SUPABASE_URL = "https://mig05testproj.supabase.co";
     const ACTIVE_UUID = "7243efe7-113d-45f2-8f2e-044799b25ff0";
     const ACTIVE_EMAIL = "orthogonaleng@gmail.com";
     const validSbJwt = makeSupabaseJwt(ACTIVE_UUID, ACTIVE_EMAIL, TEST_SUPABASE_URL);
 
-    const verifyIdTokenSpy = vi.fn(async (token: string) => {
-      if (token === "legacy_firebase_superadmin_token") {
-        return {
-          uid: "firebase_legacy_sa_01",
-          email: "legacy-admin@orthogonal.dz",
-          email_verified: true,
-          role: "super_admin",
-        };
-      }
-      throw new Error("Invalid Firebase token");
-    });
-    const setCustomUserClaimsSpy = vi.fn(async () => undefined);
     const getUserProjectsSpy = vi.fn(async (uid: string) => [{ id: 1, user_id: uid, name: "Iso 1" }]);
     const getOrCreateUserSpy = vi.fn(async (uid: string, email: string) => ({ id: 1, uid, email }));
 
@@ -397,12 +385,6 @@ describe("MIG-05-FIX-01 — Test A : Absence d'initialisation Firebase au démar
       },
       dependencies: {
         supabaseAuthGateway: gateway,
-        getAdminAuth: () =>
-          ({
-            verifyIdToken: verifyIdTokenSpy,
-            setCustomUserClaims: setCustomUserClaimsSpy,
-          }) as any,
-        getAdminDb: () => ({ collection: vi.fn() }) as any,
         getUserProjects: getUserProjectsSpy as any,
         getOrCreateUser: getOrCreateUserSpy as any,
       },
@@ -434,8 +416,7 @@ describe("MIG-05-FIX-01 — Test A : Absence d'initialisation Firebase au démar
         undefined
       );
 
-      // 2. Un jeton Firebase hérité est STRICTEMENT rejeté (401) sur /api/projects et /api/auth/sync-user
-      //    avec 0 appel à verifyIdToken() !
+      // 2. Un jeton Firebase hérité est STRICTEMENT rejeté (401) sur /api/projects, /api/auth/sync-user et /api/admin/set-user-role
       const fbProjectsRes = await fetch(`${baseUrl}/api/projects`, {
         headers: { Authorization: "Bearer legacy_firebase_superadmin_token" },
       });
@@ -452,9 +433,7 @@ describe("MIG-05-FIX-01 — Test A : Absence d'initialisation Firebase au démar
         body: JSON.stringify({ displayName: "Legacy" }),
       });
       expect(fbSyncRes.status).toBe(401);
-      expect(verifyIdTokenSpy).toHaveBeenCalledTimes(0);
 
-      // 3. /api/admin/set-user-role préserve le fallback Firebase (non cassée dans MIG-05-FIX-01)
       const fbAdminRes = await fetch(`${baseUrl}/api/admin/set-user-role`, {
         method: "POST",
         headers: {
@@ -463,9 +442,7 @@ describe("MIG-05-FIX-01 — Test A : Absence d'initialisation Firebase au démar
         },
         body: JSON.stringify({ targetUid: "legacy_target_uid", role: "admin" }),
       });
-      expect(fbAdminRes.status).toBe(200);
-      expect(verifyIdTokenSpy).toHaveBeenCalledTimes(1);
-      expect(setCustomUserClaimsSpy).toHaveBeenCalledWith("legacy_target_uid", { role: "admin" });
+      expect(fbAdminRes.status).toBe(401);
     } finally {
       await started.close();
     }

@@ -13,7 +13,16 @@
  */
 
 import type { Request, Response, NextFunction, RequestHandler } from "express";
-import { getServerAdminAuth } from "../../lib/firebase-admin.js";
+import { classifyServerDatabaseError } from "../../server/supabaseRepositories.js";
+import {
+  isSyntheticSandboxToken,
+  isSyntheticSandboxUid,
+} from "../../lib/stagingSandbox.js";
+import {
+  isLikelySupabaseAccessToken,
+  type SupabaseSessionVerificationResult,
+  type SupabaseVerifiedSession,
+} from "../../server/supabaseAuth.js";
 import type { PdiAccountType, PdiSubscriptionPlan } from "../../types/pdiAuthTypes.js";
 import {
   getPaymentConfigForCountry,
@@ -27,17 +36,28 @@ export interface VerifiedOrderTokenClaims {
   email_verified?: boolean;
   name?: string;
   role?: string;
+  auth_provider?: "supabase";
   [key: string]: unknown;
 }
 
 export interface PendingOrderRequest extends Request {
   user?: VerifiedOrderTokenClaims;
+  supabaseSession?: SupabaseVerifiedSession;
 }
 
 export interface PendingOrderRouteDeps {
   pendingOrderRepository: PendingOrderRepository;
+  /**
+   * Vérification autoritative serveur du JWT Supabase + `public.profiles`.
+   */
+  verifySupabaseToken?: (token: string) => Promise<SupabaseSessionVerificationResult | null>;
+  expectedSupabaseUrl?: string;
+  /**
+   * Injecteur de vérification pure pour tests unitaires isolés uniquement (zéro SDK Firebase).
+   */
   verifyIdToken?: (token: string) => Promise<VerifiedOrderTokenClaims>;
   resolvePaymentConfig?: typeof getPaymentConfigForCountry;
+  assertDatabaseReady?: () => void;
 }
 
 const VALID_PLANS: ReadonlySet<PdiAccountType> = new Set([
@@ -62,9 +82,6 @@ const VALID_PROVIDERS: ReadonlySet<PdiPaymentProvider> = new Set([
  * for `POST /api/payments/orders` with injectable dependencies for real HTTP testing without production side-effects.
  */
 export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHandler[] {
-  const verifyToken =
-    deps.verifyIdToken ??
-    ((token: string) => getServerAdminAuth().verifyIdToken(token) as Promise<VerifiedOrderTokenClaims>);
   const resolveConfig = deps.resolvePaymentConfig ?? getPaymentConfigForCountry;
 
   const requireOrderAuth: RequestHandler = async (
@@ -72,6 +89,13 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
     res: Response,
     next: NextFunction
   ) => {
+    if (req.headers["x-pdi-sandbox-identity"]) {
+      return res.status(401).json({
+        error: "Unauthorized: Synthetic Sandbox identity is strictly forbidden on server",
+        code: "auth/synthetic-identity-forbidden"
+      });
+    }
+
     const authHeader = req.headers.authorization;
     if (!authHeader || typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
       return res.status(401).json({
@@ -88,8 +112,74 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
       });
     }
 
+    if (isSyntheticSandboxToken(token)) {
+      return res.status(401).json({
+        error: "Unauthorized: Synthetic Sandbox identity is strictly forbidden on server",
+        code: "auth/synthetic-identity-forbidden"
+      });
+    }
+
+    // VERCEL-API-01-FIX-03 (FIX A) :
+    // 1. Si le jeton est un JWT Supabase (iss se terminant par /auth/v1), il est vérifié
+    //    EXCLUSIVEMENT via le mécanisme serveur Supabase (jamais de fallback vers Firebase verifyIdToken).
+    const isSupabaseCandidate =
+      isLikelySupabaseAccessToken(token, deps.expectedSupabaseUrl) ||
+      isLikelySupabaseAccessToken(token);
+    if (isSupabaseCandidate) {
+      if (!deps.verifySupabaseToken) {
+        return res.status(503).json({
+          error: "Service Unavailable: Supabase server authentication is not configured.",
+          code: "server/supabase-auth-unconfigured"
+        });
+      }
+
+      const supabaseResult = await deps.verifySupabaseToken(token);
+      if (!supabaseResult) {
+        return res.status(503).json({
+          error: "Service Unavailable: Supabase server authentication is not configured.",
+          code: "server/supabase-auth-unconfigured"
+        });
+      }
+
+      if ("code" in supabaseResult) {
+        return res.status(supabaseResult.httpStatus).json({
+          error: supabaseResult.error,
+          code: supabaseResult.code,
+          ...(supabaseResult.profileStatus ? { profileStatus: supabaseResult.profileStatus } : {})
+        });
+      }
+
+      const session = supabaseResult.session;
+      req.supabaseSession = session;
+      req.user = {
+        uid: session.userId,
+        sub: session.userId,
+        email: session.email,
+        email_verified: session.emailConfirmed,
+        name: session.profile.name,
+        role: session.role,
+        auth_provider: "supabase"
+      };
+      return next();
+    }
+
+    // 2. Si aucun vérificateur de test isolé n'est injecté, refuser tout jeton non-Supabase
+    if (!deps.verifyIdToken) {
+      if (!deps.verifySupabaseToken) {
+        return res.status(503).json({
+          error: "Service Unavailable: Supabase server authentication is not configured.",
+          code: "server/supabase-auth-unconfigured"
+        });
+      }
+      return res.status(401).json({
+        error: "Unauthorized: Valid Supabase Bearer token required",
+        code: "auth/supabase-token-required"
+      });
+    }
+
+    // 3. Vérificateur injecté (tests unitaires isolés uniquement — zéro SDK Firebase)
     try {
-      const decoded = await verifyToken(token);
+      const decoded = await deps.verifyIdToken(token);
       if (
         !decoded ||
         typeof decoded.uid !== "string" ||
@@ -101,9 +191,20 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
         });
       }
 
+      if (
+        isSyntheticSandboxUid(decoded.uid) ||
+        (decoded as Record<string, unknown>).sandbox_synthetic === true
+      ) {
+        return res.status(401).json({
+          error: "Unauthorized: Synthetic Sandbox identity is strictly forbidden on server",
+          code: "auth/synthetic-identity-forbidden"
+        });
+      }
+
       req.user = {
         ...decoded,
-        uid: decoded.uid.trim()
+        uid: decoded.uid.trim(),
+        auth_provider: "supabase"
       };
       return next();
     } catch (err: any) {
@@ -249,7 +350,12 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
         });
       }
 
-      // 7. Create pending order via authoritative repository (ignoring any client-supplied uid/orderId/status)
+      // 7. Vérification préalable de disponibilité de la base Supabase avant persistance
+      if (typeof deps.assertDatabaseReady === "function") {
+        deps.assertDatabaseReady();
+      }
+
+      // 8. Create pending order via authoritative repository (ignoring any client-supplied uid/orderId/status)
       const order = await deps.pendingOrderRepository.createPendingOrder({
         verifiedUserUid: verifiedUid,
         verifiedUserEmail: verifiedEmail,
@@ -272,6 +378,15 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
 
       return res.status(201).json({ order });
     } catch (err: any) {
+      const dbErr = classifyServerDatabaseError(err);
+      if (dbErr) {
+        console.error("[Orders API Supabase Database Error]:", dbErr.code);
+        return res.status(dbErr.httpStatus).json({
+          error: dbErr.message,
+          code: dbErr.code
+        });
+      }
+
       console.error("[Orders API Error]:", err?.message || err);
       return res.status(500).json({
         error: "Failed to create authoritative pending order.",

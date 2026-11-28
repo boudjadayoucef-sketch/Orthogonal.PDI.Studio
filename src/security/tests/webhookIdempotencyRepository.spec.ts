@@ -16,7 +16,6 @@
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import crypto from "node:crypto";
-import { Timestamp } from "firebase-admin/firestore";
 import {
   createWebhookIdempotencyRepository,
   deriveWebhookEventDocumentId,
@@ -104,8 +103,8 @@ function createTransactionalFirestoreBackingStore() {
     if (!obj) return undefined;
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(obj)) {
-      if (v instanceof Timestamp) {
-        out[k] = Timestamp.fromMillis(v.toMillis());
+      if (v instanceof Date) {
+        out[k] = new Date(v.getTime());
       } else if (v && typeof v === "object" && !Array.isArray(v)) {
         out[k] = cloneRecord(v as Record<string, unknown>);
       } else {
@@ -431,7 +430,7 @@ describe("SEC-01-FIX-06-R1 — Durable Webhook Idempotency (T1 à T12)", () => {
     expect(storedProcessing?.status).toBe("processing");
     expect(storedProcessing?.attemptCount).toBe(1);
     expect(storedProcessing?.leaseToken).toBeTruthy();
-    expect(storedProcessing?.leaseExpiresAt).toBeInstanceOf(Timestamp);
+    expect(storedProcessing?.leaseExpiresAt).toBeInstanceOf(Date);
     expect(storedProcessing?.completedAt).toBeNull();
   });
 
@@ -469,7 +468,7 @@ describe("SEC-01-FIX-06-R1 — Durable Webhook Idempotency (T1 à T12)", () => {
     expect(res1.jsonBody?.associated).toBe(true);
     expect(store.getIdempotencyDoc("evt_t2_completed_001")?.status).toBe("completed");
     expect(store.getIdempotencyDoc("evt_t2_completed_001")?.leaseToken).toBeNull();
-    expect(store.getIdempotencyDoc("evt_t2_completed_001")?.completedAt).toBeInstanceOf(Timestamp);
+    expect(store.getIdempotencyDoc("evt_t2_completed_001")?.completedAt).toBeInstanceOf(Date);
 
     const orderWritesBeforeSecond = store.docWrites.filter(
       (w) => w.collection === AUTHORITATIVE_PENDING_ORDER_COLLECTION
@@ -922,7 +921,7 @@ describe("SEC-01-FIX-06-R1 — Durable Webhook Idempotency (T1 à T12)", () => {
     expect(finalEventDoc?.status).toBe("completed");
     expect(finalEventDoc?.attemptCount).toBe(2);
     expect(finalEventDoc?.leaseToken).toBeNull();
-    expect(finalEventDoc?.completedAt).toBeInstanceOf(Timestamp);
+    expect(finalEventDoc?.completedAt).toBeInstanceOf(Date);
 
     const associationWriteEntries = store.docWrites.filter(
       (w) =>

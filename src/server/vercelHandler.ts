@@ -93,6 +93,27 @@ export function resolveVercelRuntimeEnv(
     return clonedEnv;
   }
 
+  // VERCEL-API-01-FIX-02 :
+  // Sur Vercel Serverless en mode production (`VERCEL=1` et `NODE_ENV=production`),
+  // si ni `PDI_ENV` ni `VITE_PDI_ENV` ne sont définis dans l'environnement Vercel,
+  // aligner explicitement le couple (`PDI_ENV=production`, `VITE_PDI_ENV=production`).
+  // Toute définition partielle, contradictoire ou positionnée à `sandbox` est laissée intacte
+  // afin que les garde-fous fail-closed (`FRONTEND_SERVER_ENV_MISMATCH`, `SANDBOX_FORBIDDEN_IN_PRODUCTION`,
+  // `AMBIGUOUS_PDI_ENV`) bloquent immédiatement la configuration invalide.
+  const hasExplicitPdiEnv =
+    typeof clonedEnv.PDI_ENV === "string" && clonedEnv.PDI_ENV.trim().length > 0;
+  const hasExplicitVitePdiEnv =
+    typeof clonedEnv.VITE_PDI_ENV === "string" && clonedEnv.VITE_PDI_ENV.trim().length > 0;
+
+  if (
+    clonedEnv.NODE_ENV === "production" &&
+    !hasExplicitPdiEnv &&
+    !hasExplicitVitePdiEnv
+  ) {
+    clonedEnv.PDI_ENV = "production";
+    clonedEnv.VITE_PDI_ENV = "production";
+  }
+
   const candidateHosts = [
     clonedEnv.VERCEL_PROJECT_PRODUCTION_URL,
     clonedEnv.VERCEL_URL,

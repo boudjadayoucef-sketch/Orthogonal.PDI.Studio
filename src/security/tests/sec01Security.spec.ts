@@ -588,41 +588,50 @@ describe("SEC-01-FIX-01 : Sécurité Atomique Frontend / Serveur / Auth / Webhoo
   });
 
   // =========================================================================
-  // 6. AUDIT STATIQUE DES RÈGLES FIRESTORE (DENY BY DEFAULT & SANS AUTORITÉ EMAIL)
+  // 6. AUDIT STATIQUE DES RÈGLES RLS SUPABASE (MIG-06 — FIRESTORE SUPPRIMÉ)
   // =========================================================================
-  describe("C — Audit Statique des Règles Firestore", () => {
-    it("C1: firestore.rules n'a AUCUNE autorisation Super Admin basée sur l'adresse email", () => {
-      const rulesPath = path.resolve(process.cwd(), "firestore.rules");
-      const rulesContent = fs.readFileSync(rulesPath, "utf-8");
+  describe("C — Audit Statique des Règles RLS Supabase (MIG-06)", () => {
+    const coreRlsPath = path.resolve(
+      process.cwd(),
+      "supabase/migrations/20261123000200_mig02_supabase_rls_and_security.sql"
+    );
+    const mig06RlsPath = path.resolve(
+      process.cwd(),
+      "supabase/migrations/20261128000200_mig06_supabase_rls_and_storage.sql"
+    );
 
-      // Vérifie l'absence de toute condition email == dans isSuperAdmin
-      const isSuperAdminDecl = rulesContent.match(/function\s+isSuperAdmin\s*\(\)\s*\{([^}]+)\}/);
-      expect(isSuperAdminDecl).not.toBeNull();
-      const body = isSuperAdminDecl![1];
+    it("C1: firestore.rules est supprimé et les règles RLS Supabase n'ont AUCUNE autorisation Super Admin basée sur une adresse email codée en dur", () => {
+      expect(fs.existsSync(path.resolve(process.cwd(), "firestore.rules"))).toBe(false);
+      const rlsContent =
+        fs.readFileSync(coreRlsPath, "utf-8") + "\n" + fs.readFileSync(mig06RlsPath, "utf-8");
 
-      expect(body).not.toMatch(/request\.auth\.token\.email\s*==/);
-      expect(body).not.toContain("boudjada.youcef@gmail.com");
-      expect(body).not.toContain("superadmin@pdi-vision.dz");
-      expect(body).toContain('request.auth.token.role == "super_admin"');
-      expect(body).toContain('request.auth.token.email_verified == true');
+      expect(rlsContent).not.toContain("boudjada.youcef@gmail.com");
+      expect(rlsContent).not.toContain("superadmin@pdi-vision.dz");
+      expect(rlsContent).toContain("public.is_super_admin()");
+      expect(rlsContent).toContain("p.role = 'super_admin'");
+      expect(rlsContent).toContain("p.status = 'active'");
     });
 
-    it("C2: firestore.rules maintient le DENY BY DEFAULT", () => {
-      const rulesPath = path.resolve(process.cwd(), "firestore.rules");
-      const rulesContent = fs.readFileSync(rulesPath, "utf-8");
+    it("C2: Les migrations RLS Supabase maintiennent le DENY BY DEFAULT (ENABLE + FORCE ROW LEVEL SECURITY)", () => {
+      const coreRls = fs.readFileSync(coreRlsPath, "utf-8");
+      const mig06Rls = fs.readFileSync(mig06RlsPath, "utf-8");
 
-      expect(rulesContent).toContain("match /{document=**} {");
-      expect(rulesContent).toContain("allow read, write: if false;");
+      expect(coreRls).toContain("ENABLE ROW LEVEL SECURITY");
+      expect(coreRls).toContain("FORCE ROW LEVEL SECURITY");
+      expect(mig06Rls).toContain("ENABLE ROW LEVEL SECURITY");
+      expect(mig06Rls).toContain("FORCE ROW LEVEL SECURITY");
     });
 
-    it("C3: Les collections critiques ne comportent aucune écriture publique (allow create: if true)", () => {
-      const rulesPath = path.resolve(process.cwd(), "firestore.rules");
-      const rulesContent = fs.readFileSync(rulesPath, "utf-8");
+    it("C3: Les tables critiques Supabase ne comportent aucune écriture publique non authentifiée (anon)", () => {
+      const rlsContent =
+        fs.readFileSync(coreRlsPath, "utf-8") + "\n" + fs.readFileSync(mig06RlsPath, "utf-8");
 
-      // Pas de create public sur connection_logs ou password_requests
-      expect(rulesContent).not.toMatch(/match\s+\/connection_logs\/[^{]+\{\s*allow\s+create:\s*if\s+true;/);
-      expect(rulesContent).not.toMatch(/match\s+\/password_requests\/[^{]+\{\s*allow\s+create:\s*if\s+true;/);
-      expect(rulesContent).not.toMatch(/match\s+\/commercial_visits\/[^{]+\{\s*allow\s+create:\s*if\s+true;/);
+      expect(rlsContent).not.toMatch(/FOR\s+INSERT\s+TO\s+anon\s+WITH\s+CHECK\s*\(\s*true\s*\)/i);
+      expect(rlsContent).not.toMatch(/FOR\s+UPDATE\s+TO\s+anon/i);
+      expect(rlsContent).not.toMatch(/FOR\s+DELETE\s+TO\s+anon/i);
+      expect(rlsContent).toContain("REVOKE ALL ON TABLE");
+      expect(rlsContent).toContain("public.payment_webhook_events");
+      expect(rlsContent).toContain("FROM PUBLIC, anon, authenticated");
     });
   });
 

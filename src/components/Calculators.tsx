@@ -7,8 +7,7 @@ import { pdiFeuilleImpression017L, PDI_STYLE_IMPRESSION_017L } from "../pdi/impr
 import { useState, useRef, useEffect } from "react";
 import defaultLogo from "../assets/images/pdi-logo-horizontal.png";
 import { SPARE_PARTS_RULES, RIGHT_OF_WAY_TABLE, COLD_BENDING_DATA } from "../data/fascicules";
-import { collection, onSnapshot } from "firebase/firestore";
-import { db } from "../lib/firebase";
+import { subscribeWorkspaceProjectsFromSupabase } from "../lib/supabaseData";
 import { ParametricSlab, ParametricAbri, ParametricMassif, ParametricGate, OuvrageBlock, SlabType } from "../types";
 import {
   Calculator,
@@ -181,14 +180,10 @@ export default function Calculators() {
     epreuve: 150000
   });
 
-  // Real-time listener for PD&I projects from Firestore
+  // Real-time listener for PD&I projects from Supabase PostgreSQL (RLS)
   useEffect(() => {
-    const unsubscribe = onSnapshot(collection(db, "projects"), (snapshot) => {
-      const projectsList: Project[] = [];
-      snapshot.forEach((doc) => {
-        projectsList.push({ id: doc.id, ...doc.data() } as Project);
-      });
-      setProjects(projectsList);
+    const unsubscribe = subscribeWorkspaceProjectsFromSupabase((projectsList) => {
+      setProjects(projectsList as unknown as Project[]);
       setLoadingProjects(false);
     }, (error) => {
       console.error("Error loading projects in Calculators:", error);

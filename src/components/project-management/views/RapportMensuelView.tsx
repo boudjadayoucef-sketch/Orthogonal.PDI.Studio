@@ -6,7 +6,7 @@ import {
   FileText, Download, CheckCircle, Clock, AlertTriangle, Shield, Check, Layers,
   RefreshCw, Archive
 } from 'lucide-react';
-import { db, createNotification } from '../../../lib/firebase';
+import { createSupabaseNotification } from '../../../lib/supabaseData';
 import { pdiAlert } from '../../../pdi/ui/PdiNotice';
 import defaultLogo from '../../../assets/images/pdi-logo-horizontal.png';
 import { Project } from '../types';
@@ -279,15 +279,13 @@ export function RapportMensuelView({
 
       try {
         
-        await createNotification({
-          projectId: `backup_${reportYear}_${reportMonth}`,
+        await createSupabaseNotification({
+          title: "Sauvegarde Générale d'Archivage",
           projectName: "Sauvegarde Générale d'Archivage",
-          category: "status_change",
+          severity: "info",
           message: `📂 [ARCHIVAGE DE SÉCURITÉ COMPLET] L'utilisateur habilité (Superviseur) a généré, téléchargé et archivé localement la copie officielle de sauvegarde de l'État d'avancement des ouvrages et du Plan de Charge Mensuel pour ${currentMonthName} ${reportYear}.`,
-          authorName: "Administrateur Système",
-          authorEmail: "admin@pdi-pipeline.com",
-          authorRole: "Superviseur",
-          readBy: []
+          author: "Administrateur Système",
+          metadata: { backupPeriod: `${reportYear}_${reportMonth}` }
         });
         void pdiAlert(`Sauvegarde mensuelle effectuée avec succès ! Les états d'avancement et le plan de charge au format Word et PDF ont été téléchargés de manière sécurisée.`);
       } catch (notifErr) {

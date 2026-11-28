@@ -36,11 +36,10 @@ import {
   type SupabaseAdminOverviewData,
 } from "../../lib/supabaseAuth";
 import {
-  evaluateClientFirebaseInitGate,
-  getCountryRestrictionsFromFirebase,
-  getFirebaseProfiles,
-  getPaymentTransactionsFromFirebase,
-} from "../../lib/firebase";
+  fetchAccessibleProfilesFromSupabase,
+  fetchPublicCountryRestrictions,
+  fetchWorkspaceProjectsFromSupabase,
+} from "../../lib/supabaseData";
 import { isStagingSandboxMode } from "../../lib/stagingSandbox";
 import { startServer } from "../../../server";
 import {
@@ -1051,12 +1050,11 @@ describe("MIG-04-AUTH-01-FIX-02 — Supabase Auth Exclusif & Correction Identit�
     }
   });
 
-  it("10. Non-régression des services Firebase métier encore utilisés et isolation stricte côté serveur", () => {
-    // Services Firestore métier toujours exportés et opérationnels
-    expect(typeof getFirebaseProfiles).toBe("function");
-    expect(typeof getCountryRestrictionsFromFirebase).toBe("function");
-    expect(typeof getPaymentTransactionsFromFirebase).toBe("function");
-    expect(typeof evaluateClientFirebaseInitGate).toBe("function");
+  it("10. Non-régression des services Supabase métier et isolation stricte côté serveur", () => {
+    // Services Supabase métier exportés et opérationnels (0 dépendance Firebase)
+    expect(typeof fetchAccessibleProfilesFromSupabase).toBe("function");
+    expect(typeof fetchPublicCountryRestrictions).toBe("function");
+    expect(typeof fetchWorkspaceProjectsFromSupabase).toBe("function");
     expect(typeof isStagingSandboxMode).toBe("function");
     expect(typeof createSupabaseServerAuthGateway).toBe("function");
 

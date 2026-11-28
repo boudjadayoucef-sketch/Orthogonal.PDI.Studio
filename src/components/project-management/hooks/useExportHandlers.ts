@@ -1,8 +1,7 @@
 import React from 'react';
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
-import { doc, setDoc } from 'firebase/firestore';
-import { db } from '../../../lib/firebase';
+import { mergeWorkspaceProjectInSupabase } from '../../../lib/supabaseData';
 import { pdiAlert } from '../../../pdi/ui/PdiNotice';
 import defaultLogo from '../../../assets/images/pdi-logo-horizontal.png';
 import { pdiFeuilleImpression017L } from '../../../pdi/impression/pdiImpression017L';
@@ -1263,7 +1262,7 @@ export function useExportHandlers(options: UseExportHandlersOptions = {}) {
     }
 
     try {
-      await setDoc(doc(db, "projects", selectedProject.id), updatePayload, { merge: true });
+      await mergeWorkspaceProjectInSupabase(selectedProject.id, updatePayload);
     } catch (err) {
       console.error("Error updating contract field:", err);
     }
@@ -1464,19 +1463,13 @@ export function useExportHandlers(options: UseExportHandlersOptions = {}) {
       if (!result) return;
 
       try {
-        const projectRef = doc(db, "projects", project.id);
-        const updatedProject = {
-          ...project,
+        await mergeWorkspaceProjectInSupabase(project.id, {
           identity: {
             ...project.identity,
             kmzFileName: file.name,
             kmzFileData: result
           }
-        };
-        // Remove id from document body before setDoc
-        delete (updatedProject as any).id;
-
-        await setDoc(projectRef, updatedProject);
+        });
         void pdiAlert(`Le fichier ${file.name} a été chargé avec succès !`);
       } catch (err) {
         console.error("Error uploading KML/KMZ:", err);
@@ -1498,20 +1491,14 @@ export function useExportHandlers(options: UseExportHandlersOptions = {}) {
     if (!confirmDelete) return;
 
     try {
-      const projectRef = doc(db, "projects", project.id);
-      const updatedProject = {
-        ...project,
+      await mergeWorkspaceProjectInSupabase(project.id, {
         identity: {
           ...project.identity,
           kmzFileName: "",
           kmzFileData: "",
           kmzUrl: ""
         }
-      };
-      // Remove id from document body before setDoc
-      delete (updatedProject as any).id;
-
-      await setDoc(projectRef, updatedProject);
+      });
       void pdiAlert("Le fichier KMZ/KML personnalisé a été supprimé. Retour au tracé automatique.");
     } catch (err) {
       console.error("Error deleting KML/KMZ:", err);

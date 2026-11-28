@@ -14,6 +14,10 @@
  *   and never activates subscriptions or Custom Claims.
  */
 
+import {
+  classifyServerDatabaseError,
+  type ServerDatabaseErrorCode,
+} from "../../server/supabaseRepositories.js";
 import type { WebhookIdempotencyRegistry } from "../sec01SecurityService.js";
 import { evaluatePaddleEventPolicy } from "./paddleEventPolicy.js";
 import {
@@ -45,9 +49,9 @@ export type {
 };
 
 export interface PaymentWebhookProcessorDeps {
-  adminDb: WebhookFirestoreDb;
+  adminDb?: WebhookFirestoreDb;
   adminAuth: WebhookAdminAuth;
-  /** Durable Firestore-backed idempotency repository (authority for SEC-01-FIX-06-R1) */
+  /** Durable PostgreSQL / transactional idempotency repository */
   idempotencyRepository?: WebhookIdempotencyRepository;
   /** Deprecated legacy prop kept only for backwards type compatibility in callers; ignored as authority */
   idempotency?: WebhookIdempotencyRegistry;
@@ -69,11 +73,12 @@ export type PaddleWebhookProcessResult =
       };
     }
   | {
-      statusCode: 400 | 403 | 404 | 409 | 422 | 500;
+      statusCode: 400 | 403 | 404 | 409 | 422 | 500 | 503;
       body: {
         error: string;
         code?:
           | OrderAssociationErrorCode
+          | ServerDatabaseErrorCode
           | "WEBHOOK_IN_PROGRESS"
           | "LEASE_CONFLICT"
           | "INTERNAL_PERSISTENCE_ERROR";
@@ -88,9 +93,19 @@ export function createPaymentWebhookProcessor(
   deps: PaymentWebhookProcessorDeps
 ): PaymentWebhookProcessor {
   const idempotencyRepository =
-    deps.idempotencyRepository ?? createWebhookIdempotencyRepository({ adminDb: deps.adminDb });
+    deps.idempotencyRepository ??
+    (deps.adminDb
+      ? createWebhookIdempotencyRepository({ adminDb: deps.adminDb })
+      : (() => {
+          throw new Error("idempotencyRepository is required for PaymentWebhookProcessor.");
+        })());
   const repository =
-    deps.pendingOrderRepository ?? createPendingOrderRepository({ adminDb: deps.adminDb });
+    deps.pendingOrderRepository ??
+    (deps.adminDb
+      ? createPendingOrderRepository({ adminDb: deps.adminDb })
+      : (() => {
+          throw new Error("pendingOrderRepository is required for PaymentWebhookProcessor.");
+        })());
 
   return {
     async processVerifiedPaddleEvent(
@@ -179,6 +194,18 @@ export function createPaymentWebhookProcessor(
           eventType: policyCheck.eventType
         });
       } catch (idempErr: any) {
+        const dbErr = classifyServerDatabaseError(idempErr);
+        if (dbErr) {
+          console.error("[Webhook Paddle Supabase Database Error]:", dbErr.code);
+          return {
+            statusCode: dbErr.httpStatus,
+            body: {
+              error: dbErr.message,
+              code: dbErr.code
+            }
+          };
+        }
+
         console.error(
           "[Webhook Paddle Durable Idempotency Error]:",
           idempErr?.message || idempErr

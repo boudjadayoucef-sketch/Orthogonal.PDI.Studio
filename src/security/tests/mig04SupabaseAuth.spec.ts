@@ -502,20 +502,6 @@ describe("MIG-04-AUTH-01 — Intégration Supabase Auth & autorisation serveur",
         },
         dependencies: {
           supabaseAuthGateway: gateway,
-          getAdminAuth: () =>
-            ({
-              verifyIdToken: async (token: string) => {
-                if (token === "valid_legacy_firebase_token") {
-                  return {
-                    uid: "firebase_legacy_uid_1",
-                    email: "legacy@orthogonal.dz",
-                    email_verified: true,
-                    role: "client",
-                  };
-                }
-                throw new Error("Invalid Firebase token");
-              },
-            }) as any,
           getUserProjects: async (uid: string) => [
             { id: 1, user_id: uid, name: "Iso Line 01" } as any,
           ],

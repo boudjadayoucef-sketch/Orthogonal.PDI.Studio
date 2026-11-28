@@ -15,7 +15,6 @@
  */
 
 import crypto from "node:crypto";
-import { Timestamp } from "@google-cloud/firestore";
 import {
   deriveWebhookEventDocumentId,
   parseFirestoreTimeMs
@@ -73,8 +72,8 @@ function isDocSnapshotExisting(snap: WebhookFirestoreDocSnapshot | null | undefi
   return Boolean(snap.exists);
 }
 
-function buildFirestoreTimestamp(ms: number): Timestamp {
-  return Timestamp.fromMillis(ms);
+function buildTimestamp(ms: number): Date {
+  return new Date(ms);
 }
 
 function sanitizeErrorCode(rawErrorCode: string): string {
@@ -187,8 +186,8 @@ export function createWebhookIdempotencyRepository(
       return executeFirestoreTransaction(deps.adminDb, async (tx) => {
         const snap = await tx.get(docRef);
         const currentTimeMs = nowMs();
-        const nowTimestamp = buildFirestoreTimestamp(currentTimeMs);
-        const expiresTimestamp = buildFirestoreTimestamp(currentTimeMs + leaseDurationMs);
+        const nowTimestamp = buildTimestamp(currentTimeMs);
+        const expiresTimestamp = buildTimestamp(currentTimeMs + leaseDurationMs);
 
         // Case 1: Document absent -> create with status: "processing"
         if (!isDocSnapshotExisting(snap)) {
@@ -354,7 +353,7 @@ export function createWebhookIdempotencyRepository(
           };
         }
 
-        const nowTimestamp = buildFirestoreTimestamp(currentTimeMs);
+        const nowTimestamp = buildTimestamp(currentTimeMs);
 
         const completedRecord: WebhookIdempotencyEventRecord = {
           provider: existingRecord.provider,
@@ -424,7 +423,7 @@ export function createWebhookIdempotencyRepository(
         }
 
         const currentTimeMs = nowMs();
-        const nowTimestamp = buildFirestoreTimestamp(currentTimeMs);
+        const nowTimestamp = buildTimestamp(currentTimeMs);
 
         const failedRecord: WebhookIdempotencyEventRecord = {
           provider: existingRecord.provider,
