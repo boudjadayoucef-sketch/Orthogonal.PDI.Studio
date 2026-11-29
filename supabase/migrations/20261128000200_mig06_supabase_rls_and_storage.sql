@@ -200,13 +200,15 @@ CREATE POLICY interactive_diagrams_delete_owner_or_super_admin
   ON public.interactive_diagrams FOR DELETE TO authenticated
   USING (owner_id = auth.uid() OR public.is_super_admin());
 
--- Garde-fou SQL (LOT P0-04) : empêche tout client de créer un diagramme partagé par défaut,
+-- Garde-fou SQL (LOT P0-04 / MIG-06-P0-FIX-02) : empêche tout client de créer un diagramme partagé par défaut,
 -- d'altérer owner_id ou d'activer is_shared directement sans validation serveur / projet autorisé.
+-- Aligné sur le modèle de sécurité des triggers MIG-02 : SECURITY INVOKER, search_path verrouillé
+-- sur pg_catalog, public, auth, et privilèges explicites minimaux.
 CREATE OR REPLACE FUNCTION public.guard_interactive_diagram_sharing()
 RETURNS trigger
 LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public, pg_temp
+SECURITY INVOKER
+SET search_path = pg_catalog, public, auth
 AS $$
 BEGIN
   IF public.is_service_role() THEN
@@ -237,8 +239,8 @@ BEGIN
 END;
 $$;
 
-ALTER FUNCTION public.guard_interactive_diagram_sharing() OWNER TO postgres;
-REVOKE ALL ON FUNCTION public.guard_interactive_diagram_sharing() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.guard_interactive_diagram_sharing() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.guard_interactive_diagram_sharing() TO authenticated, service_role;
 
 DROP TRIGGER IF EXISTS trg_interactive_diagrams_guard_sharing ON public.interactive_diagrams;
 CREATE TRIGGER trg_interactive_diagrams_guard_sharing

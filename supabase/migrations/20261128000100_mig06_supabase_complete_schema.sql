@@ -25,6 +25,32 @@ ALTER TABLE public.project_files
   ADD COLUMN IF NOT EXISTS storage_path text CHECK (storage_path IS NULL OR char_length(btrim(storage_path)) BETWEEN 1 AND 512),
   ADD COLUMN IF NOT EXISTS checksum_sha256 text CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ '^[0-9a-fA-F]{64}$');
 
+-- Mise à jour idempotente de la contrainte CHECK sur `file_kind` (MIG-06-P0-FIX-02) :
+-- conserve toutes les valeurs historiques ('drive_file', 'isometric', 'cad_export', 'attachment')
+-- et autorise explicitement 'storage_file' utilisé par `uploadProjectFile()`.
+DO $$
+DECLARE
+  v_conname text;
+BEGIN
+  FOR v_conname IN
+    SELECT con.conname
+    FROM pg_catalog.pg_constraint con
+    JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+    JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+    WHERE nsp.nspname = 'public'
+      AND rel.relname = 'project_files'
+      AND con.contype = 'c'
+      AND pg_catalog.pg_get_constraintdef(con.oid) ILIKE '%file_kind%'
+  LOOP
+    EXECUTE format('ALTER TABLE public.project_files DROP CONSTRAINT IF EXISTS %I', v_conname);
+  END LOOP;
+END
+$$;
+
+ALTER TABLE public.project_files
+  ADD CONSTRAINT project_files_file_kind_check
+  CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment'));
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_project_files_storage_bucket_path_unique
   ON public.project_files (storage_bucket, storage_path)
   WHERE storage_bucket IS NOT NULL AND storage_path IS NOT NULL;

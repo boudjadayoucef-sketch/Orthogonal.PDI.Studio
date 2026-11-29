@@ -959,6 +959,87 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       }
     });
 
+    it("MIG-06-P0-FIX-02 : exécute le rollback de l'objet Supabase Storage si l'enregistrement dans public.project_files échoue", async () => {
+      resetInMemoryState();
+      const uploadedPaths: string[] = [];
+      const removedPaths: string[] = [];
+
+      const rollbackSupabaseAdmin = {
+        ...mockSupabaseAdmin,
+        from: (table: string) => {
+          if (table === "project_files") {
+            return {
+              ...mockSupabaseAdmin.from("project_files"),
+              insert: (_row: any) => ({
+                select: () => ({
+                  single: async () => ({
+                    data: null,
+                    error: new Error(
+                      'new row for relation "project_files" violates check constraint "project_files_file_kind_check"'
+                    ),
+                  }),
+                }),
+              }),
+            };
+          }
+          return mockSupabaseAdmin.from(table);
+        },
+        storage: {
+          from: () => ({
+            upload: async (storagePath: string) => {
+              uploadedPaths.push(storagePath);
+              return { data: { path: storagePath }, error: null };
+            },
+            remove: async (paths: string[]) => {
+              removedPaths.push(...paths);
+              return { data: paths, error: null };
+            },
+          }),
+        },
+      } as any;
+
+      const started = await startServer({
+        host: "127.0.0.1",
+        port: 0,
+        attachFrontend: false,
+        env: {
+          NODE_ENV: "development",
+          PDI_ENV: "development",
+          VITE_PDI_ENV: "development",
+          SUPABASE_URL: TEST_SUPABASE_URL,
+          SUPABASE_SECRET_KEY: "sb_secret_p0_test_key",
+        },
+        dependencies: {
+          supabaseAuthGateway: gateway as any,
+          supabaseAdminClient: rollbackSupabaseAdmin,
+        },
+      });
+
+      const base = `http://127.0.0.1:${started.port}`;
+      try {
+        const failedDbUploadRes = await fetch(`${base}/api/files`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${userAJwt}`,
+          },
+          body: JSON.stringify({
+            projectId: PROJECT_A_UUID,
+            fileName: "rollback-verify.json",
+            mimeType: "application/json",
+            contentBase64: Buffer.from('{"rollback":true}').toString("base64"),
+          }),
+        });
+
+        expect(failedDbUploadRes.status).toBe(500);
+        expect(uploadedPaths).toHaveLength(1);
+        expect(removedPaths).toEqual(uploadedPaths);
+        expect(projectFilesTable.size).toBe(0);
+      } finally {
+        await started.close();
+      }
+    });
+
     it("LOT P0-04 & Super Admin : contrôle le partage explicite des diagrammes par projet et préserve intégralement les accès Super Admin", async () => {
       resetInMemoryState();
       const started = await startServer({
@@ -1063,9 +1144,10 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
   });
 
   // =========================================================================
-  // LOT P0-04 : VÉRIFICATION SQL PGLITE (RLS + TRIGGER SUR interactive_diagrams)
+  // LOT P0-04 & MIG-06-P0-FIX-02 : VÉRIFICATION SQL PGLITE RÉELLE
+  // (project_files.file_kind = 'storage_file', RLS + TRIGGER SECURITY INVOKER)
   // =========================================================================
-  describe("LOT P0-04 — Vérification PGlite réelle des politiques RLS et du trigger sur public.interactive_diagrams", () => {
+  describe("LOT P0-04 & MIG-06-P0-FIX-02 — Vérification PGlite réelle du schéma, des contraintes project_files.file_kind et du trigger guard_interactive_diagram_sharing", () => {
     let db: PGlite;
 
     async function setSession(
@@ -1146,6 +1228,92 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       await db.close();
     });
 
+    it("MIG-06-P0-FIX-02 (P0) : accepte l'insertion PostgreSQL réelle de file_kind = 'storage_file' ainsi que les 4 valeurs historiques, rejette toute valeur non autorisée et supporte une réexécution idempotente", async () => {
+      await setSession("service_role", null);
+
+      // 1. Insertion réelle avec file_kind = 'storage_file' (exactement comme uploadProjectFile() dans supabaseRepositories.ts)
+      const checksum = crypto.createHash("sha256").update("piping-spec").digest("hex");
+      const storageInsert = await db.query<{
+        id: string;
+        file_kind: string;
+        storage_bucket: string;
+        storage_path: string;
+      }>(
+        `INSERT INTO public.project_files (
+          project_id, owner_id, file_kind, name, mime_type, size_bytes,
+          storage_bucket, storage_path, checksum_sha256, status
+        ) VALUES ($1, $2, 'storage_file', 'line-10-P-100.json', 'application/json', 128,
+          'pdi-project-files', $3, $4, 'draft'
+        ) RETURNING id, file_kind, storage_bucket, storage_path`,
+        [
+          PROJECT_A_UUID,
+          USER_A_UUID,
+          `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_line-10-P-100.json`,
+          checksum,
+        ]
+      );
+      expect(storageInsert.rows).toHaveLength(1);
+      expect(storageInsert.rows[0].file_kind).toBe("storage_file");
+      expect(storageInsert.rows[0].storage_bucket).toBe("pdi-project-files");
+
+      // 2. Vérifie que toutes les valeurs historiques ('drive_file', 'isometric', 'cad_export', 'attachment') restent acceptées
+      for (const historicalKind of ["drive_file", "isometric", "cad_export", "attachment"]) {
+        const res = await db.query<{ file_kind: string }>(
+          `INSERT INTO public.project_files (project_id, owner_id, file_kind, name, mime_type, status)
+           VALUES ($1, $2, $3, $4, 'application/json', 'draft')
+           RETURNING file_kind`,
+          [PROJECT_A_UUID, USER_A_UUID, historicalKind, `hist-${historicalKind}.json`]
+        );
+        expect(res.rows[0].file_kind).toBe(historicalKind);
+      }
+
+      // 3. Rejette strictement toute valeur file_kind non autorisée (violation de project_files_file_kind_check)
+      await expect(
+        db.query(
+          `INSERT INTO public.project_files (project_id, owner_id, file_kind, name, mime_type, status)
+           VALUES ($1, $2, 'invalid_untrusted_kind', 'bad.exe', 'application/octet-stream', 'draft')`,
+          [PROJECT_A_UUID, USER_A_UUID]
+        )
+      ).rejects.toThrow(/project_files_file_kind_check|check constraint/i);
+
+      // 4. Réexécution idempotente des migrations MIG-06-001 et MIG-06-002 sans erreur ni perte des lignes existantes
+      const mig06001 = fs.readFileSync(
+        path.join(ROOT_DIR, "supabase/migrations/20261128000100_mig06_supabase_complete_schema.sql"),
+        "utf8"
+      );
+      const mig06002 = fs.readFileSync(
+        path.join(ROOT_DIR, "supabase/migrations/20261128000200_mig06_supabase_rls_and_storage.sql"),
+        "utf8"
+      );
+      await db.exec(mig06001);
+      await db.exec(mig06002);
+
+      const countRes = await db.query<{ cnt: string }>(
+        `SELECT count(*)::text AS cnt FROM public.project_files WHERE project_id = $1`,
+        [PROJECT_A_UUID]
+      );
+      expect(Number(countRes.rows[0].cnt)).toBe(5);
+    });
+
+    it("MIG-06-P0-FIX-02 (P1) : vérifie que guard_interactive_diagram_sharing() est SECURITY INVOKER avec search_path verrouillé sur pg_catalog, public, auth", async () => {
+      await setSession("service_role", null);
+
+      const fnMeta = await db.query<{
+        prosecdef: boolean;
+        proconfig: string[] | null;
+      }>(`
+        SELECT p.prosecdef, p.proconfig
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proname = 'guard_interactive_diagram_sharing'
+      `);
+
+      expect(fnMeta.rows).toHaveLength(1);
+      // prosecdef = false confirme SECURITY INVOKER (aucune élévation de privilèges superflue)
+      expect(fnMeta.rows[0].prosecdef).toBe(false);
+      expect(fnMeta.rows[0].proconfig).toEqual(["search_path=pg_catalog, public, auth"]);
+    });
+
     it("garantit qu'un diagramme créé par User A est privé par défaut, invisible pour User B, et qu'un client ne peut pas forcer is_shared = true sans passer par service_role", async () => {
       // 1. User A crée un diagramme privé (is_shared = false) -> autorisé
       await setSession("authenticated", USER_A_UUID);
@@ -1163,6 +1331,13 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           [USER_A_UUID]
         )
       ).rejects.toThrow();
+
+      // 2b. User A tente de passer is_shared à true par UPDATE direct depuis le client -> BLOQUÉ par le trigger SECURITY INVOKER (42501)
+      await expect(
+        db.query(
+          `UPDATE public.interactive_diagrams SET is_shared = true WHERE id = 'DIAG_PRIVATE_A'`
+        )
+      ).rejects.toThrow(/sharing state must be updated via server-verified endpoint/i);
 
       // 3. User B (authentifié, mais non membre de PROJECT_A_UUID) ne voit AUCUN diagramme de User A
       await setSession("authenticated", USER_B_UUID);
