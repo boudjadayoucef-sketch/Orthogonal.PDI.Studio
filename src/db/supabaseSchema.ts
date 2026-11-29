@@ -37,6 +37,7 @@ export const MIG06_MIGRATION_FILES = [
   ...MIG02_MIGRATION_FILES,
   "supabase/migrations/20261128000100_mig06_supabase_complete_schema.sql",
   "supabase/migrations/20261128000200_mig06_supabase_rls_and_storage.sql",
+  "supabase/migrations/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql",
 ] as const;
 
 export const MIG02_SUPABASE_TABLES = [

@@ -287,11 +287,15 @@ BEGIN
         'application/pdf',
         'application/zip',
         'application/dxf',
-        'image/svg+xml',
+        'application/octet-stream',
+        'application/vnd.google-earth.kml+xml',
+        'application/vnd.google-earth.kmz',
+        'text/plain',
+        'text/csv',
         'image/png',
         'image/jpeg',
-        'text/csv',
-        'text/plain'
+        'image/svg+xml',
+        'image/webp'
       ]
     )
     ON CONFLICT (id) DO UPDATE
@@ -328,6 +332,12 @@ BEGIN
           bucket_id = 'pdi-project-files'
           AND split_part(name, '/', 1) = auth.uid()::text
           AND position('..' in name) = 0
+          AND split_part(name, '/', 3) <> ''
+          AND split_part(name, '/', 4) = ''
+          AND split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          AND (public.can_edit_project(split_part(name, '/', 2)::uuid) OR public.is_super_admin())
+          AND split_part(name, '/', 3) ~* '^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$'
+          AND split_part(name, '/', 3) !~* '\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\.|$)'
         )
     $pol$;
 
@@ -343,6 +353,12 @@ BEGIN
           bucket_id = 'pdi-project-files'
           AND (split_part(name, '/', 1) = auth.uid()::text OR public.is_super_admin())
           AND position('..' in name) = 0
+          AND split_part(name, '/', 3) <> ''
+          AND split_part(name, '/', 4) = ''
+          AND split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          AND (public.can_edit_project(split_part(name, '/', 2)::uuid) OR public.is_super_admin())
+          AND split_part(name, '/', 3) ~* '^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$'
+          AND split_part(name, '/', 3) !~* '\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\.|$)'
         )
     $pol$;
 

@@ -25,31 +25,63 @@ ALTER TABLE public.project_files
   ADD COLUMN IF NOT EXISTS storage_path text CHECK (storage_path IS NULL OR char_length(btrim(storage_path)) BETWEEN 1 AND 512),
   ADD COLUMN IF NOT EXISTS checksum_sha256 text CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ '^[0-9a-fA-F]{64}$');
 
--- Mise à jour idempotente de la contrainte CHECK sur `file_kind` (MIG-06-P0-FIX-02) :
--- conserve toutes les valeurs historiques ('drive_file', 'isometric', 'cad_export', 'attachment')
--- et autorise explicitement 'storage_file' utilisé par `uploadProjectFile()`.
+-- Mise à jour idempotente et exacte de la contrainte CHECK sur `file_kind` (MIG-06-P0-FIX-02 & MIG-06-REMOTE-ALIGNMENT-06) :
+-- cible uniquement les contraintes CHECK mono-colonne sur `file_kind` (via `conkey`),
+-- vérifie que l'ensemble exact des littéraux autorisés est égal aux 5 valeurs
+-- {'attachment','cad_export','drive_file','isometric','storage_file'} (sans aucune valeur supplémentaire),
+-- et ne supprime/recrée pas la contrainte si elle est déjà exactement alignée.
 DO $$
 DECLARE
   v_conname text;
+  v_total_checks integer := 0;
+  v_exact_match boolean := false;
 BEGIN
-  FOR v_conname IN
-    SELECT con.conname
-    FROM pg_catalog.pg_constraint con
-    JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
-    JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
-    WHERE nsp.nspname = 'public'
-      AND rel.relname = 'project_files'
-      AND con.contype = 'c'
-      AND pg_catalog.pg_get_constraintdef(con.oid) ILIKE '%file_kind%'
-  LOOP
-    EXECUTE format('ALTER TABLE public.project_files DROP CONSTRAINT IF EXISTS %I', v_conname);
-  END LOOP;
+  SELECT
+    count(*)::integer,
+    bool_or(
+      con.conname = 'project_files_file_kind_check'
+      AND (
+        SELECT array_agg(m[1] ORDER BY m[1])
+        FROM regexp_matches(pg_catalog.pg_get_constraintdef(con.oid), '''([^'']+)''', 'g') AS m
+      ) = ARRAY['attachment', 'cad_export', 'drive_file', 'isometric', 'storage_file']::text[]
+    )
+  INTO v_total_checks, v_exact_match
+  FROM pg_catalog.pg_constraint con
+  JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+  JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+  JOIN pg_catalog.pg_attribute att
+    ON att.attrelid = rel.oid
+   AND att.attnum = con.conkey[1]
+  WHERE nsp.nspname = 'public'
+    AND rel.relname = 'project_files'
+    AND con.contype = 'c'
+    AND cardinality(con.conkey) = 1
+    AND att.attname = 'file_kind';
+
+  IF NOT (v_total_checks = 1 AND COALESCE(v_exact_match, false)) THEN
+    FOR v_conname IN
+      SELECT con.conname
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+      JOIN pg_catalog.pg_attribute att
+        ON att.attrelid = rel.oid
+       AND att.attnum = con.conkey[1]
+      WHERE nsp.nspname = 'public'
+        AND rel.relname = 'project_files'
+        AND con.contype = 'c'
+        AND cardinality(con.conkey) = 1
+        AND att.attname = 'file_kind'
+    LOOP
+      EXECUTE format('ALTER TABLE public.project_files DROP CONSTRAINT IF EXISTS %I', v_conname);
+    END LOOP;
+
+    ALTER TABLE public.project_files
+      ADD CONSTRAINT project_files_file_kind_check
+      CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment'));
+  END IF;
 END
 $$;
-
-ALTER TABLE public.project_files
-  ADD CONSTRAINT project_files_file_kind_check
-  CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment'));
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_project_files_storage_bucket_path_unique
   ON public.project_files (storage_bucket, storage_path)
@@ -560,12 +592,31 @@ DECLARE
   v_now timestamptz := now();
   v_code text := upper(btrim(COALESCE(p_license_code, '')));
   v_email text := lower(btrim(COALESCE(p_user_email, '')));
+  v_auth_email text;
+  v_email_confirmed_at timestamptz;
   v_key public.license_keys%ROWTYPE;
   v_profile public.profiles%ROWTYPE;
 BEGIN
   IF NOT public.is_service_role() THEN
     RAISE EXCEPTION 'Forbidden: activate_license_key_atomic is strictly restricted to service_role.'
       USING ERRCODE = '42501';
+  END IF;
+
+  -- CORRECTION A-02 & MIG-06-REMOTE-ALIGNMENT-05 : Défense en profondeur au niveau SQL —
+  -- 1. Aucune clé de licence ne peut être consommée tant que auth.users.email_confirmed_at est NULL.
+  -- 2. L'email utilisé pour vérifier assigned_to_email provient exclusivement de auth.users.email
+  --    et doit correspondre à public.profiles.email ainsi qu'à p_user_email.
+  SELECT lower(btrim(COALESCE(u.email, ''))), u.email_confirmed_at
+    INTO v_auth_email, v_email_confirmed_at
+  FROM auth.users u
+  WHERE u.id = p_user_id;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 404, 'code', 'AUTH_USER_NOT_FOUND', 'error', 'Utilisateur Auth introuvable.');
+  END IF;
+
+  IF v_email_confirmed_at IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 403, 'code', 'auth/unverified-email', 'error', 'Confirmation de l''adresse email requise avant toute activation de licence.');
   END IF;
 
   SELECT * INTO v_profile
@@ -575,6 +626,13 @@ BEGIN
 
   IF NOT FOUND THEN
     RETURN jsonb_build_object('ok', false, 'statusCode', 404, 'code', 'PROFILE_NOT_FOUND', 'error', 'Profil utilisateur introuvable.');
+  END IF;
+
+  IF v_auth_email = ''
+     OR lower(btrim(COALESCE(v_profile.email, ''))) <> v_auth_email
+     OR (v_email <> '' AND v_email <> v_auth_email)
+  THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 403, 'code', 'auth/email-identity-mismatch', 'error', 'Incohérence d''identité email entre Supabase Auth, le profil et la requête.');
   END IF;
 
   IF v_profile.status IN ('suspended', 'revoked', 'disabled') THEN
@@ -599,14 +657,14 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'statusCode', 410, 'code', 'LICENSE_EXPIRED', 'error', 'Cette clé de licence a expiré.');
   END IF;
 
-  IF v_key.assigned_to_email IS NOT NULL AND lower(btrim(v_key.assigned_to_email)) <> v_email THEN
+  IF v_key.assigned_to_email IS NOT NULL AND lower(btrim(v_key.assigned_to_email)) <> v_auth_email THEN
     RETURN jsonb_build_object('ok', false, 'statusCode', 403, 'code', 'LICENSE_EMAIL_MISMATCH', 'error', 'Cette clé de licence est assignée à une autre adresse email.');
   END IF;
 
   UPDATE public.license_keys
   SET
     status = 'active',
-    activated_by_email = v_email,
+    activated_by_email = v_auth_email,
     activated_by_user_id = p_user_id,
     activated_at = v_now,
     updated_at = v_now

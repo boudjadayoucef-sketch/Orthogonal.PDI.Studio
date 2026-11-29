@@ -440,6 +440,7 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
         profile: result.profile,
         emailConfirmationRequired: result.emailConfirmationRequired ?? true,
         confirmationEmailDispatched: result.confirmationEmailDispatched ?? false,
+        licenseActivationDeferred: Boolean(result.licenseActivationDeferred),
       });
     } catch (err) {
       return sendClassifiedServerError(
@@ -468,6 +469,39 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           return res.status(403).json({
             error: "Forbidden: Email confirmation is mandatory before license activation.",
             code: "auth/unverified-email",
+          });
+        }
+        // MIG-06-REMOTE-ALIGNMENT-05 (Section 4) : Rejet strict de toute tentative d'usurpation d'email ou d'UUID dans le payload client
+        const bodyEmailCandidate =
+          typeof req.body?.email === "string"
+            ? req.body.email
+            : typeof req.body?.userEmail === "string"
+              ? req.body.userEmail
+              : typeof req.body?.user_email === "string"
+                ? req.body.user_email
+                : null;
+        if (
+          bodyEmailCandidate !== null &&
+          bodyEmailCandidate.trim().toLowerCase() !== session.email.trim().toLowerCase()
+        ) {
+          return res.status(403).json({
+            error: "Forbidden: Client-supplied email does not match the verified Supabase Auth identity.",
+            code: "auth/email-identity-mismatch",
+          });
+        }
+        const bodyUserIdCandidate =
+          typeof req.body?.userId === "string"
+            ? req.body.userId
+            : typeof req.body?.user_id === "string"
+              ? req.body.user_id
+              : null;
+        if (
+          bodyUserIdCandidate !== null &&
+          bodyUserIdCandidate.trim() !== session.userId
+        ) {
+          return res.status(403).json({
+            error: "Forbidden: Client-supplied userId does not match the verified Supabase Auth identity.",
+            code: "auth/email-identity-mismatch",
           });
         }
         if (!licenseCode || licenseCode.length < 6 || licenseCode.length > 64) {
@@ -938,7 +972,7 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           userId: session.userId,
           projectId,
           fileName,
-          mimeType: typeof mimeType === "string" ? mimeType : "application/octet-stream",
+          mimeType: typeof mimeType === "string" ? mimeType : "",
           contentBase64,
           isSuperAdmin: session.isSuperAdmin,
           requestedOwnerId: bodyOwnerId || undefined,

@@ -64,6 +64,7 @@ export const PDI_ALLOWED_STORAGE_MIME_TYPES: ReadonlySet<string> = new Set([
   "application/json",
   "application/pdf",
   "application/zip",
+  "application/dxf",
   "application/octet-stream",
   "application/vnd.google-earth.kml+xml",
   "application/vnd.google-earth.kmz",
@@ -74,6 +75,393 @@ export const PDI_ALLOWED_STORAGE_MIME_TYPES: ReadonlySet<string> = new Set([
   "image/svg+xml",
   "image/webp",
 ]);
+
+export const PDI_ALLOWED_STORAGE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".json",
+  ".pdf",
+  ".zip",
+  ".dxf",
+  ".dwg",
+  ".pcf",
+  ".iso",
+  ".stp",
+  ".step",
+  ".igs",
+  ".iges",
+  ".ifc",
+  ".kml",
+  ".kmz",
+  ".txt",
+  ".csv",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".svg",
+  ".webp",
+]);
+
+export const PDI_FORBIDDEN_EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".exe",
+  ".dll",
+  ".so",
+  ".dylib",
+  ".msi",
+  ".apk",
+  ".bat",
+  ".cmd",
+  ".sh",
+  ".bash",
+  ".ps1",
+  ".vbs",
+  ".vbe",
+  ".js",
+  ".jsx",
+  ".ts",
+  ".tsx",
+  ".mjs",
+  ".cjs",
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".shtml",
+  ".php",
+  ".phtml",
+  ".py",
+  ".rb",
+  ".pl",
+  ".jar",
+  ".war",
+  ".com",
+  ".scr",
+  ".pif",
+  ".hta",
+  ".cpl",
+  ".reg",
+  ".inf",
+  ".scf",
+  ".lnk",
+  ".jsp",
+  ".asp",
+  ".aspx",
+  ".cgi",
+  ".wasm",
+]);
+
+/**
+ * Correspondance stricte entre chaque type MIME autorisé et les seules extensions autorisées pour ce MIME.
+ * `application/octet-stream` est strictement restreint aux formats CAO/piping/géospatiaux dépourvus de MIME navigateur universel.
+ */
+export const PDI_MIME_TO_ALLOWED_EXTENSIONS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "application/json": new Set([".json"]),
+  "application/pdf": new Set([".pdf"]),
+  "application/zip": new Set([".zip", ".kmz"]),
+  "application/dxf": new Set([".dxf"]),
+  "application/vnd.google-earth.kml+xml": new Set([".kml"]),
+  "application/vnd.google-earth.kmz": new Set([".kmz"]),
+  "text/plain": new Set([
+    ".txt",
+    ".dxf",
+    ".pcf",
+    ".iso",
+    ".stp",
+    ".step",
+    ".igs",
+    ".iges",
+    ".ifc",
+  ]),
+  "text/csv": new Set([".csv"]),
+  "image/png": new Set([".png"]),
+  "image/jpeg": new Set([".jpg", ".jpeg"]),
+  "image/svg+xml": new Set([".svg"]),
+  "image/webp": new Set([".webp"]),
+  "application/octet-stream": new Set([
+    ".dxf",
+    ".dwg",
+    ".pcf",
+    ".iso",
+    ".stp",
+    ".step",
+    ".igs",
+    ".iges",
+    ".ifc",
+    ".kmz",
+  ]),
+};
+
+export function extractNormalizedFileExtension(fileName: string): string {
+  const trimmed = String(fileName ?? "").trim();
+  const lastDot = trimmed.lastIndexOf(".");
+  if (lastDot <= 0 || lastDot === trimmed.length - 1) {
+    return "";
+  }
+  return trimmed.slice(lastDot).toLowerCase();
+}
+
+/**
+ * Inspecte tous les segments séparés par `.` d'un nom de fichier pour détecter et bloquer
+ * toute double extension ou extension intermédiaire dangereuse (ex: `doc.exe.json`, `script.js.pdf`).
+ */
+export function assertNoForbiddenIntermediateOrFinalExtensions(fileName: string): string {
+  const trimmed = String(fileName ?? "").trim();
+  if (!trimmed || trimmed.startsWith(".") || trimmed.endsWith(".") || trimmed.includes("..")) {
+    throw new Error("Invalid file name: missing extension or leading/trailing dot.");
+  }
+
+  const segments = trimmed.split(".");
+  if (segments.length < 2 || segments.some((seg) => seg.trim().length === 0)) {
+    throw new Error("Invalid file name: a valid file extension is required.");
+  }
+
+  for (let i = 1; i < segments.length; i++) {
+    const extCandidate = `.${segments[i].toLowerCase()}`;
+    if (PDI_FORBIDDEN_EXECUTABLE_EXTENSIONS.has(extCandidate)) {
+      throw new Error(
+        `Invalid file name: forbidden executable or script extension '${extCandidate}' detected in '${trimmed}'.`
+      );
+    }
+  }
+
+  const finalExt = `.${segments[segments.length - 1].toLowerCase()}`;
+  if (!PDI_ALLOWED_STORAGE_EXTENSIONS.has(finalExt)) {
+    throw new Error(
+      `Invalid file name extension '${finalExt}'. Extension is not in the engineering allowlist.`
+    );
+  }
+  return finalExt;
+}
+
+/**
+ * Vérifie la cohérence stricte entre l'extension finale, le type MIME déclaré et la signature réelle (magic bytes / structure) du contenu.
+ */
+export function validateUploadedFileContentAndMime(
+  buffer: Buffer,
+  mimeType: string,
+  fileExt: string
+): void {
+  const normalizedMime = String(mimeType ?? "").trim().toLowerCase();
+  if (!normalizedMime || !PDI_ALLOWED_STORAGE_MIME_TYPES.has(normalizedMime)) {
+    throw new Error(`Unsupported MIME type '${normalizedMime || "(empty)"}' for project file storage.`);
+  }
+
+  const allowedExtsForMime = PDI_MIME_TO_ALLOWED_EXTENSIONS[normalizedMime];
+  if (!allowedExtsForMime || !allowedExtsForMime.has(fileExt)) {
+    throw new Error(
+      `Unsupported MIME type '${normalizedMime}' for file extension '${fileExt}': MIME and extension mismatch.`
+    );
+  }
+
+  // 1. Garde-fou universel contre les binaires exécutables (PE/MZ, ELF, Mach-O, Wasm) et scripts shebang (#!)
+  if (buffer.byteLength >= 2 && buffer[0] === 0x4d && buffer[1] === 0x5a) {
+    throw new Error("Unsupported MIME type or content: Windows PE/MZ executable content is strictly forbidden.");
+  }
+  if (
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0x7f &&
+    buffer[1] === 0x45 &&
+    buffer[2] === 0x4c &&
+    buffer[3] === 0x46
+  ) {
+    throw new Error("Unsupported MIME type or content: ELF executable binary content is strictly forbidden.");
+  }
+  if (
+    buffer.byteLength >= 4 &&
+    buffer[0] === 0x00 &&
+    buffer[1] === 0x61 &&
+    buffer[2] === 0x73 &&
+    buffer[3] === 0x6d
+  ) {
+    throw new Error("Unsupported MIME type or content: WebAssembly binary content is strictly forbidden.");
+  }
+  if (buffer.byteLength >= 4) {
+    const magic32 = buffer.readUInt32BE(0);
+    if (
+      magic32 === 0xfeedface ||
+      magic32 === 0xfeedfacf ||
+      magic32 === 0xcefaedfe ||
+      magic32 === 0xcffaedfe
+    ) {
+      throw new Error("Unsupported MIME type or content: Mach-O executable binary content is strictly forbidden.");
+    }
+  }
+  if (buffer.byteLength >= 2 && buffer[0] === 0x23 && buffer[1] === 0x21) {
+    throw new Error("Unsupported MIME type or content: shell script shebang (#!) content is strictly forbidden.");
+  }
+
+  const headSample = buffer.subarray(0, Math.min(buffer.byteLength, 4096)).toString("utf8");
+  const trimmedHeadLower = headSample.trimStart().toLowerCase();
+  if (
+    trimmedHeadLower.startsWith("<!doctype html") ||
+    trimmedHeadLower.startsWith("<html") ||
+    trimmedHeadLower.startsWith("<script") ||
+    trimmedHeadLower.startsWith("<?php")
+  ) {
+    throw new Error("Unsupported MIME type or content: active HTML/JS/PHP content is strictly forbidden.");
+  }
+
+  // 2. Validation structurelle et magic-bytes par format
+  if (fileExt === ".pdf" || normalizedMime === "application/pdf") {
+    if (!headSample.trimStart().startsWith("%PDF-")) {
+      throw new Error("Unsupported MIME type or content: file content does not match PDF signature (%PDF-).");
+    }
+    return;
+  }
+
+  if (fileExt === ".png" || normalizedMime === "image/png") {
+    const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    if (
+      buffer.byteLength < 8 ||
+      !pngSig.every((byte, idx) => buffer[idx] === byte)
+    ) {
+      throw new Error("Unsupported MIME type or content: file content does not match PNG signature.");
+    }
+    return;
+  }
+
+  if (fileExt === ".jpg" || fileExt === ".jpeg" || normalizedMime === "image/jpeg") {
+    if (
+      buffer.byteLength < 3 ||
+      buffer[0] !== 0xff ||
+      buffer[1] !== 0xd8 ||
+      buffer[2] !== 0xff
+    ) {
+      throw new Error("Unsupported MIME type or content: file content does not match JPEG signature.");
+    }
+    return;
+  }
+
+  if (fileExt === ".webp" || normalizedMime === "image/webp") {
+    if (
+      buffer.byteLength < 12 ||
+      buffer.subarray(0, 4).toString("ascii") !== "RIFF" ||
+      buffer.subarray(8, 12).toString("ascii") !== "WEBP"
+    ) {
+      throw new Error("Unsupported MIME type or content: file content does not match WEBP (RIFF/WEBP) signature.");
+    }
+    return;
+  }
+
+  if (
+    fileExt === ".zip" ||
+    fileExt === ".kmz" ||
+    normalizedMime === "application/zip" ||
+    normalizedMime === "application/vnd.google-earth.kmz"
+  ) {
+    const isPkZip =
+      buffer.byteLength >= 4 &&
+      buffer[0] === 0x50 &&
+      buffer[1] === 0x4b &&
+      ((buffer[2] === 0x03 && buffer[3] === 0x04) ||
+        (buffer[2] === 0x05 && buffer[3] === 0x06) ||
+        (buffer[2] === 0x07 && buffer[3] === 0x08));
+    if (!isPkZip) {
+      throw new Error("Unsupported MIME type or content: file content does not match ZIP/KMZ (PK) archive signature.");
+    }
+    return;
+  }
+
+  if (fileExt === ".json" || normalizedMime === "application/json") {
+    if (buffer.includes(0x00)) {
+      throw new Error("Unsupported MIME type or content: JSON file must not contain binary NUL bytes.");
+    }
+    try {
+      const parsed = JSON.parse(buffer.toString("utf8"));
+      if (parsed === null || typeof parsed !== "object") {
+        throw new Error("JSON root must be an object or array.");
+      }
+    } catch {
+      throw new Error("Unsupported MIME type or content: invalid JSON payload.");
+    }
+    return;
+  }
+
+  if (fileExt === ".svg" || normalizedMime === "image/svg+xml") {
+    const fullSvgLower = buffer.toString("utf8").toLowerCase();
+    if (!fullSvgLower.includes("<svg")) {
+      throw new Error("Unsupported MIME type or content: SVG file must contain an <svg> root element.");
+    }
+    if (
+      fullSvgLower.includes("<script") ||
+      fullSvgLower.includes("<iframe") ||
+      fullSvgLower.includes("<object") ||
+      fullSvgLower.includes("<embed") ||
+      fullSvgLower.includes("<foreignobject") ||
+      fullSvgLower.includes("javascript:") ||
+      fullSvgLower.includes("vbscript:") ||
+      fullSvgLower.includes("data:text/html") ||
+      fullSvgLower.includes("<!entity") ||
+      fullSvgLower.includes("<xi:include") ||
+      fullSvgLower.includes("xmlns:xi=") ||
+      /<!doctype\b[^>]*(?:\bsystem\b|\bpublic\b|\[)/i.test(fullSvgLower) ||
+      /<use\b[^>]*\b(?:xlink:)?href\s*=\s*["']\s*(?:https?:|\/\/|data:)/i.test(fullSvgLower) ||
+      /\bon[a-z]+\s*=/.test(fullSvgLower)
+    ) {
+      throw new Error(
+        "Unsupported MIME type or content: active scripts, event handlers, external references, XInclude, or XXE/DTD entities are forbidden in SVG."
+      );
+    }
+    return;
+  }
+
+  if (fileExt === ".kml" || normalizedMime === "application/vnd.google-earth.kml+xml") {
+    const fullKmlLower = buffer.toString("utf8").toLowerCase();
+    if (!fullKmlLower.includes("<kml")) {
+      throw new Error("Unsupported MIME type or content: KML file must contain a <kml> element.");
+    }
+    if (
+      fullKmlLower.includes("<script") ||
+      fullKmlLower.includes("<iframe") ||
+      fullKmlLower.includes("<object") ||
+      fullKmlLower.includes("<embed") ||
+      fullKmlLower.includes("javascript:") ||
+      fullKmlLower.includes("vbscript:") ||
+      fullKmlLower.includes("data:text/html") ||
+      fullKmlLower.includes("<!entity") ||
+      fullKmlLower.includes("<xi:include") ||
+      fullKmlLower.includes("xmlns:xi=") ||
+      /<!doctype\b[^>]*(?:\bsystem\b|\bpublic\b|\[)/i.test(fullKmlLower) ||
+      /\bon[a-z]+\s*=/.test(fullKmlLower)
+    ) {
+      throw new Error(
+        "Unsupported MIME type or content: scripts, event handlers, XInclude, or XXE/DTD entities are forbidden in KML."
+      );
+    }
+    return;
+  }
+
+  // Note de périmètre sécurité CAD : l'inspection d'en-tête / signature ci-dessous vérifie la
+  // conformité structurelle de premier niveau (magic bytes AutoCAD AC10xx, absence d'octets NUL
+  // dans les formats CAD ASCII, présence de marqueurs de section DXF). Elle ne prétend pas
+  // garantir l'innocuité sémantique complète d'un fichier CAD vis-à-vis d'un parseur CAO tiers.
+  if (fileExt === ".dwg") {
+    const dwgMagic = buffer.subarray(0, Math.min(buffer.byteLength, 6)).toString("ascii");
+    if (!/^AC10[0-9]{2}$/.test(dwgMagic)) {
+      throw new Error("Unsupported MIME type or content: DWG file must start with a valid AutoCAD 'AC10xx' header.");
+    }
+    return;
+  }
+
+  if (fileExt === ".dxf") {
+    const isBinaryDxf = headSample.startsWith("AutoCAD Binary DXF");
+    if (!isBinaryDxf) {
+      if (buffer.includes(0x00)) {
+        throw new Error("Unsupported MIME type or content: ASCII DXF file must not contain binary NUL bytes.");
+      }
+      // Fenêtre d'inspection étendue à 64 Ko pour supporter les fichiers DXF commençant par de longs commentaires (groupe 999)
+      const dxfSample = buffer.subarray(0, Math.min(buffer.byteLength, 65536)).toString("utf8");
+      if (!/\b(SECTION|HEADER|ENTITIES|TABLES|BLOCKS|EOF)\b/i.test(dxfSample)) {
+        throw new Error("Unsupported MIME type or content: DXF file does not contain valid DXF section markers.");
+      }
+    }
+    return;
+  }
+
+  // Formats texte / ingénierie ASCII (.txt, .csv, .pcf, .iso, .stp, .step, .igs, .iges, .ifc)
+  if (buffer.includes(0x00)) {
+    throw new Error(
+      `Unsupported MIME type or content: text/CAD file (${fileExt}) contains unexpected binary NUL bytes.`
+    );
+  }
+}
 
 export type ServerDatabaseErrorCode =
   | "server/supabase-unconfigured"
@@ -832,19 +1220,43 @@ export function buildSafeUserStoragePath(
   }
 
   const rawName = typeof fileName === "string" ? fileName.trim() : "";
+  if (!rawName || rawName.length > 140) {
+    throw new Error("Invalid file name: must be between 1 and 140 characters.");
+  }
+
+  // Rejet des caractères de contrôle, NUL bytes, overrides bidirectionnels Unicode (RLO) et encodages URL suspects (%00, %2e, %2f, %5c)
   if (
-    !rawName ||
     rawName.includes("..") ||
     rawName.includes("/") ||
     rawName.includes("\\") ||
-    rawName.includes("\0")
+    rawName.includes("\0") ||
+    /[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/.test(rawName) ||
+    /%(?:00|2e|2f|5c)/i.test(rawName)
   ) {
-    throw new Error("Invalid file name: path traversal characters are forbidden.");
+    throw new Error("Invalid file name: path traversal, control, or encoded characters are forbidden.");
   }
 
-  const safeFileName = rawName.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 140);
-  if (!safeFileName || safeFileName === "." || safeFileName === "..") {
-    throw new Error("Invalid sanitized file name.");
+  const safeFileName = rawName.replace(/[^A-Za-z0-9._-]/g, "_");
+  if (
+    !safeFileName ||
+    safeFileName === "." ||
+    safeFileName === ".." ||
+    safeFileName.startsWith(".") ||
+    safeFileName.endsWith(".") ||
+    safeFileName.includes("..")
+  ) {
+    throw new Error("Invalid file name: leading, trailing, or consecutive dots are forbidden.");
+  }
+
+  // Vérifie qu'aucune extension intermédiaire dangereuse (ex: doc.exe.json, script.js.pdf) n'est présente
+  const segments = safeFileName.split(".");
+  for (let i = 1; i < segments.length; i++) {
+    const segExt = `.${segments[i].toLowerCase()}`;
+    if (PDI_FORBIDDEN_EXECUTABLE_EXTENSIONS.has(segExt)) {
+      throw new Error(
+        `Invalid file name: forbidden executable or script extension '${segExt}' in '${safeFileName}'.`
+      );
+    }
   }
 
   const cleanProject =
@@ -1089,9 +1501,9 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
         );
       }
 
-      const mimeType = (input.mimeType || "application/octet-stream").trim().toLowerCase();
-      if (!PDI_ALLOWED_STORAGE_MIME_TYPES.has(mimeType)) {
-        throw new Error(`Unsupported MIME type '${mimeType}' for project file storage.`);
+      const mimeType = typeof input.mimeType === "string" ? input.mimeType.trim().toLowerCase() : "";
+      if (!mimeType || !PDI_ALLOWED_STORAGE_MIME_TYPES.has(mimeType)) {
+        throw new Error(`Unsupported MIME type '${mimeType || "(empty)"}' for project file storage.`);
       }
 
       const buffer = Buffer.from(input.contentBase64, "base64");
@@ -1104,6 +1516,8 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
         input.fileName,
         cleanProjectId
       );
+      const fileExt = assertNoForbiddenIntermediateOrFinalExtensions(safeFileName);
+      validateUploadedFileContentAndMime(buffer, mimeType, fileExt);
       const checksumSha256 = crypto.createHash("sha256").update(buffer).digest("hex");
 
       const uploadRes = await adminClient.storage
@@ -1442,14 +1856,93 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
       const rawActivationKey =
         typeof input.activationKey === "string" ? input.activationKey.trim() : "";
 
-      // Validation préliminaire stricte si une clé d'activation est fournie (évite la création d'un utilisateur avec une clé manifestement invalide)
-      if (rawActivationKey.length > 0 && (rawActivationKey.length < 6 || rawActivationKey.length > 64)) {
-        return {
-          ok: false as const,
-          statusCode: 400,
-          code: "license/invalid-code",
-          error: "La clé de licence fournie est invalide (format 6 à 64 caractères requis).",
+      // Validation préliminaire stricte si une clé d'activation est fournie lors de l'inscription :
+      // CORRECTION A-02 : La clé est vérifiée en LECTURE SEULE avant toute création de compte Auth,
+      // et n'est JAMAIS consommée ni activée tant que l'adresse email n'a pas été confirmée (`email_confirmed_at IS NOT NULL`).
+      if (rawActivationKey.length > 0) {
+        if (rawActivationKey.length < 6 || rawActivationKey.length > 64) {
+          return {
+            ok: false as const,
+            statusCode: 400,
+            code: "license/invalid-code",
+            error: "La clé de licence fournie est invalide (format 6 à 64 caractères requis).",
+          };
+        }
+
+        const normalizedKey = rawActivationKey.toUpperCase();
+        const licenseTable = adminClient.from("license_keys") as unknown as {
+          select?: (cols: string) => {
+            eq?: (col: string, val: string) => {
+              maybeSingle?: () => Promise<{
+                data: {
+                  id?: string;
+                  code?: string;
+                  plan?: string;
+                  status?: string;
+                  assigned_to_email?: string | null;
+                  expires_at?: string | null;
+                } | null;
+                error: unknown;
+              }>;
+            };
+          };
         };
+
+        if (typeof licenseTable?.select === "function") {
+          const selectBuilder = licenseTable.select(
+            "id, code, plan, status, assigned_to_email, expires_at"
+          );
+          if (typeof selectBuilder?.eq === "function") {
+            const eqBuilder = selectBuilder.eq("code", normalizedKey);
+            if (typeof eqBuilder?.maybeSingle === "function") {
+              const { data: keyRow, error: keyErr } = await eqBuilder.maybeSingle();
+              if (keyErr) {
+                throw new Error(
+                  `Supabase license_keys precheck failed: ${sanitizeSupabaseAdminError(keyErr)}`
+                );
+              }
+              if (!keyRow) {
+                return {
+                  ok: false as const,
+                  statusCode: 404,
+                  code: "license/not-found",
+                  error: "Clé de licence introuvable.",
+                };
+              }
+              if (keyRow.status && keyRow.status !== "generated") {
+                return {
+                  ok: false as const,
+                  statusCode: 409,
+                  code: "license/already-used",
+                  error: `Cette clé de licence n'est plus activable (statut: ${keyRow.status}).`,
+                };
+              }
+              if (
+                keyRow.expires_at &&
+                Number.isFinite(Date.parse(keyRow.expires_at)) &&
+                Date.parse(keyRow.expires_at) <= Date.now()
+              ) {
+                return {
+                  ok: false as const,
+                  statusCode: 410,
+                  code: "license/expired",
+                  error: "Cette clé de licence a expiré.",
+                };
+              }
+              if (
+                keyRow.assigned_to_email &&
+                keyRow.assigned_to_email.trim().toLowerCase() !== cleanEmail
+              ) {
+                return {
+                  ok: false as const,
+                  statusCode: 403,
+                  code: "license/email-mismatch",
+                  error: "Cette clé de licence est assignée à une autre adresse email.",
+                };
+              }
+            }
+          }
+        }
       }
 
       const createdAuth = await adminClient.auth.admin.createUser({
@@ -1471,29 +1964,17 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
 
       const newUserId = createdAuth.data.user.id;
 
-      // Déclenchement explicite du flux de confirmation d'email Supabase Auth
+      // Déclenchement explicite du flux d'envoi d'email de confirmation Supabase Auth.
+      // Règle de sécurité : `admin.generateLink()` génère uniquement un lien en mémoire et N'ENVOIE PAS d'email.
+      // `confirmationEmailDispatched` ne passe à `true` que si un mécanisme réel d'envoi (`auth.resend`) a confirmé la remise au fournisseur Auth/SMTP.
       let confirmationEmailDispatched = false;
       try {
         const authAny = adminClient.auth as unknown as {
           resend?: (params: { type: "signup"; email: string }) => Promise<{ error?: unknown }>;
-          admin?: {
-            generateLink?: (params: {
-              type: "signup";
-              email: string;
-              password: string;
-            }) => Promise<{ error?: unknown }>;
-          };
         };
         if (typeof authAny?.resend === "function") {
           const resendRes = await authAny.resend({ type: "signup", email: cleanEmail });
           confirmationEmailDispatched = !resendRes?.error;
-        } else if (typeof authAny?.admin?.generateLink === "function") {
-          const linkRes = await authAny.admin.generateLink({
-            type: "signup",
-            email: cleanEmail,
-            password: input.password,
-          });
-          confirmationEmailDispatched = !linkRes?.error;
         }
       } catch (mailErr) {
         console.warn(
@@ -1538,54 +2019,16 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
         };
       }
 
-      // Si une clé d'activation est fournie lors de l'inscription, elle est validée strictement :
-      // une clé invalide ne doit JAMAIS produire un faux succès HTTP 201.
-      if (rawActivationKey.length > 0) {
-        const activation = await this.activateLicenseKey({
-          userId: newUserId,
-          userEmail: cleanEmail,
-          licenseCode: rawActivationKey,
-        });
-
-        if (!activation.ok) {
-          // Rollback du profil et de l'utilisateur Auth nouvellement créé pour permettre à l'utilisateur de corriger sa clé
-          try {
-            await adminClient.from("profiles").delete().eq("id", newUserId);
-          } catch {
-            // ignore secondary cleanup error
-          }
-          await rollbackCreatedAuthUserSafely(newUserId, "invalid_activation_key_on_register");
-
-          return {
-            ok: false as const,
-            statusCode:
-              typeof activation.statusCode === "number" && activation.statusCode >= 400
-                ? activation.statusCode
-                : 400,
-            code: activation.code || "license/activation-rejected",
-            error:
-              activation.error ||
-              "La clé de licence fournie est invalide, expirée ou déjà consommée.",
-          };
-        }
-
-        if (activation.profile) {
-          return {
-            ok: true as const,
-            statusCode: 201,
-            profile: activation.profile,
-            emailConfirmationRequired: true,
-            confirmationEmailDispatched,
-          };
-        }
-      }
-
+      // CORRECTION A-02 : Aucune consommation ni activation de la clé de licence lors de l'inscription.
+      // L'utilisateur nouvellement inscrit a `email_confirmed_at = NULL`. La clé validée reste au statut `generated`
+      // et ne pourra être consommée via `POST /api/licenses/activate` qu'après confirmation effective de l'email.
       return {
         ok: true as const,
         statusCode: 201,
         profile,
         emailConfirmationRequired: true,
         confirmationEmailDispatched,
+        licenseActivationDeferred: rawActivationKey.length > 0,
       };
     },
 
