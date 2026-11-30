@@ -1383,7 +1383,7 @@ export function createStandardJsonParser() {
 
   return (req: Request, res: Response, next: NextFunction) => {
     const cleanPath = (req.originalUrl || req.url || req.path || "").split("?")[0];
-    if (cleanPath === "/api/webhooks/paddle") {
+    if (cleanPath === "/api/webhooks/paddle" || cleanPath === "/api/files") {
       return next();
     }
     return jsonParser(req, res, next);

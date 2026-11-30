@@ -17,6 +17,9 @@
  */
 
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { PdiAccountType, PdiSubscriptionPlan } from "../types/pdiAuthTypes.js";
 import type { PdiPaymentProvider } from "../pdi/payment/pdiPaymentGateway.js";
@@ -58,7 +61,267 @@ export const PROTECTED_PRIMARY_SUPER_ADMIN_UUID =
   "7243efe7-113d-45f2-8f2e-044799b25ff0" as const;
 
 export const PDI_STORAGE_BUCKET = "pdi-project-files" as const;
+/** Capacité maximale du bucket Storage et cible Hostinger KVM 2 (50 MB = 52 428 800 octets). */
 export const PDI_MAX_UPLOAD_BYTES = 52_428_800; // 50 MB
+/** Limite effective MVP Vercel (3 MB = 3 145 728 octets) pour tenir compte du plafond Serverless 4.5 MB et du surcoût JSON/Base64 (~33.3 %). */
+export const PDI_VERCEL_MVP_MAX_UPLOAD_BYTES = 3_145_728; // 3 MB
+export const PDI_VERCEL_MVP_HTTP_BODY_LIMIT = "4352kb" as const; // 4.25 MB (< 4.5 MB Vercel limit)
+/** Limite contrôlée de développement (5 MB = 5 242 880 octets — aucune élévation implicite à 50 MB). */
+export const PDI_DEVELOPMENT_MAX_UPLOAD_BYTES = 5_242_880; // 5 MB
+export const PDI_DEVELOPMENT_HTTP_BODY_LIMIT = "7mb" as const;
+export const PDI_HOSTINGER_KVM2_DEFAULT_HTTP_BODY_LIMIT = "68mb" as const;
+export const PDI_DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
+export const PDI_VERCEL_MVP_DEFAULT_MAX_CONCURRENT_UPLOADS = 2;
+export const PDI_DEVELOPMENT_DEFAULT_MAX_CONCURRENT_UPLOADS = 4;
+export const PDI_HOSTINGER_KVM2_DEFAULT_MAX_CONCURRENT_UPLOADS = 4;
+/** Plafond JSON.parse en mémoire (10 Mo) pour éviter tout déni de service V8 sur gros fichiers JSON. */
+export const PDI_MAX_JSON_PARSE_BYTES = 10_485_760;
+
+export type PdiUploadDeploymentTarget = "vercel_mvp" | "hostinger_kvm2" | "development";
+
+export class UploadRuntimeConfigError extends Error {
+  readonly statusCode = 500;
+  readonly code = "storage/invalid-upload-config";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "UploadRuntimeConfigError";
+  }
+}
+
+export interface PdiServerUploadRuntimeConfig {
+  readonly deploymentTarget: PdiUploadDeploymentTarget;
+  readonly explicitTargetConfigured: boolean;
+  readonly maxUploadBytes: number;
+  readonly maxUploadLabel: string;
+  readonly httpBodyLimit: string;
+  readonly reverseProxyMaxBodyBytes: number | null;
+  readonly uploadTimeoutMs: number;
+  readonly maxConcurrentUploads: number;
+  readonly useDiskSpoolForStreams: boolean;
+  readonly spoolDirectory: string | null;
+  readonly preferredTransport: "json_base64" | "binary_stream";
+}
+
+function parseStrictPositiveIntEnv(
+  raw: string | undefined,
+  varName: string,
+  min: number,
+  max: number
+): number | null {
+  if (raw === undefined || raw.trim() === "") return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new UploadRuntimeConfigError(
+      `Invalid ${varName}='${trimmed}': must be a positive integer between ${min} and ${max}.`
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new UploadRuntimeConfigError(
+      `Invalid ${varName}='${trimmed}': must be between ${min} and ${max}.`
+    );
+  }
+  return parsed;
+}
+
+export function resolveUploadSpoolDirectory(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const configured = (env.PDI_UPLOAD_SPOOL_DIR ?? "").trim();
+  if (!configured) {
+    return path.resolve(os.tmpdir(), "orthogonal-pdi-upload-spool");
+  }
+  if (
+    configured.includes("\0") ||
+    configured.split(/[\\/]/).includes("..") ||
+    configured === "/"
+  ) {
+    throw new UploadRuntimeConfigError(
+      "Invalid PDI_UPLOAD_SPOOL_DIR: root directory, NUL bytes, or path traversal segments are forbidden."
+    );
+  }
+  return path.resolve(configured);
+}
+
+/**
+ * Résout et valide de manière stricte la configuration d'upload serveur selon 3 cibles explicites :
+ * - `PDI_UPLOAD_TARGET=vercel_mvp` : 3 Mo max (3 145 728 octets), transport JSON/Base64, HTTP `4352kb` (< 4.5 Mo).
+ * - `PDI_UPLOAD_TARGET=hostinger_kvm2` : jusqu'à 50 Mo (52 428 800 octets), flux binaire avec spool disque borné, timeout & reverse proxy configurables.
+ * - `PDI_UPLOAD_TARGET=development` : environnement de test distinct (5 Mo max, aucune élévation implicite à 50 Mo).
+ *
+ * Garanties :
+ * - Ne bascule JAMAIS automatiquement vers `hostinger_kvm2` ni 50 Mo simplement parce que `VERCEL` est absente.
+ * - Refuse toute valeur `PDI_UPLOAD_TARGET` inconnue et toute combinaison contradictoire (ex: `VERCEL=1` + `hostinger_kvm2`,
+ *   plafond supérieur à la cible, ou `PDI_MAX_UPLOAD_BYTES` supérieur à `PDI_UPLOAD_REVERSE_PROXY_MAX_BODY_BYTES`).
+ * - Ignore totalement toute variable client `VITE_*`.
+ */
+export function resolveServerUploadRuntimeConfig(
+  env: Record<string, string | undefined> = process.env
+): PdiServerUploadRuntimeConfig {
+  const isVercelRuntime =
+    env.VERCEL === "1" ||
+    env.VERCEL === "true" ||
+    Boolean(env.VERCEL_ENV && env.VERCEL_ENV.trim().length > 0);
+
+  const rawTarget = (env.PDI_UPLOAD_TARGET ?? "").trim().toLowerCase();
+  const explicitTargetConfigured = rawTarget.length > 0;
+
+  let deploymentTarget: PdiUploadDeploymentTarget;
+  if (explicitTargetConfigured) {
+    if (
+      rawTarget !== "vercel_mvp" &&
+      rawTarget !== "hostinger_kvm2" &&
+      rawTarget !== "development"
+    ) {
+      throw new UploadRuntimeConfigError(
+        `Invalid PDI_UPLOAD_TARGET='${rawTarget}'. Allowed explicit values are: 'vercel_mvp', 'hostinger_kvm2', 'development'.`
+      );
+    }
+    deploymentTarget = rawTarget;
+  } else if (isVercelRuntime) {
+    deploymentTarget = "vercel_mvp";
+  } else {
+    const nodeEnv = (env.NODE_ENV ?? "").trim().toLowerCase();
+    const pdiEnv = (env.PDI_ENV ?? "").trim().toLowerCase();
+    const isProductionOrStaging =
+      nodeEnv === "production" || pdiEnv === "production" || pdiEnv === "staging";
+    // Sécurité par défaut : jamais d'élévation implicite à Hostinger KVM 2 (50 Mo).
+    // Hors Vercel : `development` (5 Mo) en dev/test, et plafond conservateur `vercel_mvp` (3 Mo) si prod/staging sans PDI_UPLOAD_TARGET explicite.
+    deploymentTarget = isProductionOrStaging ? "vercel_mvp" : "development";
+  }
+
+  // Détection des combinaisons contradictoires d'environnement
+  if (isVercelRuntime && deploymentTarget !== "vercel_mvp") {
+    throw new UploadRuntimeConfigError(
+      `Contradictory upload configuration: Vercel runtime (VERCEL/VERCEL_ENV) cannot be combined with PDI_UPLOAD_TARGET='${deploymentTarget}'.`
+    );
+  }
+
+  const targetMaxCeiling =
+    deploymentTarget === "hostinger_kvm2"
+      ? PDI_MAX_UPLOAD_BYTES
+      : deploymentTarget === "development"
+        ? PDI_DEVELOPMENT_MAX_UPLOAD_BYTES
+        : PDI_VERCEL_MVP_MAX_UPLOAD_BYTES;
+
+  const configuredMaxBytes = parseStrictPositiveIntEnv(
+    env.PDI_MAX_UPLOAD_BYTES,
+    "PDI_MAX_UPLOAD_BYTES",
+    1024,
+    PDI_MAX_UPLOAD_BYTES
+  );
+
+  if (configuredMaxBytes !== null && configuredMaxBytes > targetMaxCeiling) {
+    throw new UploadRuntimeConfigError(
+      `Contradictory upload configuration: PDI_MAX_UPLOAD_BYTES (${configuredMaxBytes}) exceeds the maximum allowed ceiling (${targetMaxCeiling} bytes) for target '${deploymentTarget}'.`
+    );
+  }
+
+  const effectiveMaxBytes = configuredMaxBytes ?? targetMaxCeiling;
+
+  const reverseProxyMaxBodyBytes = parseStrictPositiveIntEnv(
+    env.PDI_UPLOAD_REVERSE_PROXY_MAX_BODY_BYTES,
+    "PDI_UPLOAD_REVERSE_PROXY_MAX_BODY_BYTES",
+    1024,
+    104_857_600
+  );
+
+  const preferredTransport: "json_base64" | "binary_stream" =
+    deploymentTarget === "vercel_mvp" ? "json_base64" : "binary_stream";
+
+  if (reverseProxyMaxBodyBytes !== null) {
+    const minRequiredProxyBytes =
+      preferredTransport === "json_base64"
+        ? Math.ceil((effectiveMaxBytes * 4) / 3)
+        : effectiveMaxBytes;
+    if (reverseProxyMaxBodyBytes < minRequiredProxyBytes) {
+      throw new UploadRuntimeConfigError(
+        `Contradictory upload configuration: PDI_UPLOAD_REVERSE_PROXY_MAX_BODY_BYTES (${reverseProxyMaxBodyBytes}) is smaller than the required payload size (${minRequiredProxyBytes} bytes) for '${deploymentTarget}'.`
+      );
+    }
+  }
+
+  const rawDiskSpool = (env.PDI_UPLOAD_USE_DISK_SPOOL ?? "").trim().toLowerCase();
+  if (
+    rawDiskSpool.length > 0 &&
+    rawDiskSpool !== "true" &&
+    rawDiskSpool !== "false" &&
+    rawDiskSpool !== "1" &&
+    rawDiskSpool !== "0"
+  ) {
+    throw new UploadRuntimeConfigError(
+      `Invalid PDI_UPLOAD_USE_DISK_SPOOL='${rawDiskSpool}': expected 'true' or 'false'.`
+    );
+  }
+  const diskSpoolExplicitlyEnabled = rawDiskSpool === "true" || rawDiskSpool === "1";
+  const diskSpoolExplicitlyDisabled = rawDiskSpool === "false" || rawDiskSpool === "0";
+
+  if (deploymentTarget === "vercel_mvp" && diskSpoolExplicitlyEnabled) {
+    throw new UploadRuntimeConfigError(
+      "Contradictory upload configuration: PDI_UPLOAD_USE_DISK_SPOOL=true cannot be combined with PDI_UPLOAD_TARGET='vercel_mvp'."
+    );
+  }
+
+  const useDiskSpoolForStreams =
+    deploymentTarget === "vercel_mvp"
+      ? false
+      : diskSpoolExplicitlyDisabled
+        ? false
+        : true;
+
+  const spoolDirectory = useDiskSpoolForStreams ? resolveUploadSpoolDirectory(env) : null;
+
+  const configuredHttpBodyLimit = (env.PDI_UPLOAD_HTTP_BODY_LIMIT ?? "").trim();
+  const httpBodyLimit =
+    configuredHttpBodyLimit.length > 0
+      ? configuredHttpBodyLimit
+      : deploymentTarget === "hostinger_kvm2"
+        ? PDI_HOSTINGER_KVM2_DEFAULT_HTTP_BODY_LIMIT
+        : deploymentTarget === "development"
+          ? PDI_DEVELOPMENT_HTTP_BODY_LIMIT
+          : PDI_VERCEL_MVP_HTTP_BODY_LIMIT;
+
+  const configuredTimeout = parseStrictPositiveIntEnv(
+    env.PDI_UPLOAD_TIMEOUT_MS,
+    "PDI_UPLOAD_TIMEOUT_MS",
+    5_000,
+    600_000
+  );
+  const uploadTimeoutMs = configuredTimeout ?? PDI_DEFAULT_UPLOAD_TIMEOUT_MS;
+
+  const defaultMaxConcurrent =
+    deploymentTarget === "hostinger_kvm2"
+      ? PDI_HOSTINGER_KVM2_DEFAULT_MAX_CONCURRENT_UPLOADS
+      : deploymentTarget === "development"
+        ? PDI_DEVELOPMENT_DEFAULT_MAX_CONCURRENT_UPLOADS
+        : PDI_VERCEL_MVP_DEFAULT_MAX_CONCURRENT_UPLOADS;
+
+  const configuredMaxConcurrent = parseStrictPositiveIntEnv(
+    env.PDI_UPLOAD_MAX_CONCURRENT,
+    "PDI_UPLOAD_MAX_CONCURRENT",
+    1,
+    32
+  );
+  const maxConcurrentUploads = configuredMaxConcurrent ?? defaultMaxConcurrent;
+
+  const maxUploadMb = Number((effectiveMaxBytes / (1024 * 1024)).toFixed(2));
+  const maxUploadLabel = `${maxUploadMb} MB`;
+
+  return {
+    deploymentTarget,
+    explicitTargetConfigured,
+    maxUploadBytes: effectiveMaxBytes,
+    maxUploadLabel,
+    httpBodyLimit,
+    reverseProxyMaxBodyBytes,
+    uploadTimeoutMs,
+    maxConcurrentUploads,
+    useDiskSpoolForStreams,
+    spoolDirectory,
+    preferredTransport,
+  };
+}
 
 export const PDI_ALLOWED_STORAGE_MIME_TYPES: ReadonlySet<string> = new Set([
   "application/json",
@@ -1204,8 +1467,14 @@ export function createSupabaseProjectsService(adminClient: SupabaseClient) {
   };
 }
 
+const DECEPTIVE_UNICODE_OR_CONTROL_REGEX =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/;
+
+const CANONICAL_SAFE_FILENAME_SEGMENT_REGEX =
+  /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/;
+
 /**
- * Normalise et confine un chemin Supabase Storage sous `{userId}/{safeFileName}` (anti-path-traversal).
+ * Normalise et confine un chemin Supabase Storage sous `{userId}/{projectId}/{uniquePrefix}_{safeFileName}` (anti-path-traversal).
  */
 export function buildSafeUserStoragePath(
   userId: string,
@@ -1224,14 +1493,15 @@ export function buildSafeUserStoragePath(
     throw new Error("Invalid file name: must be between 1 and 140 characters.");
   }
 
-  // Rejet des caractères de contrôle, NUL bytes, overrides bidirectionnels Unicode (RLO) et encodages URL suspects (%00, %2e, %2f, %5c)
+  // Rejet des caractères de contrôle, NUL bytes, overrides bidirectionnels/invisibles Unicode (RLO/zero-width) et séquences URL encodées (%xx)
   if (
     rawName.includes("..") ||
     rawName.includes("/") ||
     rawName.includes("\\") ||
     rawName.includes("\0") ||
-    /[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/.test(rawName) ||
-    /%(?:00|2e|2f|5c)/i.test(rawName)
+    rawName.includes("%") ||
+    DECEPTIVE_UNICODE_OR_CONTROL_REGEX.test(rawName) ||
+    /%[0-9a-f]{2}/i.test(rawName)
   ) {
     throw new Error("Invalid file name: path traversal, control, or encoded characters are forbidden.");
   }
@@ -1284,6 +1554,119 @@ export class StorageAuthorizationError extends Error {
 
 const UUID_V4_OR_GENERIC_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * MIG-06-REMOTE-ALIGNMENT-07 & 08 (Section 5) :
+ * Vérifie de manière stricte qu'un chemin Storage (`storage_path`) et un bucket (`storage_bucket`)
+ * correspondent exactement à la hiérarchie canonique à 3 segments `<owner_uuid>/<project_uuid>/<safe_filename>`
+ * du bucket privé `pdi-project-files`.
+ *
+ * Contrôles appliqués sur upload, téléchargement signé et suppression :
+ * - bucket strictement égal à `pdi-project-files` (aucun fallback implicite si une valeur non nulle différente est fournie) ;
+ * - absence d'espaces englobants, de `..`, de slash encodé (`%2f`), d'antislash (`\` ou `%5c`), de `%00`, `%2e` ou de toute séquence `%` ;
+ * - absence de caractères de contrôle ASCII/C1, de caractères Unicode bidirectionnels ou invisibles (RLO/LRO/ZWSP/BOM) ;
+ * - exactement 3 segments séparés par `/` ;
+ * - segments 1 et 2 : UUIDs valides correspondant exactement à `expectedOwnerId` et `expectedProjectId` ;
+ * - segment 3 : longueur 1..155, liste blanche stricte `^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$`,
+ *   extension finale parmi les 21 autorisées et absence totale des 44 extensions exécutables/scripts sur tous les segments.
+ */
+export function assertCanonicalProjectStorageObjectPath(
+  storagePath: string,
+  expectedOwnerId: string,
+  expectedProjectId: string,
+  storageBucket?: string | null
+): void {
+  const bucket =
+    storageBucket === undefined || storageBucket === null || storageBucket === ""
+      ? PDI_STORAGE_BUCKET
+      : typeof storageBucket === "string"
+        ? storageBucket.trim()
+        : "";
+
+  if (bucket !== PDI_STORAGE_BUCKET) {
+    throw new StorageAuthorizationError(
+      403,
+      "storage/invalid-storage-path",
+      "Forbidden: Storage bucket does not match the private project files bucket."
+    );
+  }
+
+  if (typeof storagePath !== "string" || storagePath.length === 0 || storagePath !== storagePath.trim()) {
+    throw new StorageAuthorizationError(
+      403,
+      "storage/invalid-storage-path",
+      "Forbidden: Storage object path is empty or contains leading/trailing whitespace."
+    );
+  }
+
+  const rawPath = storagePath;
+  if (
+    rawPath.includes("..") ||
+    rawPath.includes("\\") ||
+    rawPath.includes("\0") ||
+    rawPath.includes("?") ||
+    rawPath.includes("#") ||
+    rawPath.includes("%") ||
+    DECEPTIVE_UNICODE_OR_CONTROL_REGEX.test(rawPath) ||
+    /%[0-9a-f]{2}/i.test(rawPath)
+  ) {
+    throw new StorageAuthorizationError(
+      403,
+      "storage/invalid-storage-path",
+      "Forbidden: Storage object path contains invalid, encoded, deceptive Unicode, or traversal characters."
+    );
+  }
+
+  const parts = rawPath.split("/");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new StorageAuthorizationError(
+      403,
+      "storage/invalid-storage-path",
+      "Forbidden: Storage object path must strictly follow the 3-segment <owner_uuid>/<project_uuid>/<filename> hierarchy."
+    );
+  }
+
+  const [segOwnerId, segProjectId, segFileName] = parts;
+  const cleanExpectedOwner = typeof expectedOwnerId === "string" ? expectedOwnerId.trim() : "";
+  const cleanExpectedProject = typeof expectedProjectId === "string" ? expectedProjectId.trim() : "";
+
+  if (
+    !UUID_V4_OR_GENERIC_REGEX.test(segOwnerId) ||
+    !UUID_V4_OR_GENERIC_REGEX.test(segProjectId) ||
+    !UUID_V4_OR_GENERIC_REGEX.test(cleanExpectedOwner) ||
+    !UUID_V4_OR_GENERIC_REGEX.test(cleanExpectedProject) ||
+    segOwnerId.toLowerCase() !== cleanExpectedOwner.toLowerCase() ||
+    segProjectId.toLowerCase() !== cleanExpectedProject.toLowerCase()
+  ) {
+    throw new StorageAuthorizationError(
+      403,
+      "storage/invalid-storage-path",
+      "Forbidden: Storage object path prefix does not match the file owner_id and project_id."
+    );
+  }
+
+  if (
+    segFileName.length < 3 ||
+    segFileName.length > 155 ||
+    !CANONICAL_SAFE_FILENAME_SEGMENT_REGEX.test(segFileName)
+  ) {
+    throw new StorageAuthorizationError(
+      403,
+      "storage/invalid-storage-path",
+      "Forbidden: Storage object filename does not match the canonical allowed character whitelist."
+    );
+  }
+
+  try {
+    assertNoForbiddenIntermediateOrFinalExtensions(segFileName);
+  } catch (err: any) {
+    throw new StorageAuthorizationError(
+      403,
+      "storage/invalid-storage-path",
+      err?.message || "Forbidden: Storage object filename violates extension security policy."
+    );
+  }
+}
 
 export interface ResolvedProjectAccess {
   exists: boolean;
@@ -1405,12 +1788,679 @@ export async function resolveUserProjectAccess(
   };
 }
 
+export type ProjectFileDeletionState = "active" | "deletion_pending" | "deleted";
+
+export type StorageRemoveClassification =
+  | "deleted"
+  | "already_absent"
+  | "ambiguous_error"
+  | "definite_error";
+
+export class StoragePayloadTooLargeError extends Error {
+  readonly statusCode = 413;
+  readonly code = "storage/file-too-large";
+  readonly maxUploadBytes: number;
+  readonly deploymentTarget: PdiUploadDeploymentTarget;
+
+  constructor(message: string, maxUploadBytes: number, deploymentTarget: PdiUploadDeploymentTarget) {
+    super(message);
+    this.name = "StoragePayloadTooLargeError";
+    this.maxUploadBytes = maxUploadBytes;
+    this.deploymentTarget = deploymentTarget;
+  }
+}
+
+export class StorageConcurrencyError extends Error {
+  readonly statusCode = 429;
+  readonly code = "storage/too-many-concurrent-uploads";
+  readonly maxConcurrentUploads: number;
+
+  constructor(maxConcurrentUploads: number) {
+    super(
+      `Too many concurrent file uploads in progress (maximum ${maxConcurrentUploads}). Please retry shortly.`
+    );
+    this.name = "StorageConcurrencyError";
+    this.maxConcurrentUploads = maxConcurrentUploads;
+  }
+}
+
+export class StorageUploadTimeoutError extends Error {
+  readonly statusCode = 408;
+  readonly code = "storage/upload-timeout";
+
+  constructor(timeoutMs: number) {
+    super(`File upload stream timed out after ${timeoutMs} ms.`);
+    this.name = "StorageUploadTimeoutError";
+  }
+}
+
+export class StorageUploadAbortedError extends Error {
+  readonly statusCode = 400;
+  readonly code = "storage/upload-aborted";
+
+  constructor(message = "File upload stream was interrupted before completion.") {
+    super(message);
+    this.name = "StorageUploadAbortedError";
+  }
+}
+
+export class StorageDeletionPendingError extends Error {
+  readonly statusCode = 503;
+  readonly code:
+    | "storage/deletion-pending-reconciliation"
+    | "storage/deletion-reconciliation-error";
+  readonly fileId: string;
+  readonly deletionState: "deletion_pending";
+  readonly retryable = true;
+
+  constructor(
+    fileId: string,
+    message: string,
+    code:
+      | "storage/deletion-pending-reconciliation"
+      | "storage/deletion-reconciliation-error" = "storage/deletion-pending-reconciliation"
+  ) {
+    super(message);
+    this.name = "StorageDeletionPendingError";
+    this.fileId = fileId;
+    this.deletionState = "deletion_pending";
+    this.code = code;
+  }
+}
+
+export interface DeleteProjectFileResult {
+  readonly found: boolean;
+  readonly deleted: boolean;
+  readonly state: "deleted" | "not_found";
+  readonly alreadyDeleted: boolean;
+  readonly storageOutcome: StorageRemoveClassification | "no_storage_object";
+  readonly attempts: number;
+}
+
+export interface PendingStorageReconciliationReport {
+  readonly scanned: number;
+  readonly finalized: number;
+  readonly alreadyAbsent: number;
+  readonly stillPending: number;
+  readonly errors: Array<{ fileId: string; reason: string }>;
+}
+
+export interface PortableProjectFileUploadInput {
+  userId: string;
+  projectId: string;
+  fileName: string;
+  mimeType: string;
+  /** Transport Phase A (MVP Vercel / JSON Base64) */
+  contentBase64?: string;
+  /** Transport Phase B (Cible Hostinger KVM 2 : Buffer binaire direct ou flux Readable, sans encodage Base64) */
+  contentBuffer?: Buffer | Uint8Array;
+  contentStream?: AsyncIterable<Uint8Array | Buffer>;
+  /** Réservé aux tests / contraintes serveur plus strictes (JAMAIS au-dessus de la limite serveur de la cible) */
+  maxAllowedBytes?: number;
+  isSuperAdmin?: boolean;
+  requestedOwnerId?: string;
+  forbiddenClientPathOverride?: string;
+  abortSignal?: AbortSignal;
+}
+
+export interface SpooledStreamIngestionResult {
+  readonly spoolPath: string;
+  readonly totalBytes: number;
+  readonly checksumSha256: string;
+  readonly headBuffer: Buffer;
+  readonly containsNulByte: boolean;
+  readonly xmlRootSeen: boolean;
+  readonly cleanup: () => Promise<void>;
+}
+
+const STREAM_HEAD_SAMPLE_BYTES = 65_536; // 64 Ko max en RAM pour magic bytes + marqueurs DXF
+const XML_SLIDING_WINDOW_OVERLAP = 512;
+
+function scanSlidingXmlWindowForForbiddenPatterns(
+  windowLower: string,
+  fileExt: string
+): void {
+  if (fileExt === ".svg") {
+    if (
+      windowLower.includes("<script") ||
+      windowLower.includes("<iframe") ||
+      windowLower.includes("<object") ||
+      windowLower.includes("<embed") ||
+      windowLower.includes("<foreignobject") ||
+      windowLower.includes("javascript:") ||
+      windowLower.includes("vbscript:") ||
+      windowLower.includes("data:text/html") ||
+      windowLower.includes("<!entity") ||
+      windowLower.includes("<xi:include") ||
+      windowLower.includes("xmlns:xi=") ||
+      /<!doctype\b[^>]*(?:\bsystem\b|\bpublic\b|\[)/i.test(windowLower) ||
+      /<use\b[^>]*\b(?:xlink:)?href\s*=\s*["']\s*(?:https?:|\/\/|data:)/i.test(windowLower) ||
+      /\bon[a-z]+\s*=/.test(windowLower)
+    ) {
+      throw new Error(
+        "Unsupported MIME type or content: active scripts, event handlers, external references, XInclude, or XXE/DTD entities are forbidden in SVG."
+      );
+    }
+  } else if (fileExt === ".kml") {
+    if (
+      windowLower.includes("<script") ||
+      windowLower.includes("<iframe") ||
+      windowLower.includes("<object") ||
+      windowLower.includes("<embed") ||
+      windowLower.includes("javascript:") ||
+      windowLower.includes("vbscript:") ||
+      windowLower.includes("data:text/html") ||
+      windowLower.includes("<!entity") ||
+      windowLower.includes("<xi:include") ||
+      windowLower.includes("xmlns:xi=") ||
+      /<!doctype\b[^>]*(?:\bsystem\b|\bpublic\b|\[)/i.test(windowLower) ||
+      /\bon[a-z]+\s*=/.test(windowLower)
+    ) {
+      throw new Error(
+        "Unsupported MIME type or content: scripts, event handlers, XInclude, or XXE/DTD entities are forbidden in KML."
+      );
+    }
+  }
+}
+
+/**
+ * Ingère un flux binaire en streaming borné vers un fichier temporaire de spool disque
+ * (nom généré serveur uniquement, permissions 0700 / 0600, confinement `path.resolve`),
+ * calcule le SHA-256 à la volée, contrôle la taille maximale sur chaque chunk,
+ * capture uniquement 64 Ko d'en-tête en mémoire et garantit le nettoyage disque sur erreur/timeout/annulation.
+ */
+export async function spoolBinaryStreamToDisk(
+  stream: AsyncIterable<Uint8Array | Buffer>,
+  options: {
+    spoolDir: string;
+    maxAllowedBytes: number;
+    maxUploadLabel: string;
+    deploymentTarget: PdiUploadDeploymentTarget;
+    timeoutMs: number;
+    fileExt: string;
+    abortSignal?: AbortSignal;
+  }
+): Promise<SpooledStreamIngestionResult> {
+  const resolvedBaseDir = path.resolve(options.spoolDir);
+  await fs.promises.mkdir(resolvedBaseDir, { recursive: true, mode: 0o700 });
+  try {
+    await fs.promises.chmod(resolvedBaseDir, 0o700);
+  } catch {
+    // Certains systèmes de fichiers virtuels ignorent chmod ; le répertoire est créé avec mode 0o700.
+  }
+
+  const tempFileName = `pdi_spool_${Date.now()}_${crypto.randomBytes(12).toString("hex")}.tmp`;
+  const spoolPath = path.resolve(resolvedBaseDir, tempFileName);
+  if (!spoolPath.startsWith(resolvedBaseDir + path.sep)) {
+    throw new UploadRuntimeConfigError("Spool temporary file escaped controlled spool directory.");
+  }
+
+  const fh = await fs.promises.open(
+    spoolPath,
+    fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+    0o600
+  );
+
+  let closed = false;
+  let cleaned = false;
+
+  const closeHandle = async () => {
+    if (!closed) {
+      closed = true;
+      await fh.close().catch(() => {});
+    }
+  };
+
+  const cleanup = async () => {
+    await closeHandle();
+    if (!cleaned) {
+      cleaned = true;
+      await fs.promises.unlink(spoolPath).catch(() => {});
+    }
+  };
+
+  const destroySourceStream = () => {
+    const maybeStream = stream as any;
+    if (maybeStream && typeof maybeStream.destroy === "function") {
+      try {
+        maybeStream.destroy();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const hash = crypto.createHash("sha256");
+  const headChunks: Buffer[] = [];
+  let headLength = 0;
+  let totalBytes = 0;
+  let containsNulByte = false;
+  let xmlRootSeen = false;
+  let xmlOverlapTail = "";
+  let timedOut = false;
+
+  const isSvgOrKml = options.fileExt === ".svg" || options.fileExt === ".kml";
+  const expectedXmlTag = options.fileExt === ".svg" ? "<svg" : "<kml";
+
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    destroySourceStream();
+  }, options.timeoutMs);
+
+  const onAbort = () => {
+    destroySourceStream();
+  };
+  if (options.abortSignal) {
+    if (options.abortSignal.aborted) {
+      clearTimeout(timeoutHandle);
+      await cleanup();
+      throw new StorageUploadAbortedError("File upload aborted before streaming began.");
+    }
+    options.abortSignal.addEventListener("abort", onAbort, { once: true });
+  }
+
+  try {
+    for await (const rawChunk of stream) {
+      if (timedOut) {
+        throw new StorageUploadTimeoutError(options.timeoutMs);
+      }
+      if (options.abortSignal?.aborted) {
+        throw new StorageUploadAbortedError("File upload aborted by client.");
+      }
+
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      if (buf.byteLength === 0) continue;
+
+      if (totalBytes + buf.byteLength > options.maxAllowedBytes) {
+        destroySourceStream();
+        throw new StoragePayloadTooLargeError(
+          `File size exceeds the maximum allowed limit of ${options.maxUploadLabel} (${options.maxAllowedBytes} bytes max for ${options.deploymentTarget}).`,
+          options.maxAllowedBytes,
+          options.deploymentTarget
+        );
+      }
+
+      totalBytes += buf.byteLength;
+      hash.update(buf);
+
+      if (!containsNulByte && buf.includes(0x00)) {
+        containsNulByte = true;
+      }
+
+      if (headLength < STREAM_HEAD_SAMPLE_BYTES) {
+        const remaining = STREAM_HEAD_SAMPLE_BYTES - headLength;
+        const slice = buf.byteLength <= remaining ? buf : buf.subarray(0, remaining);
+        headChunks.push(Buffer.from(slice));
+        headLength += slice.byteLength;
+      }
+
+      if (isSvgOrKml) {
+        const chunkLower = buf.toString("utf8").toLowerCase();
+        const combined = xmlOverlapTail + chunkLower;
+        if (!xmlRootSeen && combined.includes(expectedXmlTag)) {
+          xmlRootSeen = true;
+        }
+        scanSlidingXmlWindowForForbiddenPatterns(combined, options.fileExt);
+        xmlOverlapTail =
+          combined.length > XML_SLIDING_WINDOW_OVERLAP
+            ? combined.slice(-XML_SLIDING_WINDOW_OVERLAP)
+            : combined;
+      }
+
+      await fh.write(buf, 0, buf.byteLength);
+    }
+
+    if (timedOut) {
+      throw new StorageUploadTimeoutError(options.timeoutMs);
+    }
+    if (options.abortSignal?.aborted) {
+      throw new StorageUploadAbortedError("File upload aborted before completion.");
+    }
+
+    await closeHandle();
+
+    return {
+      spoolPath,
+      totalBytes,
+      checksumSha256: hash.digest("hex"),
+      headBuffer: Buffer.concat(headChunks, headLength),
+      containsNulByte,
+      xmlRootSeen,
+      cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    if (timedOut) {
+      throw new StorageUploadTimeoutError(options.timeoutMs);
+    }
+    if (
+      err instanceof StoragePayloadTooLargeError ||
+      err instanceof StorageUploadTimeoutError ||
+      err instanceof StorageUploadAbortedError
+    ) {
+      throw err;
+    }
+    if (err instanceof Error && /Unsupported MIME type|Invalid file name/i.test(err.message)) {
+      throw err;
+    }
+    throw new StorageUploadAbortedError(
+      `File upload stream interrupted: ${sanitizeSupabaseAdminError(err)}`
+    );
+  } finally {
+    clearTimeout(timeoutHandle);
+    if (options.abortSignal) {
+      options.abortSignal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+async function validateSpooledFileContentAndMime(
+  spooled: SpooledStreamIngestionResult,
+  mimeType: string,
+  fileExt: string
+): Promise<void> {
+  const normalizedMime = String(mimeType ?? "").trim().toLowerCase();
+  if (!normalizedMime || !PDI_ALLOWED_STORAGE_MIME_TYPES.has(normalizedMime)) {
+    throw new Error(`Unsupported MIME type '${normalizedMime || "(empty)"}' for project file storage.`);
+  }
+  const allowedExtsForMime = PDI_MIME_TO_ALLOWED_EXTENSIONS[normalizedMime];
+  if (!allowedExtsForMime || !allowedExtsForMime.has(fileExt)) {
+    throw new Error(
+      `Unsupported MIME type '${normalizedMime}' for file extension '${fileExt}': MIME and extension mismatch.`
+    );
+  }
+
+  if (fileExt === ".svg" || normalizedMime === "image/svg+xml") {
+    if (!spooled.xmlRootSeen) {
+      throw new Error("Unsupported MIME type or content: SVG file must contain an <svg> root element.");
+    }
+    // Vérifie aussi les magic bytes exécutables sur l'en-tête
+    validateUploadedFileContentAndMime(spooled.headBuffer, "text/plain", ".txt");
+    return;
+  }
+
+  if (fileExt === ".kml" || normalizedMime === "application/vnd.google-earth.kml+xml") {
+    if (!spooled.xmlRootSeen) {
+      throw new Error("Unsupported MIME type or content: KML file must contain a <kml> element.");
+    }
+    validateUploadedFileContentAndMime(spooled.headBuffer, "text/plain", ".txt");
+    return;
+  }
+
+  if (fileExt === ".json" || normalizedMime === "application/json") {
+    if (spooled.containsNulByte) {
+      throw new Error("Unsupported MIME type or content: JSON file must not contain binary NUL bytes.");
+    }
+    if (spooled.totalBytes > PDI_MAX_JSON_PARSE_BYTES) {
+      throw new Error(
+        `Unsupported MIME type or content: JSON file exceeds the ${PDI_MAX_JSON_PARSE_BYTES} bytes memory-safe parsing ceiling.`
+      );
+    }
+    const rawJson = await fs.promises.readFile(spooled.spoolPath, "utf8");
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (parsed === null || typeof parsed !== "object") {
+        throw new Error("JSON root must be an object or array.");
+      }
+    } catch {
+      throw new Error("Unsupported MIME type or content: invalid JSON payload.");
+    }
+    return;
+  }
+
+  // Validation des magic bytes et en-têtes depuis le tampon borné à 64 Ko
+  validateUploadedFileContentAndMime(spooled.headBuffer, normalizedMime, fileExt);
+
+  // Contrôle intégral NUL-byte sur l'ensemble du flux pour les formats texte/CAD ASCII
+  const isAsciiFormat =
+    fileExt === ".txt" ||
+    fileExt === ".csv" ||
+    fileExt === ".pcf" ||
+    fileExt === ".iso" ||
+    fileExt === ".stp" ||
+    fileExt === ".step" ||
+    fileExt === ".igs" ||
+    fileExt === ".iges" ||
+    fileExt === ".ifc" ||
+    (fileExt === ".dxf" &&
+      !spooled.headBuffer.subarray(0, 32).toString("utf8").startsWith("AutoCAD Binary DXF"));
+
+  if (isAsciiFormat && spooled.containsNulByte) {
+    throw new Error(
+      `Unsupported MIME type or content: text/CAD file (${fileExt}) contains unexpected binary NUL bytes.`
+    );
+  }
+}
+
+export function classifyStorageRemoveOutcome(
+  removeRes: { data?: unknown; error?: any } | null | undefined,
+  thrownError?: unknown
+): StorageRemoveClassification {
+  const err = thrownError ?? removeRes?.error ?? null;
+  if (!err) {
+    if (removeRes && (removeRes as any).alreadyAbsent === true) {
+      return "already_absent";
+    }
+    return "deleted";
+  }
+
+  const statusCode = Number(err?.statusCode ?? err?.status ?? err?.code ?? NaN);
+  const rawMsg =
+    typeof err === "string"
+      ? err
+      : typeof err?.message === "string"
+        ? err.message
+        : String(err ?? "");
+  const codeStr = typeof err?.code === "string" ? err.code : "";
+  const combined = `${codeStr} ${rawMsg}`.toLowerCase();
+
+  if (
+    statusCode === 404 ||
+    /not[\s_-]?found|no[\s_-]?such[\s_-]?key|does not exist|object_not_found/i.test(combined)
+  ) {
+    return "already_absent";
+  }
+
+  if (
+    statusCode === 408 ||
+    statusCode === 429 ||
+    (Number.isFinite(statusCode) && statusCode >= 500) ||
+    /timeout|timed out|etimedout|econnreset|econnrefused|epipe|enotfound|ehostunreach|abort|network|fetch failed|socket hang up|headers_timeout|body_timeout|gateway|temporar|unavailable/i.test(
+      combined
+    )
+  ) {
+    return "ambiguous_error";
+  }
+
+  return "definite_error";
+}
+
+export function createUploadConcurrencyLimiter(maxConcurrent: number) {
+  let active = 0;
+  return {
+    getActiveCount(): number {
+      return active;
+    },
+    getMaxConcurrent(): number {
+      return maxConcurrent;
+    },
+    acquire(): () => void {
+      if (active >= maxConcurrent) {
+        throw new StorageConcurrencyError(maxConcurrent);
+      }
+      active += 1;
+      let released = false;
+      return () => {
+        if (!released) {
+          released = true;
+          active = Math.max(0, active - 1);
+        }
+      };
+    },
+  };
+}
+
+/**
+ * Réconciliation périodique sans service externe payant (cron Node / timer systemd sur Hostinger KVM 2
+ * ou déclenchement Super Admin) des suppressions Storage restées en `deletion_state = 'deletion_pending'`
+ * suite à un timeout réseau ambigu ou une panne PostgreSQL lors de la finalisation.
+ */
+export async function reconcilePendingStorageDeletions(
+  adminClient: SupabaseClient,
+  options?: {
+    batchSize?: number;
+    minPendingAgeMs?: number;
+    now?: Date;
+  }
+): Promise<PendingStorageReconciliationReport> {
+  const batchSize = Math.max(1, Math.min(200, Math.floor(options?.batchSize ?? 50)));
+  const minPendingAgeMs = Math.max(0, Math.floor(options?.minPendingAgeMs ?? 0));
+  const nowDate = options?.now ?? new Date();
+  const cutoffIso = new Date(nowDate.getTime() - minPendingAgeMs).toISOString();
+
+  const { data: rows, error } = await adminClient
+    .from("project_files")
+    .select("*")
+    .eq("deletion_state", "deletion_pending")
+    .order("deletion_requested_at", { ascending: true })
+    .limit(batchSize);
+
+  if (error) {
+    throw new Error(
+      `Supabase project_files reconciliation scan failed: ${sanitizeSupabaseAdminError(error)}`
+    );
+  }
+
+  const pendingRows = (Array.isArray(rows) ? rows : []).filter((row: any) => {
+    if (minPendingAgeMs <= 0) return true;
+    const reqAt = typeof row?.deletion_requested_at === "string" ? row.deletion_requested_at : "";
+    return !reqAt || reqAt <= cutoffIso;
+  });
+
+  let finalized = 0;
+  let alreadyAbsent = 0;
+  let stillPending = 0;
+  const errors: Array<{ fileId: string; reason: string }> = [];
+
+  for (const row of pendingRows) {
+    const fileId = String(row.id ?? "");
+    const attempts = Number(row.deletion_attempts ?? 0) + 1;
+    const hasStoragePath = typeof row.storage_path === "string" && row.storage_path.length > 0;
+
+    try {
+      if (hasStoragePath || row.file_kind === "storage_file") {
+        assertCanonicalProjectStorageObjectPath(
+          String(row.storage_path ?? ""),
+          String(row.owner_id ?? ""),
+          String(row.project_id ?? ""),
+          typeof row.storage_bucket === "string" ? row.storage_bucket : PDI_STORAGE_BUCKET
+        );
+      }
+
+      let outcome: StorageRemoveClassification = "deleted";
+      let rawErr: unknown = null;
+
+      if (hasStoragePath) {
+        let removeRes: any = null;
+        try {
+          removeRes = await adminClient.storage
+            .from(PDI_STORAGE_BUCKET)
+            .remove([String(row.storage_path)]);
+        } catch (err) {
+          rawErr = err;
+        }
+        outcome = classifyStorageRemoveOutcome(removeRes, rawErr);
+        if (!rawErr && removeRes?.error) {
+          rawErr = removeRes.error;
+        }
+      }
+
+      if (outcome === "deleted" || outcome === "already_absent") {
+        const { error: finErr } = await adminClient
+          .from("project_files")
+          .update({
+            deletion_state: "deleted",
+            deletion_completed_at: new Date().toISOString(),
+            deletion_attempts: attempts,
+            deletion_last_error: null,
+          })
+          .eq("id", fileId);
+
+        if (finErr) {
+          stillPending += 1;
+          errors.push({
+            fileId,
+            reason: `Finalize DB update failed: ${sanitizeSupabaseAdminError(finErr)}`,
+          });
+        } else {
+          finalized += 1;
+          if (outcome === "already_absent") {
+            alreadyAbsent += 1;
+          }
+        }
+      } else {
+        stillPending += 1;
+        const errSummary = sanitizeSupabaseAdminError(rawErr).slice(0, 480);
+        await adminClient
+          .from("project_files")
+          .update({
+            deletion_state: "deletion_pending",
+            deletion_attempts: attempts,
+            deletion_last_error: `[${outcome}] ${errSummary}`.slice(0, 500),
+          })
+          .eq("id", fileId);
+        errors.push({ fileId, reason: `[${outcome}] ${errSummary}` });
+      }
+    } catch (err) {
+      stillPending += 1;
+      const errSummary = sanitizeSupabaseAdminError(err).slice(0, 480);
+      errors.push({ fileId, reason: errSummary });
+    }
+  }
+
+  return {
+    scanned: pendingRows.length,
+    finalized,
+    alreadyAbsent,
+    stillPending,
+    errors,
+  };
+}
+
 /**
  * Service serveur Supabase Storage (`pdi-project-files` privé + `public.project_files`).
- * LOT P0-03 : Protection anti-IDOR stricte sur l'ensemble des opérations (`list`, `upload`, `signed-url`, `delete`).
+ * LOT P0-03, MIG-06-REMOTE-ALIGNMENT-07, 08 & 09 :
+ * - Sélection explicite et stricte de la cible d'upload (`vercel_mvp`, `hostinger_kvm2`, `development`).
+ * - Ingestion en flux binaire avec spool disque temporaire borné (permissions 0700/0600,
+ *   limitation de concurrence, SHA-256 à la volée, nettoyage garanti en `finally`,
+ *   envoi en flux `Readable` + `duplex: "half"` vers `@supabase/storage-js` v2.119.0).
+ * - Suppression idempotente par machine à états (`active` -> `deletion_pending` -> `deleted`)
+ *   avec classification des erreurs réseau ambiguës, sérialisation concurrente et réconciliation.
  */
-export function createSupabaseStorageService(adminClient: SupabaseClient) {
+export function createSupabaseStorageService(
+  adminClient: SupabaseClient,
+  runtimeEnv: Record<string, string | undefined> = process.env,
+  serviceOptions?: {
+    concurrencyLimiter?: ReturnType<typeof createUploadConcurrencyLimiter>;
+    inFlightDeletions?: Map<string, Promise<DeleteProjectFileResult>>;
+  }
+) {
+  const initialConfig = resolveServerUploadRuntimeConfig(runtimeEnv);
+  const concurrencyLimiter =
+    serviceOptions?.concurrencyLimiter ??
+    createUploadConcurrencyLimiter(initialConfig.maxConcurrentUploads);
+  const inFlightDeletions =
+    serviceOptions?.inFlightDeletions ?? new Map<string, Promise<DeleteProjectFileResult>>();
+
   return {
+    getUploadRuntimeConfig(): PdiServerUploadRuntimeConfig {
+      return resolveServerUploadRuntimeConfig(runtimeEnv);
+    },
+
+    getActiveUploadCount(): number {
+      return concurrencyLimiter.getActiveCount();
+    },
+
     async listUserFiles(
       userId: string,
       projectId?: string,
@@ -1444,7 +2494,9 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
             `Supabase project_files.select failed: ${sanitizeSupabaseAdminError(error)}`
           );
         }
-        return data ?? [];
+        return (data ?? []).filter(
+          (row: any) => !row?.deletion_state || row.deletion_state === "active"
+        );
       }
 
       const { data, error } = await adminClient
@@ -1459,18 +2511,12 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
           `Supabase project_files.select failed: ${sanitizeSupabaseAdminError(error)}`
         );
       }
-      return data ?? [];
+      return (data ?? []).filter(
+        (row: any) => !row?.deletion_state || row.deletion_state === "active"
+      );
     },
 
-    async uploadProjectFile(input: {
-      userId: string;
-      projectId: string;
-      fileName: string;
-      mimeType: string;
-      contentBase64: string;
-      isSuperAdmin?: boolean;
-      requestedOwnerId?: string;
-    }) {
+    async uploadProjectFile(input: PortableProjectFileUploadInput) {
       // Rejet strict si le client tente d'injecter un ownerId différent du JWT
       if (
         typeof input.requestedOwnerId === "string" &&
@@ -1481,6 +2527,18 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
           403,
           "storage/forbidden-owner-override",
           "Forbidden: Client ownerId override is strictly prohibited."
+        );
+      }
+
+      // Rejet strict si le client tente d'imposer un chemin Storage, un bucket ou une URL signée pré-existante
+      if (
+        typeof input.forbiddenClientPathOverride === "string" &&
+        input.forbiddenClientPathOverride.trim().length > 0
+      ) {
+        throw new StorageAuthorizationError(
+          403,
+          "storage/forbidden-path-override",
+          "Forbidden: Client-supplied storage paths or signed upload URLs are strictly prohibited."
         );
       }
 
@@ -1506,59 +2564,202 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
         throw new Error(`Unsupported MIME type '${mimeType || "(empty)"}' for project file storage.`);
       }
 
-      const buffer = Buffer.from(input.contentBase64, "base64");
-      if (buffer.byteLength === 0 || buffer.byteLength > PDI_MAX_UPLOAD_BYTES) {
-        throw new Error("File size must be between 1 byte and 50 MB.");
-      }
+      const uploadConfig = resolveServerUploadRuntimeConfig(runtimeEnv);
+      // Une option interne `maxAllowedBytes` ne peut JAMAIS dépasser le plafond serveur résolu de la cible
+      const effectiveMaxBytes =
+        typeof input.maxAllowedBytes === "number" &&
+        Number.isFinite(input.maxAllowedBytes) &&
+        input.maxAllowedBytes > 0 &&
+        input.maxAllowedBytes < uploadConfig.maxUploadBytes
+          ? Math.floor(input.maxAllowedBytes)
+          : uploadConfig.maxUploadBytes;
+      const effectiveMaxLabel =
+        effectiveMaxBytes === uploadConfig.maxUploadBytes
+          ? uploadConfig.maxUploadLabel
+          : `${Number((effectiveMaxBytes / (1024 * 1024)).toFixed(2))} MB`;
 
+      // Pré-validation du nom de fichier, des extensions et du chemin canonique AVANT toute lecture de flux
       const { storagePath, safeFileName } = buildSafeUserStoragePath(
         input.userId,
         input.fileName,
         cleanProjectId
       );
       const fileExt = assertNoForbiddenIntermediateOrFinalExtensions(safeFileName);
-      validateUploadedFileContentAndMime(buffer, mimeType, fileExt);
-      const checksumSha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+      assertCanonicalProjectStorageObjectPath(
+        storagePath,
+        input.userId,
+        cleanProjectId,
+        PDI_STORAGE_BUCKET
+      );
 
-      const uploadRes = await adminClient.storage
-        .from(PDI_STORAGE_BUCKET)
-        .upload(storagePath, buffer, {
-          contentType: mimeType,
-          upsert: false,
-        });
+      const releaseSlot = concurrencyLimiter.acquire();
+      try {
+        // Voie 1 : Flux binaire avec spool disque temporaire borné (Hostinger KVM 2 & Développement)
+        if (input.contentStream !== undefined && uploadConfig.useDiskSpoolForStreams && uploadConfig.spoolDirectory) {
+          const spooled = await spoolBinaryStreamToDisk(input.contentStream, {
+            spoolDir: uploadConfig.spoolDirectory,
+            maxAllowedBytes: effectiveMaxBytes,
+            maxUploadLabel: effectiveMaxLabel,
+            deploymentTarget: uploadConfig.deploymentTarget,
+            timeoutMs: uploadConfig.uploadTimeoutMs,
+            fileExt,
+            abortSignal: input.abortSignal,
+          });
 
-      if (uploadRes.error) {
-        throw new Error(
-          `Supabase Storage upload failed: ${sanitizeSupabaseAdminError(uploadRes.error)}`
-        );
+          let readStream: fs.ReadStream | null = null;
+          try {
+            if (spooled.totalBytes === 0) {
+              throw new Error(
+                `File size must be between 1 byte and ${effectiveMaxLabel} (${effectiveMaxBytes} bytes max for ${uploadConfig.deploymentTarget}).`
+              );
+            }
+
+            await validateSpooledFileContentAndMime(spooled, mimeType, fileExt);
+
+            readStream = fs.createReadStream(spooled.spoolPath, { highWaterMark: 64 * 1024 });
+            const uploadRes = await adminClient.storage
+              .from(PDI_STORAGE_BUCKET)
+              .upload(storagePath, readStream as any, {
+                contentType: mimeType,
+                upsert: false,
+                duplex: "half",
+              } as any);
+
+            if (uploadRes.error) {
+              throw new Error(
+                `Supabase Storage upload failed: ${sanitizeSupabaseAdminError(uploadRes.error)}`
+              );
+            }
+
+            const { data, error } = await adminClient
+              .from("project_files")
+              .insert({
+                project_id: cleanProjectId,
+                owner_id: input.userId,
+                file_kind: "storage_file",
+                name: safeFileName,
+                mime_type: mimeType,
+                size_bytes: spooled.totalBytes,
+                storage_bucket: PDI_STORAGE_BUCKET,
+                storage_path: storagePath,
+                checksum_sha256: spooled.checksumSha256,
+                deletion_state: "active",
+                status: "draft",
+              })
+              .select("*")
+              .single();
+
+            if (error) {
+              await adminClient.storage.from(PDI_STORAGE_BUCKET).remove([storagePath]).catch(() => {});
+              throw new Error(
+                `Supabase project_files.insert failed: ${sanitizeSupabaseAdminError(error)}`
+              );
+            }
+
+            return data;
+          } finally {
+            if (readStream) {
+              readStream.destroy();
+            }
+            await spooled.cleanup();
+          }
+        }
+
+        // Voie 2 : Buffer direct, flux mémoire borné (si spool désactivé) ou JSON/Base64 (Phase A MVP Vercel <= 3 Mo)
+        let buffer: Buffer;
+        if (input.contentBuffer !== undefined) {
+          buffer = Buffer.isBuffer(input.contentBuffer)
+            ? input.contentBuffer
+            : Buffer.from(input.contentBuffer);
+        } else if (input.contentStream !== undefined) {
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          for await (const chunk of input.contentStream) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (totalBytes + buf.byteLength > effectiveMaxBytes) {
+              throw new StoragePayloadTooLargeError(
+                `File size exceeds the maximum allowed limit of ${effectiveMaxLabel} (${effectiveMaxBytes} bytes max for ${uploadConfig.deploymentTarget}).`,
+                effectiveMaxBytes,
+                uploadConfig.deploymentTarget
+              );
+            }
+            totalBytes += buf.byteLength;
+            chunks.push(buf);
+          }
+          buffer = Buffer.concat(chunks, totalBytes);
+        } else if (typeof input.contentBase64 === "string") {
+          const cleanB64 = input.contentBase64.trim();
+          const estimatedBytes = Math.floor((cleanB64.length * 3) / 4);
+          if (estimatedBytes > effectiveMaxBytes + 4) {
+            throw new StoragePayloadTooLargeError(
+              `File size must be between 1 byte and ${effectiveMaxLabel} (${effectiveMaxBytes} bytes max for ${uploadConfig.deploymentTarget}).`,
+              effectiveMaxBytes,
+              uploadConfig.deploymentTarget
+            );
+          }
+          buffer = Buffer.from(cleanB64, "base64");
+        } else {
+          throw new Error("Invalid file upload payload: missing binary or base64 content.");
+        }
+
+        if (buffer.byteLength === 0) {
+          throw new Error(
+            `File size must be between 1 byte and ${effectiveMaxLabel} (${effectiveMaxBytes} bytes max for ${uploadConfig.deploymentTarget}).`
+          );
+        }
+        if (buffer.byteLength > effectiveMaxBytes) {
+          throw new StoragePayloadTooLargeError(
+            `File size must be between 1 byte and ${effectiveMaxLabel} (${effectiveMaxBytes} bytes max for ${uploadConfig.deploymentTarget}).`,
+            effectiveMaxBytes,
+            uploadConfig.deploymentTarget
+          );
+        }
+
+        validateUploadedFileContentAndMime(buffer, mimeType, fileExt);
+        const checksumSha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+
+        const uploadRes = await adminClient.storage
+          .from(PDI_STORAGE_BUCKET)
+          .upload(storagePath, buffer, {
+            contentType: mimeType,
+            upsert: false,
+          });
+
+        if (uploadRes.error) {
+          throw new Error(
+            `Supabase Storage upload failed: ${sanitizeSupabaseAdminError(uploadRes.error)}`
+          );
+        }
+
+        const { data, error } = await adminClient
+          .from("project_files")
+          .insert({
+            project_id: cleanProjectId,
+            owner_id: input.userId,
+            file_kind: "storage_file",
+            name: safeFileName,
+            mime_type: mimeType,
+            size_bytes: buffer.byteLength,
+            storage_bucket: PDI_STORAGE_BUCKET,
+            storage_path: storagePath,
+            checksum_sha256: checksumSha256,
+            deletion_state: "active",
+            status: "draft",
+          })
+          .select("*")
+          .single();
+
+        if (error) {
+          await adminClient.storage.from(PDI_STORAGE_BUCKET).remove([storagePath]).catch(() => {});
+          throw new Error(
+            `Supabase project_files.insert failed: ${sanitizeSupabaseAdminError(error)}`
+          );
+        }
+
+        return data;
+      } finally {
+        releaseSlot();
       }
-
-      const { data, error } = await adminClient
-        .from("project_files")
-        .insert({
-          project_id: cleanProjectId,
-          owner_id: input.userId,
-          file_kind: "storage_file",
-          name: safeFileName,
-          mime_type: mimeType,
-          size_bytes: buffer.byteLength,
-          storage_bucket: PDI_STORAGE_BUCKET,
-          storage_path: storagePath,
-          checksum_sha256: checksumSha256,
-          status: "draft",
-        })
-        .select("*")
-        .single();
-
-      if (error) {
-        // Rollback storage object if DB insert fails
-        await adminClient.storage.from(PDI_STORAGE_BUCKET).remove([storagePath]);
-        throw new Error(
-          `Supabase project_files.insert failed: ${sanitizeSupabaseAdminError(error)}`
-        );
-      }
-
-      return data;
     },
 
     async createSignedDownloadUrl(
@@ -1581,6 +2782,9 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
       if (!data || typeof data.storage_path !== "string" || !data.storage_path) {
         return null;
       }
+      if (data.deletion_state && data.deletion_state !== "active") {
+        return null;
+      }
 
       if (
         typeof expectedProjectId === "string" &&
@@ -1594,7 +2798,7 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
         );
       }
 
-      let canDownload = isSuperAdmin || String(data.owner_id) === userId;
+      let canDownload = isSuperAdmin;
       if (!canDownload && typeof data.project_id === "string" && data.project_id) {
         const access = await resolveUserProjectAccess(
           adminClient,
@@ -1603,6 +2807,8 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
           isSuperAdmin
         );
         canDownload = access.canRead;
+      } else if (!canDownload && String(data.owner_id) === userId) {
+        canDownload = true;
       }
 
       if (!canDownload) {
@@ -1613,8 +2819,15 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
         );
       }
 
+      assertCanonicalProjectStorageObjectPath(
+        String(data.storage_path),
+        String(data.owner_id ?? ""),
+        String(data.project_id ?? ""),
+        typeof data.storage_bucket === "string" ? data.storage_bucket : PDI_STORAGE_BUCKET
+      );
+
       const signed = await adminClient.storage
-        .from(String(data.storage_bucket || PDI_STORAGE_BUCKET))
+        .from(PDI_STORAGE_BUCKET)
         .createSignedUrl(data.storage_path, 300);
 
       if (signed.error || !signed.data?.signedUrl) {
@@ -1630,12 +2843,28 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
       };
     },
 
+    /**
+     * MIG-06-REMOTE-ALIGNMENT-09 (Section 2 — P0) :
+     * Suppression idempotente par machine à états (`active` -> `deletion_pending` -> `deleted`)
+     * avec réconciliation sûre des erreurs distribuées/ambiguës et sérialisation concurrente.
+     *
+     * Séquence :
+     * 1-2. Contrôle d'identité et droits projet (`owner` / `editor` / `super_admin`) + anti-inter-projet.
+     * 3.   Contrôle strict du bucket et du chemin canonique à 3 segments.
+     * 4.   Transition explicite `deletion_state = 'deletion_pending'` (horodatage + compteur de tentatives).
+     * 5.   Suppression Storage serveur via `service_role`.
+     * 6.   Classification exacte du résultat (`deleted` | `already_absent` | `ambiguous_error` | `definite_error`).
+     * 7.   Finalisation `deletion_state = 'deleted'` si `deleted` ou `already_absent`.
+     * 8.   En cas d'erreur ambiguë ou d'échec de finalisation PostgreSQL, conservation de `deletion_pending`
+     *      pour réconciliation ultérieure (`reconcilePendingStorageDeletions`) sans jamais réactiver en `active`.
+     * 9.   Nouvelles tentatives et appels concurrents totalement idempotents.
+     */
     async deleteProjectFile(
       userId: string,
       fileId: string,
       isSuperAdmin: boolean,
       expectedProjectId?: string
-    ) {
+    ): Promise<DeleteProjectFileResult> {
       const { data, error } = await adminClient
         .from("project_files")
         .select("*")
@@ -1647,7 +2876,16 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
           `Supabase project_files lookup failed: ${sanitizeSupabaseAdminError(error)}`
         );
       }
-      if (!data) return false;
+      if (!data) {
+        return {
+          found: false,
+          deleted: false,
+          state: "not_found",
+          alreadyDeleted: false,
+          storageOutcome: "no_storage_object",
+          attempts: 0,
+        };
+      }
 
       if (
         typeof expectedProjectId === "string" &&
@@ -1682,22 +2920,186 @@ export function createSupabaseStorageService(adminClient: SupabaseClient) {
         );
       }
 
-      if (typeof data.storage_path === "string" && data.storage_path) {
-        await adminClient.storage
-          .from(String(data.storage_bucket || PDI_STORAGE_BUCKET))
-          .remove([data.storage_path]);
-      }
+      const hasStoragePath =
+        typeof data.storage_path === "string" && data.storage_path.length > 0;
 
-      const { error: delError } = await adminClient
-        .from("project_files")
-        .delete()
-        .eq("id", fileId);
-      if (delError) {
-        throw new Error(
-          `Supabase project_files.delete failed: ${sanitizeSupabaseAdminError(delError)}`
+      // 3. Validation préalable stricte du bucket et du chemin canonique avant toute transition d'état
+      if (hasStoragePath || data.file_kind === "storage_file") {
+        assertCanonicalProjectStorageObjectPath(
+          String(data.storage_path ?? ""),
+          String(data.owner_id ?? ""),
+          String(data.project_id ?? ""),
+          typeof data.storage_bucket === "string" ? data.storage_bucket : PDI_STORAGE_BUCKET
         );
       }
-      return true;
+
+      // Sérialisation intra-processus par `fileId` pour les suppressions concurrentes autorisées
+      const existingInFlight = inFlightDeletions.get(fileId);
+      if (existingInFlight) {
+        const leaderResult = await existingInFlight;
+        return {
+          ...leaderResult,
+          alreadyDeleted: true,
+        };
+      }
+
+      const runStateMachine = async (): Promise<DeleteProjectFileResult> => {
+        // Relecture fraîche à l'intérieur de la section sérialisée
+        const { data: freshRow, error: freshErr } = await adminClient
+          .from("project_files")
+          .select("*")
+          .eq("id", fileId)
+          .maybeSingle();
+
+        if (freshErr) {
+          throw new Error(
+            `Supabase project_files lookup failed: ${sanitizeSupabaseAdminError(freshErr)}`
+          );
+        }
+        if (!freshRow) {
+          return {
+            found: true,
+            deleted: true,
+            state: "deleted",
+            alreadyDeleted: true,
+            storageOutcome: "already_absent",
+            attempts: Number(data.deletion_attempts ?? 0),
+          };
+        }
+
+        // Idempotence immédiate si la suppression est déjà confirmée
+        if (freshRow.deletion_state === "deleted") {
+          return {
+            found: true,
+            deleted: true,
+            state: "deleted",
+            alreadyDeleted: true,
+            storageOutcome: "already_absent",
+            attempts: Number(freshRow.deletion_attempts ?? 0),
+          };
+        }
+
+        const nextAttempts = Number(freshRow.deletion_attempts ?? 0) + 1;
+        const requestedAt = freshRow.deletion_requested_at || new Date().toISOString();
+
+        // 4. Marquage explicite `deletion_state = 'deletion_pending'` AVANT l'appel Storage
+        const { error: pendingErr } = await adminClient
+          .from("project_files")
+          .update({
+            deletion_state: "deletion_pending",
+            deletion_requested_at: requestedAt,
+            deletion_requested_by: freshRow.deletion_requested_by || userId,
+            deletion_attempts: nextAttempts,
+          })
+          .eq("id", fileId);
+
+        if (pendingErr) {
+          throw new Error(
+            `Supabase project_files transition to deletion_pending failed: ${sanitizeSupabaseAdminError(pendingErr)}`
+          );
+        }
+
+        // 5-6. Suppression Storage côté serveur (`service_role`) et classification exacte du résultat
+        let storageOutcome: StorageRemoveClassification | "no_storage_object" = "no_storage_object";
+        let storageRawError: unknown = null;
+
+        if (hasStoragePath) {
+          let removeRes: any = null;
+          try {
+            removeRes = await adminClient.storage
+              .from(PDI_STORAGE_BUCKET)
+              .remove([String(freshRow.storage_path)]);
+          } catch (err) {
+            storageRawError = err;
+          }
+          storageOutcome = classifyStorageRemoveOutcome(removeRes, storageRawError);
+          if (!storageRawError && removeRes?.error) {
+            storageRawError = removeRes.error;
+          }
+        }
+
+        // 7. Finalisation si l'objet est supprimé, déjà absent ou absent (fichier non-Storage)
+        if (
+          storageOutcome === "deleted" ||
+          storageOutcome === "already_absent" ||
+          storageOutcome === "no_storage_object"
+        ) {
+          const { error: finalizeErr } = await adminClient
+            .from("project_files")
+            .update({
+              deletion_state: "deleted",
+              deletion_completed_at: new Date().toISOString(),
+              deletion_attempts: nextAttempts,
+              deletion_last_error: null,
+            })
+            .eq("id", fileId);
+
+          if (finalizeErr) {
+            // L'objet Storage est déjà supprimé ou absent, mais PostgreSQL a échoué à la finalisation :
+            // on conserve `deletion_state = 'deletion_pending'` (jamais réactivé en `active`) afin que
+            // la prochaine tentative ou la réconciliation périodique finalise proprement vers `deleted`.
+            throw new StorageDeletionPendingError(
+              fileId,
+              `Storage object removed (${storageOutcome}) but metadata finalization failed; record kept in deletion_pending for idempotent retry/reconciliation: ${sanitizeSupabaseAdminError(finalizeErr)}`,
+              "storage/deletion-reconciliation-error"
+            );
+          }
+
+          return {
+            found: true,
+            deleted: true,
+            state: "deleted",
+            alreadyDeleted: false,
+            storageOutcome,
+            attempts: nextAttempts,
+          };
+        }
+
+        // 8. Erreur ambiguë (timeout avant/après suppression, coupure réseau, 5xx) ou erreur certaine Storage :
+        //    on conserve `deletion_state = 'deletion_pending'` avec journalisation de `deletion_last_error`
+        //    (JAMAIS de réactivation en `active` en cas d'ambiguïté réseau).
+        const sanitizedErr = sanitizeSupabaseAdminError(storageRawError).slice(0, 460);
+        const { error: recordErr } = await adminClient
+          .from("project_files")
+          .update({
+            deletion_state: "deletion_pending",
+            deletion_attempts: nextAttempts,
+            deletion_last_error: `[${storageOutcome}] ${sanitizedErr}`.slice(0, 500),
+          })
+          .eq("id", fileId);
+
+        if (recordErr) {
+          throw new StorageDeletionPendingError(
+            fileId,
+            `Storage deletion failed (${storageOutcome}) and reconciliation metadata update also failed: ${sanitizeSupabaseAdminError(recordErr)}`,
+            "storage/deletion-reconciliation-error"
+          );
+        }
+
+        throw new StorageDeletionPendingError(
+          fileId,
+          `Storage deletion did not complete (${storageOutcome}); file kept in deletion_pending for safe idempotent retry or reconciliation: ${sanitizedErr}`,
+          "storage/deletion-pending-reconciliation"
+        );
+      };
+
+      const promise = runStateMachine();
+      inFlightDeletions.set(fileId, promise);
+      try {
+        return await promise;
+      } finally {
+        if (inFlightDeletions.get(fileId) === promise) {
+          inFlightDeletions.delete(fileId);
+        }
+      }
+    },
+
+    async reconcilePendingDeletions(options?: {
+      batchSize?: number;
+      minPendingAgeMs?: number;
+      now?: Date;
+    }): Promise<PendingStorageReconciliationReport> {
+      return reconcilePendingStorageDeletions(adminClient, options);
     },
   };
 }

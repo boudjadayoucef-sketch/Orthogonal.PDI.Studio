@@ -570,31 +570,123 @@ export async function submitFeedbackToSupabase(input: {
 }
 
 /**
+ * Limites d'upload côté client :
+ * - Phase A (MVP Vercel par défaut) : 3 Mo (3 145 728 octets) pour respecter le plafond Serverless Vercel (4.5 Mo) avec l'encodage JSON/Base64 (~33.3 %).
+ * - Phase B (Cible Hostinger KVM 2) : configurable jusqu'à 50 Mo (52 428 800 octets) en transport binaire direct sans surcoût Base64.
+ */
+export const PDI_CLIENT_VERCEL_MVP_MAX_UPLOAD_BYTES = 3_145_728; // 3 MB
+export const PDI_CLIENT_HOSTINGER_MAX_UPLOAD_BYTES = 52_428_800; // 50 MB
+
+export function estimateDecodedByteLengthFromBase64(contentBase64: string): number {
+  const clean = String(contentBase64 ?? "")
+    .trim()
+    .replace(/^data:[^;]+;base64,/i, "");
+  if (!clean) return 0;
+  const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+/**
  * Gestion des fichiers privés dans le bucket Supabase Storage `pdi-project-files` via `/api/files`.
  */
 export const supabaseStorageFilesApi = {
+  maxUploadBytes: PDI_CLIENT_VERCEL_MVP_MAX_UPLOAD_BYTES,
+
   list: async (projectId?: string) => {
     const query = projectId ? `?projectId=${encodeURIComponent(projectId)}` : "";
     const res = await pdiApiFetch<{ files: any[] }>(`/api/files${query}`);
     return res.files ?? [];
   },
+
   upload: async (input: {
     projectId: string;
     fileName: string;
     mimeType: string;
     contentBase64: string;
+    maxAllowedBytes?: number;
   }) => {
+    const effectiveLimit =
+      typeof input.maxAllowedBytes === "number" &&
+      input.maxAllowedBytes > 0 &&
+      input.maxAllowedBytes <= PDI_CLIENT_HOSTINGER_MAX_UPLOAD_BYTES
+        ? Math.floor(input.maxAllowedBytes)
+        : PDI_CLIENT_VERCEL_MVP_MAX_UPLOAD_BYTES;
+    const byteLength = estimateDecodedByteLengthFromBase64(input.contentBase64);
+    if (byteLength <= 0) {
+      throw new Error("Le fichier sélectionné est vide (0 octet).");
+    }
+    if (byteLength > effectiveLimit) {
+      const limitMb = Number((effectiveLimit / (1024 * 1024)).toFixed(2));
+      const actualMb = Number((byteLength / (1024 * 1024)).toFixed(2));
+      throw new Error(
+        `Le fichier '${input.fileName}' (${actualMb} Mo) dépasse la taille maximale autorisée de ${limitMb} Mo (${effectiveLimit} octets).`
+      );
+    }
+
     const res = await pdiApiFetch<{ file: any }>("/api/files", {
       method: "POST",
-      body: JSON.stringify(input),
+      body: JSON.stringify({
+        projectId: input.projectId,
+        fileName: input.fileName,
+        mimeType: input.mimeType,
+        contentBase64: input.contentBase64,
+      }),
     });
     return res.file;
   },
+
+  /**
+   * Phase B (Cible Hostinger KVM 2) :
+   * Téléversement binaire direct vers `POST /api/files` sans encodage Base64 inutile.
+   */
+  uploadBinaryStream: async (input: {
+    projectId: string;
+    fileName: string;
+    mimeType: string;
+    binaryBody: Blob | ArrayBuffer | Uint8Array;
+    maxAllowedBytes?: number;
+  }) => {
+    const effectiveLimit =
+      typeof input.maxAllowedBytes === "number" &&
+      input.maxAllowedBytes > 0 &&
+      input.maxAllowedBytes <= PDI_CLIENT_HOSTINGER_MAX_UPLOAD_BYTES
+        ? Math.floor(input.maxAllowedBytes)
+        : PDI_CLIENT_HOSTINGER_MAX_UPLOAD_BYTES;
+    const byteLength =
+      input.binaryBody instanceof Blob
+        ? input.binaryBody.size
+        : input.binaryBody.byteLength;
+
+    if (byteLength <= 0) {
+      throw new Error("Le fichier sélectionné est vide (0 octet).");
+    }
+    if (byteLength > effectiveLimit) {
+      const limitMb = Number((effectiveLimit / (1024 * 1024)).toFixed(2));
+      const actualMb = Number((byteLength / (1024 * 1024)).toFixed(2));
+      throw new Error(
+        `Le fichier '${input.fileName}' (${actualMb} Mo) dépasse la taille maximale autorisée de ${limitMb} Mo (${effectiveLimit} octets).`
+      );
+    }
+
+    const res = await pdiApiFetch<{ file: any }>("/api/files", {
+      method: "POST",
+      headers: {
+        "Content-Type": input.mimeType || "application/octet-stream",
+        "X-PDI-Project-Id": input.projectId,
+        "X-PDI-File-Name": input.fileName,
+        "X-PDI-Mime-Type": input.mimeType || "application/octet-stream",
+      },
+      body: input.binaryBody as BodyInit,
+    });
+    return res.file;
+  },
+
   getSignedUrl: async (fileId: string) => {
     return pdiApiFetch<{ signedUrl: string; expiresInSeconds: number; name: string }>(
       `/api/files/${encodeURIComponent(fileId)}/signed-url`
     );
   },
+
   remove: async (fileId: string) => {
     return pdiApiFetch<{ success: boolean }>(
       `/api/files/${encodeURIComponent(fileId)}`,

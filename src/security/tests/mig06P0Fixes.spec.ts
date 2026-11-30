@@ -17,8 +17,10 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { Readable } from "node:stream";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PGlite } from "@electric-sql/pglite";
@@ -29,13 +31,40 @@ import { MIG06_MIGRATION_FILES } from "../../db/supabaseSchema";
 import {
   PDI_ALLOWED_STORAGE_EXTENSIONS,
   PDI_ALLOWED_STORAGE_MIME_TYPES,
+  PDI_DEVELOPMENT_MAX_UPLOAD_BYTES,
   PDI_FORBIDDEN_EXECUTABLE_EXTENSIONS,
+  PDI_MAX_UPLOAD_BYTES,
   PDI_MIME_TO_ALLOWED_EXTENSIONS,
   PDI_STORAGE_BUCKET,
+  PDI_VERCEL_MVP_MAX_UPLOAD_BYTES,
   PROTECTED_PRIMARY_SUPER_ADMIN_UUID,
+  StorageConcurrencyError,
+  StorageDeletionPendingError,
+  StoragePayloadTooLargeError,
+  StorageUploadAbortedError,
+  StorageUploadTimeoutError,
+  UploadRuntimeConfigError,
+  assertCanonicalProjectStorageObjectPath,
   assertNoForbiddenIntermediateOrFinalExtensions,
+  classifyStorageRemoveOutcome,
+  createSupabaseStorageService,
+  createUploadConcurrencyLimiter,
+  reconcilePendingStorageDeletions,
+  resolveServerUploadRuntimeConfig,
+  spoolBinaryStreamToDisk,
   validateUploadedFileContentAndMime,
 } from "../../server/supabaseRepositories";
+import {
+  EXPECTED_17_TABLES_RLS_SPEC,
+  STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL,
+  buildStrictReadOnlySecurityDiagnosticSql,
+} from "../../server/supabaseRlsDiagnosticsSpec";
+import {
+  PDI_CLIENT_HOSTINGER_MAX_UPLOAD_BYTES,
+  PDI_CLIENT_VERCEL_MVP_MAX_UPLOAD_BYTES,
+  estimateDecodedByteLengthFromBase64,
+  supabaseStorageFilesApi,
+} from "../../lib/supabaseData";
 
 const ROOT_DIR = path.resolve(__dirname, "../../..");
 
@@ -239,6 +268,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
     const projectsTable = new Map<string, any>();
     const projectMembersTable: Array<{ project_id: string; user_id: string; member_role: string }> = [];
     const projectFilesTable = new Map<string, any>();
+    const storageObjectsSet = new Set<string>();
     const diagramsTable = new Map<string, any>();
     const licenseKeysTable = new Map<string, any>();
     const deletedAuthUserIds: string[] = [];
@@ -251,6 +281,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       projectsTable.clear();
       projectMembersTable.length = 0;
       projectFilesTable.clear();
+      storageObjectsSet.clear();
       diagramsTable.clear();
       licenseKeysTable.clear();
       deletedAuthUserIds.length = 0;
@@ -721,22 +752,55 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
                   }
                   return { data: null, error: null };
                 },
-                order: () => ({
-                  limit: async () => {
+                order: (orderCol?: string, orderOpts?: { ascending?: boolean }) => ({
+                  limit: async (maxRows?: number) => {
                     const rows = [...projectFilesTable.values()].filter((r) => r[col] === val);
-                    return { data: rows, error: null };
+                    if (orderCol) {
+                      const asc = orderOpts?.ascending !== false;
+                      rows.sort((a, b) => {
+                        const av = String(a[orderCol] ?? "");
+                        const bv = String(b[orderCol] ?? "");
+                        return asc ? av.localeCompare(bv) : bv.localeCompare(av);
+                      });
+                    }
+                    return {
+                      data: typeof maxRows === "number" ? rows.slice(0, maxRows) : rows,
+                      error: null,
+                    };
                   },
                 }),
               }),
             }),
-            insert: (row: any) => ({
-              select: () => ({
-                single: async () => {
-                  const rec = { id: crypto.randomUUID(), ...row };
-                  projectFilesTable.set(rec.id, rec);
-                  return { data: rec, error: null };
-                },
-              }),
+            insert: (row: any) => {
+              const rec = {
+                id: row?.id || crypto.randomUUID(),
+                deletion_state: "active",
+                deletion_attempts: 0,
+                deletion_requested_at: null,
+                deletion_completed_at: null,
+                deletion_last_error: null,
+                deletion_requested_by: null,
+                ...row,
+              };
+              projectFilesTable.set(rec.id, rec);
+              return {
+                then: (resolve: (value: any) => any, reject?: (err: any) => any) =>
+                  Promise.resolve({ data: rec, error: null }).then(resolve, reject),
+                select: () => ({
+                  single: async () => ({ data: rec, error: null }),
+                }),
+              };
+            },
+            update: (patch: any) => ({
+              eq: async (_col: string, id: string) => {
+                const existing = projectFilesTable.get(id);
+                if (!existing) {
+                  return { data: null, error: null };
+                }
+                const updated = { ...existing, ...patch };
+                projectFilesTable.set(id, updated);
+                return { data: updated, error: null };
+              },
             }),
             delete: () => ({
               eq: async (_col: string, id: string) => {
@@ -777,8 +841,21 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       },
       storage: {
         from: () => ({
-          upload: async () => ({ data: { path: "ok" }, error: null }),
-          remove: async () => ({ data: [], error: null }),
+          upload: async (storagePath: string, body?: any) => {
+            if (body && typeof body.pipe === "function") {
+              for await (const _chunk of body) {
+                // Draine le flux Readable sans tamponner le fichier entier en mémoire
+              }
+            }
+            storageObjectsSet.add(storagePath);
+            return { data: { path: storagePath }, error: null };
+          },
+          remove: async (paths: string[]) => {
+            for (const p of paths) {
+              storageObjectsSet.delete(p);
+            }
+            return { data: paths, error: null };
+          },
           createSignedUrl: async (storagePath: string, expiresIn: number) => ({
             data: {
               signedUrl: `https://p0fix-verified.supabase.co/storage/v1/object/sign/pdi-project-files/${storagePath}?token=signed_${expiresIn}`,
@@ -1971,6 +2048,310 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           ).toBe(400);
           expect((await res.json()).code).toBe("storage/validation-error");
         }
+
+        // 5. MIG-06-REMOTE-ALIGNMENT-07 (Section 6) :
+        //    a) Tentative d'imposer un chemin Storage, un bucket alternatif ou une URL signée d'upload dans POST /api/files -> 403 storage/forbidden-path-override
+        for (const overridePayload of [
+          { storagePath: `${USER_A_UUID}/${PROJECT_A_UUID}/custom.pdf` },
+          { storage_path: `${USER_B_UUID}/${PROJECT_A_UUID}/hijack.pdf` },
+          { storageBucket: "public-unvalidated-bucket" },
+          {
+            signedUploadUrl:
+              "https://ffskadagffdiwsdaszxu.supabase.co/storage/v1/object/upload/sign/pdi-project-files/x",
+          },
+        ]) {
+          const overrideRes = await fetch(`${base}/api/files`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${userAJwt}`,
+            },
+            body: JSON.stringify({
+              projectId: PROJECT_A_UUID,
+              fileName: "valid.pdf",
+              mimeType: "application/pdf",
+              contentBase64: Buffer.from(
+                "%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF",
+                "utf8"
+              ).toString("base64"),
+              ...overridePayload,
+            }),
+          });
+          expect(overrideRes.status).toBe(403);
+          expect((await overrideRes.json()).code).toBe("storage/forbidden-path-override");
+        }
+
+        //    a-bis) MIG-06-REMOTE-ALIGNMENT-09 (Section 3) :
+        //           Rejet strict de toute tentative client de modifier la limite de taille (`maxAllowedBytes` / `X-PDI-Max-Upload-Bytes`) -> 403 storage/forbidden-limit-override
+        const limitOverrideRes = await fetch(`${base}/api/files`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${userAJwt}`,
+          },
+          body: JSON.stringify({
+            projectId: PROJECT_A_UUID,
+            fileName: "valid.pdf",
+            mimeType: "application/pdf",
+            maxAllowedBytes: 999_999_999,
+            contentBase64: Buffer.from("%PDF-1.7\n%%EOF", "utf8").toString("base64"),
+          }),
+        });
+        expect(limitOverrideRes.status).toBe(403);
+        expect((await limitOverrideRes.json()).code).toBe("storage/forbidden-limit-override");
+
+        //    b) MIG-06-REMOTE-ALIGNMENT-08 (Section 4) :
+        //       - Phase A (MVP Vercel : VERCEL=1) : limite effective 3 MB (3 145 728 octets) côté client et serveur
+        //       - Phase B (Cible Hostinger KVM 2 : PDI_UPLOAD_TARGET=hostinger_kvm2) : limite jusqu'à 50 MB (52 428 800 octets) + contrat de flux binaire direct sans Base64
+        const vercelUploadCfg = resolveServerUploadRuntimeConfig({ VERCEL: "1" });
+        expect(vercelUploadCfg.deploymentTarget).toBe("vercel_mvp");
+        expect(vercelUploadCfg.maxUploadBytes).toBe(PDI_VERCEL_MVP_MAX_UPLOAD_BYTES);
+        expect(vercelUploadCfg.maxUploadBytes).toBe(3_145_728);
+        expect(vercelUploadCfg.preferredTransport).toBe("json_base64");
+
+        const hostingerUploadCfg = resolveServerUploadRuntimeConfig({
+          PDI_UPLOAD_TARGET: "hostinger_kvm2",
+        });
+        expect(hostingerUploadCfg.deploymentTarget).toBe("hostinger_kvm2");
+        expect(hostingerUploadCfg.maxUploadBytes).toBe(PDI_MAX_UPLOAD_BYTES);
+        expect(hostingerUploadCfg.maxUploadBytes).toBe(52_428_800);
+        expect(hostingerUploadCfg.preferredTransport).toBe("binary_stream");
+
+        // Rejet côté client (supabaseStorageFilesApi.upload) dès qu'un fichier dépasse 3 MB (3 145 728 octets) sur le MVP Vercel
+        const over3MbBase64 = Buffer.alloc(PDI_CLIENT_VERCEL_MVP_MAX_UPLOAD_BYTES + 10, 0x41).toString(
+          "base64"
+        );
+        expect(estimateDecodedByteLengthFromBase64(over3MbBase64)).toBe(
+          PDI_CLIENT_VERCEL_MVP_MAX_UPLOAD_BYTES + 10
+        );
+        await expect(
+          supabaseStorageFilesApi.upload({
+            projectId: PROJECT_A_UUID,
+            fileName: "over-3mb-vercel.dxf",
+            mimeType: "application/dxf",
+            contentBase64: over3MbBase64,
+          })
+        ).rejects.toThrow(/dépasse la taille maximale autorisée de 3 Mo/i);
+
+        // Rejet côté serveur en mode Vercel MVP (VERCEL=1 -> 3 MB max)
+        const vercelStorageService = createSupabaseStorageService(mockSupabaseAdmin, {
+          VERCEL: "1",
+        });
+        await expect(
+          vercelStorageService.uploadProjectFile({
+            userId: USER_A_UUID,
+            projectId: PROJECT_A_UUID,
+            fileName: "over-3mb-vercel.dxf",
+            mimeType: "application/dxf",
+            contentBase64: over3MbBase64,
+          })
+        ).rejects.toThrow(/File size must be between 1 byte and 3 MB/i);
+
+        // Rejet côté serveur en mode Hostinger KVM 2 au-delà de 50 MB (52 428 801 octets)
+        const hostingerStorageService = createSupabaseStorageService(mockSupabaseAdmin, {
+          PDI_UPLOAD_TARGET: "hostinger_kvm2",
+        });
+        const oversized50MbBase64 = Buffer.alloc(52_428_801, 0x41).toString("base64");
+        await expect(
+          hostingerStorageService.uploadProjectFile({
+            userId: USER_A_UUID,
+            projectId: PROJECT_A_UUID,
+            fileName: "oversized-model.dxf",
+            mimeType: "application/dxf",
+            contentBase64: oversized50MbBase64,
+          })
+        ).rejects.toThrow(/File size must be between 1 byte and 50 MB/i);
+
+        // Contrat portable Hostinger KVM 2 : upload en flux binaire direct (HTTP POST /api/files avec Content-Type binaire + X-PDI-Project-Id / X-PDI-File-Name, sans Base64)
+        const binaryStreamPdfBytes = Buffer.from(
+          "%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n",
+          "utf8"
+        );
+        const binaryStreamRes = await fetch(`${base}/api/files`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/pdf",
+            Authorization: `Bearer ${userAJwt}`,
+            "X-PDI-Project-Id": PROJECT_A_UUID,
+            "X-PDI-File-Name": "hostinger-stream-plan.pdf",
+            "X-PDI-Mime-Type": "application/pdf",
+          },
+          body: binaryStreamPdfBytes,
+        });
+        expect(binaryStreamRes.status).toBe(201);
+        const binaryStreamJson = await binaryStreamRes.json();
+        expect(binaryStreamJson.ok).toBe(true);
+        expect(binaryStreamJson.file.name).toBe("hostinger-stream-plan.pdf");
+        expect(binaryStreamJson.file.size_bytes).toBe(binaryStreamPdfBytes.byteLength);
+
+        //    c) Durcissement du chemin canonique (MIG-06-REMOTE-ALIGNMENT-08 Section 5) :
+        //       Rejet de tout chemin encodé (%2f, %5c, %2e, %00), caractère de contrôle, caractère Unicode bidirectionnel/invisible (RLO \u202E, ZWSP \u200B),
+        //       double extension dangereuse, mauvais nombre de segments, mauvais owner/project ou mauvais bucket.
+        for (const badCanonicalCase of [
+          {
+            path: `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_valid.pdf`,
+            bucket: "other-bucket",
+          },
+          {
+            path: `${USER_B_UUID}/${PROJECT_A_UUID}/a1b2c3_valid.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+          {
+            path: `${USER_A_UUID}/${PROJECT_B_UUID}/a1b2c3_valid.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+          {
+            path: `${USER_A_UUID}/${PROJECT_A_UUID}/sub/a1b2c3_valid.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+          {
+            path: `${USER_A_UUID}/a1b2c3_valid.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+          {
+            path: `${USER_A_UUID}/${PROJECT_A_UUID}/..%2fsecret.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+          {
+            path: `${USER_A_UUID}/${PROJECT_A_UUID}/dir%5csecret.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+          {
+            path: `${USER_A_UUID}/${PROJECT_A_UUID}/file\u202Efdp.exe.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+          {
+            path: `${USER_A_UUID}/${PROJECT_A_UUID}/file\u200Bhidden.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+          {
+            path: `${USER_A_UUID}/${PROJECT_A_UUID}/doc.exe.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+          {
+            path: ` ${USER_A_UUID}/${PROJECT_A_UUID}/leading-space.pdf`,
+            bucket: PDI_STORAGE_BUCKET,
+          },
+        ]) {
+          expect(() =>
+            assertCanonicalProjectStorageObjectPath(
+              badCanonicalCase.path,
+              USER_A_UUID,
+              PROJECT_A_UUID,
+              badCanonicalCase.bucket
+            )
+          ).toThrow(/Forbidden|forbidden executable/i);
+        }
+
+        // Tentative de génération d'URL signée ou de suppression sur une ligne project_files dont storage_path pointe vers le répertoire d'un autre utilisateur -> 403 storage/invalid-storage-path
+        const tamperedFileId = "file-tampered-path-999";
+        projectFilesTable.set(tamperedFileId, {
+          id: tamperedFileId,
+          project_id: PROJECT_A_UUID,
+          owner_id: USER_A_UUID,
+          file_kind: "storage_file",
+          name: "stolen.pdf",
+          mime_type: "application/pdf",
+          storage_bucket: PDI_STORAGE_BUCKET,
+          storage_path: `${USER_B_UUID}/${PROJECT_B_UUID}/secret-b.pdf`,
+          status: "draft",
+        });
+
+        const tamperedSignedRes = await fetch(
+          `${base}/api/files/${encodeURIComponent(tamperedFileId)}/signed-url`,
+          {
+            headers: { Authorization: `Bearer ${userAJwt}` },
+          }
+        );
+        expect(tamperedSignedRes.status).toBe(403);
+
+        const tamperedDeleteRes = await fetch(
+          `${base}/api/files/${encodeURIComponent(tamperedFileId)}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${userAJwt}` },
+          }
+        );
+        expect(tamperedDeleteRes.status).toBe(403);
+        projectFilesTable.delete(tamperedFileId);
+
+        //    c-bis) MIG-06-REMOTE-ALIGNMENT-08 & 09 (Section 2 — P0) :
+        //           Vérifie la machine à états idempotente (`active` -> `deletion_pending` -> `deleted`) lors d'une panne réseau Storage
+        const compFileId = String(binaryStreamJson.file.id);
+        const compStoragePath = String(binaryStreamJson.file.storage_path);
+        expect(projectFilesTable.has(compFileId)).toBe(true);
+        expect(projectFilesTable.get(compFileId)?.deletion_state).toBe("active");
+        expect(storageObjectsSet.has(compStoragePath)).toBe(true);
+
+        // Simule une panne réseau ambiguë de storage.remove() lors de DELETE /api/files/:id :
+        // la ligne passe en `deletion_pending` (JAMAIS réactivée en `active`) et attend une nouvelle tentative ou la réconciliation.
+        const failingRemoveAdminClient = {
+          ...mockSupabaseAdmin,
+          storage: {
+            from() {
+              return {
+                async remove() {
+                  return { data: null, error: { statusCode: 503, message: "Simulated Storage network failure" } };
+                },
+              };
+            },
+          },
+        } as any;
+        const compensatingStorageService = createSupabaseStorageService(
+          failingRemoveAdminClient,
+          { PDI_UPLOAD_TARGET: "hostinger_kvm2" }
+        );
+        await expect(
+          compensatingStorageService.deleteProjectFile(USER_A_UUID, compFileId, false, PROJECT_A_UUID)
+        ).rejects.toThrow(StorageDeletionPendingError);
+
+        // Après l'échec ambigu, l'enregistrement est conservé en `deletion_pending` (masqué des lectures/téléchargements, jamais orphelin)
+        expect(projectFilesTable.get(compFileId)?.deletion_state).toBe("deletion_pending");
+        expect(projectFilesTable.get(compFileId)?.deletion_attempts).toBe(1);
+        expect(storageObjectsSet.has(compStoragePath)).toBe(true);
+
+        // Un fichier en `deletion_pending` ne peut plus générer d'URL signée (404)
+        const pendingSignedRes = await fetch(
+          `${base}/api/files/${encodeURIComponent(compFileId)}/signed-url`,
+          { headers: { Authorization: `Bearer ${userAJwt}` } }
+        );
+        expect(pendingSignedRes.status).toBe(404);
+
+        // Nouvelle tentative idempotente via DELETE /api/files/:id après rétablissement Storage -> 200 OK, transition `deletion_pending` -> `deleted`
+        const cleanDeleteRes = await fetch(
+          `${base}/api/files/${encodeURIComponent(compFileId)}?projectId=${encodeURIComponent(PROJECT_A_UUID)}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${userAJwt}` },
+          }
+        );
+        expect(cleanDeleteRes.status).toBe(200);
+        const cleanDeleteJson = await cleanDeleteRes.json();
+        expect(cleanDeleteJson.ok).toBe(true);
+        expect(cleanDeleteJson.deleted).toBe(true);
+        expect(cleanDeleteJson.state).toBe("deleted");
+        expect(projectFilesTable.get(compFileId)?.deletion_state).toBe("deleted");
+        expect(storageObjectsSet.has(compStoragePath)).toBe(false);
+
+        //    d) SVG avec référence externe (<use href="https://...">) -> 400 storage/validation-error
+        const externalRefSvgRes = await fetch(`${base}/api/files`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${userAJwt}`,
+          },
+          body: JSON.stringify({
+            projectId: PROJECT_A_UUID,
+            fileName: "ext-ref.svg",
+            mimeType: "image/svg+xml",
+            contentBase64: Buffer.from(
+              '<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.example.com/payload.svg#icon"/></svg>',
+              "utf8"
+            ).toString("base64"),
+          }),
+        });
+        expect(externalRefSvgRes.status).toBe(400);
+        expect((await externalRefSvgRes.json()).code).toBe("storage/validation-error");
       } finally {
         await started.close();
       }
@@ -2153,6 +2534,17 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       );
       await db.exec(mig06003);
 
+      // Réapplique également la migration corrective 20261129000200 (qui succède à 20261129000100) et vérifie son idempotence
+      const mig06004 = fs.readFileSync(
+        path.join(
+          ROOT_DIR,
+          "supabase/migrations/20261129000200_mig06_disable_direct_client_storage_upload.sql"
+        ),
+        "utf8"
+      );
+      await db.exec(mig06004);
+      await db.exec(mig06004);
+
       const oidAfter = await db.query<{ oid: number }>(`
         SELECT con.oid::int AS oid
         FROM pg_catalog.pg_constraint con
@@ -2243,7 +2635,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       expect(userBAfterShare.rows).toHaveLength(0);
     });
 
-    it("MIG-06-REMOTE-ALIGNMENT-05 (Section 1 & 2) : aligne les 13 types MIME dans storage.buckets, ne modifie JAMAIS automatiquement rls_auto_enable(), et bloque tout upload direct malveillant sur storage.objects via RLS", async () => {
+    it("MIG-06-REMOTE-ALIGNMENT-05, 07 & 08 : aligne les 13 types MIME dans storage.buckets, bloque 100 % des INSERT, UPDATE et DELETE directs clients (authenticated/anon) sur storage.objects, et vérifie la compatibilité du trigger guard_project_file_immutability() avec les 5 catégories de fichiers", async () => {
       await setSession("service_role", null);
 
       // 1. Vérifie l'égalité ensembliste stricte entre storage.buckets.allowed_mime_types et PDI_ALLOWED_STORAGE_MIME_TYPES
@@ -2277,35 +2669,26 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       expect(alignmentMigrationSql).not.toMatch(/ALTER\s+FUNCTION[^;]*rls_auto_enable/i);
       expect(alignmentMigrationSql).not.toMatch(/REVOKE\s+EXECUTE\s+ON\s+FUNCTION[^;]*rls_auto_enable/i);
 
-      // 3. Test des politiques RLS durcies sur storage.objects contre un appel direct au REST API Storage par un client authentifié :
-      //    a) User A (propriétaire de PROJECT_A_UUID) insère un chemin 3-segments valide avec extension .dxf -> AUTORISÉ
+      // 3. MIG-06-REMOTE-ALIGNMENT-07 & 08 : TOUT upload direct (INSERT) sur storage.objects avec un JWT utilisateur (role = 'authenticated')
+      //    est STRICTEMENT BLOQUÉ (permission denied ou RLS) — même si l'utilisateur est propriétaire du projet (User A) !
       await setSession("authenticated", USER_A_UUID);
-      const validDirectStorageInsert = await db.query<{ name: string }>(
-        `INSERT INTO storage.objects (bucket_id, name, owner)
-         VALUES ('pdi-project-files', $1, $2)
-         RETURNING name`,
-        [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_piping-plan.dxf`, USER_A_UUID]
-      );
-      expect(validDirectStorageInsert.rows).toHaveLength(1);
-
-      //    b) User A tente d'insérer un exécutable (.exe) ou une double extension (.exe.json, .js.pdf) directement dans storage.objects -> BLOQUÉ par RLS
-      for (const badDirectName of [
+      for (const directClientUploadAttempt of [
+        `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_piping-plan.dxf`,
+        `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_valid-spec.pdf`,
         `${USER_A_UUID}/${PROJECT_A_UUID}/payload.exe`,
         `${USER_A_UUID}/${PROJECT_A_UUID}/doc.exe.json`,
-        `${USER_A_UUID}/${PROJECT_A_UUID}/script.js.pdf`,
-        `${USER_A_UUID}/${PROJECT_A_UUID}/webshell.php.dxf`,
-        `${USER_A_UUID}/${PROJECT_A_UUID}/nested/sub/plan.dxf`,
+        `${USER_B_UUID}/${PROJECT_A_UUID}/cross-owner.dxf`,
       ]) {
         await expect(
           db.query(
             `INSERT INTO storage.objects (bucket_id, name, owner)
              VALUES ('pdi-project-files', $1, $2)`,
-            [badDirectName, USER_A_UUID]
+            [directClientUploadAttempt, USER_A_UUID]
           )
-        ).rejects.toThrow(/row-level security policy/i);
+        ).rejects.toThrow(/row-level security policy|permission denied/i);
       }
 
-      //    c) User B (ou Viewer sans droit d'édition sur PROJECT_A_UUID) tente d'insérer dans PROJECT_A_UUID -> BLOQUÉ par RLS (can_edit_project = false)
+      // 4. User B (non membre) et Viewer (lecture seule) sont également bloqués en INSERT direct sur storage.objects
       await setSession("authenticated", USER_B_UUID);
       await expect(
         db.query(
@@ -2313,7 +2696,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
            VALUES ('pdi-project-files', $1, $2)`,
           [`${USER_B_UUID}/${PROJECT_A_UUID}/hijack-plan.dxf`, USER_B_UUID]
         )
-      ).rejects.toThrow(/row-level security policy/i);
+      ).rejects.toThrow(/row-level security policy|permission denied/i);
 
       await setSession("authenticated", USER_VIEWER_UUID);
       await expect(
@@ -2322,7 +2705,162 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
            VALUES ('pdi-project-files', $1, $2)`,
           [`${USER_VIEWER_UUID}/${PROJECT_A_UUID}/viewer-write.dxf`, USER_VIEWER_UUID]
         )
-      ).rejects.toThrow(/row-level security policy/i);
+      ).rejects.toThrow(/row-level security policy|permission denied/i);
+
+      // 5. MIG-06-REMOTE-ALIGNMENT-08 (Section 3 — Compatibilité des 5 catégories de fichiers avec guard_project_file_immutability()) :
+      //    a) `storage_file` : création ou modification directe par un client `authenticated` est STRICTEMENT BLOQUÉE (42501)
+      await setSession("authenticated", USER_A_UUID);
+      await expect(
+        db.query(
+          `INSERT INTO public.project_files (project_id, owner_id, file_kind, name, mime_type, storage_bucket, storage_path, status)
+           VALUES ($1, $2, 'storage_file', 'bypass.pdf', 'application/pdf', 'pdi-project-files', $3, 'draft')`,
+          [PROJECT_A_UUID, USER_A_UUID, `${USER_A_UUID}/${PROJECT_A_UUID}/bypass.pdf`]
+        )
+      ).rejects.toThrow(/storage_file metadata and storage paths can only be registered by the server upload endpoint/i);
+
+      // Création légitime d'un `storage_file` par le serveur (`service_role`) puis tentative de modification par le client (`authenticated`) -> BLOQUÉE
+      await setSession("service_role", null);
+      const validSha256Hex = crypto.createHash("sha256").update("server-file-pdf").digest("hex");
+      const serverCreatedStorageFile = await db.query<{ id: string }>(
+        `INSERT INTO public.project_files (
+          project_id, owner_id, file_kind, name, mime_type, size_bytes, storage_bucket, storage_path, checksum_sha256, status
+        ) VALUES ($1, $2, 'storage_file', 'server-file.pdf', 'application/pdf', 2048, 'pdi-project-files', $3, $4, 'draft')
+        RETURNING id`,
+        [
+          PROJECT_A_UUID,
+          USER_A_UUID,
+          `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_server-file.pdf`,
+          validSha256Hex,
+        ]
+      );
+      const serverStorageFileId = serverCreatedStorageFile.rows[0].id;
+
+      await setSession("authenticated", USER_A_UUID);
+      await expect(
+        db.query(
+          `UPDATE public.project_files SET size_bytes = 9999 WHERE id = $1`,
+          [serverStorageFileId]
+        )
+      ).rejects.toThrow(/storage_file metadata, storage_path, and checksums are immutable for client requests/i);
+      await expect(
+        db.query(
+          `UPDATE public.project_files SET storage_path = $1 WHERE id = $2`,
+          [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_tampered.pdf`, serverStorageFileId]
+        )
+      ).rejects.toThrow(/storage_file metadata, storage_path, and checksums are immutable for client requests/i);
+
+      //    b) Les 4 autres catégories (`drive_file`, `isometric`, `cad_export`, `attachment`) peuvent être créées et mises à jour
+      //       (y compris `size_bytes`, `size_label`, `name`, `status`, `data_json`) par un éditeur authentifié (`User A`),
+      //       tout en interdisant de les convertir en `storage_file` ou d'y injecter un `storage_path` !
+      for (const nonStorageKind of ["drive_file", "isometric", "cad_export", "attachment"] as const) {
+        const insertedNonStorage = await db.query<{ id: string; size_bytes: string }>(
+          `INSERT INTO public.project_files (
+            project_id, owner_id, file_kind, name, mime_type, size_bytes, size_label, status, data_json
+          ) VALUES ($1, $2, $3, $4, 'application/json', 1024, '1 KB', 'draft', '{"rev":1}'::jsonb)
+          RETURNING id, size_bytes::text`,
+          [PROJECT_A_UUID, USER_A_UUID, nonStorageKind, `test-${nonStorageKind}.json`]
+        );
+        expect(insertedNonStorage.rows).toHaveLength(1);
+        const rowId = insertedNonStorage.rows[0].id;
+
+        // Mise à jour légitime de size_bytes, size_label, status et data_json sur cette catégorie -> AUTORISÉE
+        const updatedNonStorage = await db.query<{ size_bytes: string; status: string }>(
+          `UPDATE public.project_files
+           SET size_bytes = 4096, size_label = '4 KB', status = 'approved', data_json = '{"rev":2}'::jsonb
+           WHERE id = $1
+           RETURNING size_bytes::text, status`,
+          [rowId]
+        );
+        expect(updatedNonStorage.rows).toHaveLength(1);
+        expect(Number(updatedNonStorage.rows[0].size_bytes)).toBe(4096);
+        expect(updatedNonStorage.rows[0].status).toBe("approved");
+
+        // Tentative d'injecter un storage_path ou de basculer file_kind vers 'storage_file' sur cette ligne -> BLOQUÉE
+        await expect(
+          db.query(
+            `UPDATE public.project_files SET storage_path = $1 WHERE id = $2`,
+            [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_injected.pdf`, rowId]
+          )
+        ).rejects.toThrow(/storage_file metadata, storage_path, and checksums are immutable for client requests/i);
+
+        await expect(
+          db.query(
+            `UPDATE public.project_files SET file_kind = 'storage_file' WHERE id = $1`,
+            [rowId]
+          )
+        ).rejects.toThrow(/storage_file metadata, storage_path, and checksums are immutable for client requests/i);
+      }
+
+      // 6. Seul le serveur (service_role) peut insérer l'objet validé dans storage.objects
+      await setSession("service_role", null);
+      const serverStorageInsert = await db.query<{ name: string }>(
+        `INSERT INTO storage.objects (bucket_id, name, owner)
+         VALUES ('pdi-project-files', $1, $2)
+         RETURNING name`,
+        [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_piping-plan.dxf`, USER_A_UUID]
+      );
+      expect(serverStorageInsert.rows).toHaveLength(1);
+
+      // 7. Tentative d'écrasement (UPDATE) direct de l'objet existant par User A (authenticated) -> BLOQUÉ (permission denied ou 0 ligne)
+      await setSession("authenticated", USER_A_UUID);
+      await expect(
+        db.query(
+          `UPDATE storage.objects
+           SET name = $1
+           WHERE name = $2`,
+          [
+            `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_overwritten.dxf`,
+            `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_piping-plan.dxf`,
+          ]
+        )
+      ).rejects.toThrow(/permission denied|row-level security/i);
+
+      // 8. MIG-06-REMOTE-ALIGNMENT-08 (Section 2 — P0) :
+      //    Tentative de SUPPRESSION DIRECTE (DELETE) dans storage.objects par un utilisateur authentifié
+      //    (même par le propriétaire User A !) -> STRICTEMENT REFUSÉE !
+      await setSession("authenticated", USER_A_UUID);
+      await expect(
+        db.query(
+          `DELETE FROM storage.objects WHERE bucket_id = 'pdi-project-files' AND name = $1`,
+          [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_piping-plan.dxf`]
+        )
+      ).rejects.toThrow(/permission denied|row-level security/i);
+
+      // Vérifie que l'objet est toujours intact après la tentative de suppression directe par User A
+      const ownerSelect = await db.query(
+        `SELECT name FROM storage.objects WHERE bucket_id = 'pdi-project-files'`
+      );
+      expect(ownerSelect.rows).toHaveLength(1);
+
+      // Viewer (membre du projet) peut lire l'objet mais ne peut PAS le supprimer directement
+      await setSession("authenticated", USER_VIEWER_UUID);
+      const viewerSelect = await db.query(
+        `SELECT name FROM storage.objects WHERE bucket_id = 'pdi-project-files'`
+      );
+      expect(viewerSelect.rows).toHaveLength(1);
+
+      await expect(
+        db.query(`DELETE FROM storage.objects WHERE bucket_id = 'pdi-project-files'`)
+      ).rejects.toThrow(/permission denied|row-level security/i);
+
+      // User B (non membre) ne voit aucun objet de PROJECT_A_UUID (SELECT = 0) et ne peut PAS supprimer
+      await setSession("authenticated", USER_B_UUID);
+      const userBSelect = await db.query(
+        `SELECT name FROM storage.objects WHERE bucket_id = 'pdi-project-files'`
+      );
+      expect(userBSelect.rows).toHaveLength(0);
+
+      await expect(
+        db.query(`DELETE FROM storage.objects WHERE bucket_id = 'pdi-project-files'`)
+      ).rejects.toThrow(/permission denied|row-level security/i);
+
+      // Seul service_role (via DELETE /api/files/:id) peut supprimer l'objet dans storage.objects
+      await setSession("service_role", null);
+      const serverDelete = await db.query<{ name: string }>(
+        `DELETE FROM storage.objects WHERE bucket_id = 'pdi-project-files' AND name = $1 RETURNING name`,
+        [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_piping-plan.dxf`]
+      );
+      expect(serverDelete.rows).toHaveLength(1);
     });
 
     it("MIG-06-REMOTE-ALIGNMENT-04 & 05 (A-02 SQL) : vérifie dans PostgreSQL (PGlite) que public.activate_license_key_atomic refuse tout email non confirmé ET toute usurpation d'email par rapport à auth.users.email", async () => {
@@ -2394,10 +2932,10 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       expect(replayRpc.rows[0].result.code).toBe("LICENSE_ALREADY_USED_OR_REVOKED");
     });
 
-    it("MIG-06-REMOTE-ALIGNMENT-06 (Sections 2 à 9 — Verrouillage des diagnostics 17 tables, signatures regprocedure, politiques Storage normalisées, contrainte file_kind exacte, alignement 21 extensions / 45 interdites / 13 MIME et tests négatifs anti-faux-PASS)", async () => {
+    it("MIG-06-REMOTE-ALIGNMENT-06 & 08 (Sections 2 à 9 — Verrouillage des diagnostics PASS / FAIL / NOT_VERIFIABLE, 17 tables, 20 signatures regprocedure + owner, 4 politiques Storage avec DELETE réservé à service_role, privilèges directs INSERT/UPDATE/DELETE révoqués et tests négatifs anti-faux-PASS)", async () => {
       await setSession("service_role", null);
 
-      // 1. Alignement canonique exact : 21 extensions métier autorisées, 45 extensions exécutables/scripts interdites, 13 MIME types
+      // 1. Alignement canonique exact : 21 extensions métier autorisées, 44 extensions exécutables/scripts interdites, 13 MIME types
       const expected21AllowedExtensions = [
         ".csv",
         ".dwg",
@@ -2437,9 +2975,21 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         ON CONFLICT (id) DO NOTHING;
       `);
 
-      // Requête SQL de diagnostic post-migration verrouillée (MIG-06-REMOTE-ALIGNMENT-06)
+      // Requête SQL de diagnostic post-migration verrouillée (MIG-06-REMOTE-ALIGNMENT-08 Section 6)
+      // Distingue explicitement PASS, FAIL et NOT_VERIFIABLE (jamais PASS si un catalogue ou une table n'est pas accessible).
       const lockedDiagnosticSql = `
-        WITH expected_tables(tablename, origin_migration) AS (
+        WITH catalog_access AS (
+          SELECT
+            has_table_privilege(current_user, 'pg_catalog.pg_policies', 'SELECT')
+            AND has_table_privilege(current_user, 'pg_catalog.pg_proc', 'SELECT')
+            AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+            AND to_regclass('storage.objects') IS NOT NULL
+            AND to_regclass('storage.buckets') IS NOT NULL
+            AND has_table_privilege(current_user, 'storage.buckets', 'SELECT') AS can_verify_storage,
+            to_regclass('auth.users') IS NOT NULL
+            AND has_table_privilege(current_user, 'auth.users', 'SELECT') AS can_verify_auth_users
+        ),
+        expected_tables(tablename, origin_migration) AS (
           VALUES
             ('profiles', '20261123000100'),
             ('user_identity_mappings', '20261123000100'),
@@ -2509,6 +3059,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
             CASE
               WHEN p.oid IS NOT NULL
                AND n.nspname = 'public'
+               AND pg_catalog.pg_get_userbyid(p.proowner) IN ('postgres', 'supabase_admin')
                AND (
                  SELECT count(*)
                  FROM pg_catalog.pg_proc p2
@@ -2577,30 +3128,34 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           FROM storage.buckets b
           WHERE b.id = 'pdi-project-files'
         ),
-        expected_storage_policies(policyname, expected_cmd, expected_qual, expected_with_check) AS (
+        expected_storage_policies(policyname, expected_cmd, expected_roles, expected_qual, expected_with_check) AS (
           VALUES
             (
               'pdi_storage_select_owner_or_super_admin',
               'SELECT',
-              $pol$(bucket_id = 'pdi-project-files') AND ((split_part(name, '/', 1) = (auth.uid())::text) OR public.is_super_admin())$pol$,
+              '{authenticated}',
+              $pol$(bucket_id = 'pdi-project-files') AND (((split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND public.is_project_member((split_part(name, '/', 2))::uuid)) OR public.is_super_admin())$pol$,
               NULL
             ),
             (
               'pdi_storage_insert_owner_prefix_only',
               'INSERT',
+              '{service_role}',
               NULL,
-              $pol$(bucket_id = 'pdi-project-files') AND (split_part(name, '/', 1) = (auth.uid())::text) AND (position('..' in name) = 0) AND (split_part(name, '/', 3) <> '') AND (split_part(name, '/', 4) = '') AND (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (public.can_edit_project((split_part(name, '/', 2))::uuid) OR public.is_super_admin()) AND (split_part(name, '/', 3) ~* '^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*\\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$') AND (split_part(name, '/', 3) !~* '\\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\\.|$)')$pol$
+              $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role() AND (position('..' in name) = 0) AND (split_part(name, '/', 1) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 3) <> '') AND (split_part(name, '/', 4) = '') AND (split_part(name, '/', 3) ~* '^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*\\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$') AND (split_part(name, '/', 3) !~* '\\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\\.|$)')$pol$
             ),
             (
               'pdi_storage_update_owner_prefix_only',
               'UPDATE',
-              $pol$(bucket_id = 'pdi-project-files') AND ((split_part(name, '/', 1) = (auth.uid())::text) OR public.is_super_admin())$pol$,
-              $pol$(bucket_id = 'pdi-project-files') AND ((split_part(name, '/', 1) = (auth.uid())::text) OR public.is_super_admin()) AND (position('..' in name) = 0) AND (split_part(name, '/', 3) <> '') AND (split_part(name, '/', 4) = '') AND (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (public.can_edit_project((split_part(name, '/', 2))::uuid) OR public.is_super_admin()) AND (split_part(name, '/', 3) ~* '^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*\\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$') AND (split_part(name, '/', 3) !~* '\\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\\.|$)')$pol$
+              '{service_role}',
+              $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role()$pol$,
+              $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role() AND (position('..' in name) = 0) AND (split_part(name, '/', 1) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 3) <> '') AND (split_part(name, '/', 4) = '') AND (split_part(name, '/', 3) ~* '^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*\\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$') AND (split_part(name, '/', 3) !~* '\\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\\.|$)')$pol$
             ),
             (
               'pdi_storage_delete_owner_or_super_admin',
               'DELETE',
-              $pol$(bucket_id = 'pdi-project-files') AND ((split_part(name, '/', 1) = (auth.uid())::text) OR public.is_super_admin())$pol$,
+              '{service_role}',
+              $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role()$pol$,
               NULL
             )
         ),
@@ -2608,6 +3163,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           SELECT
             esp.policyname,
             esp.expected_cmd,
+            esp.expected_roles,
             esp.expected_qual,
             esp.expected_with_check,
             pol.permissive,
@@ -2628,7 +3184,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
             nsp.policyname,
             CASE
               WHEN nsp.cmd IS NULL THEN 'FAIL'
-              WHEN nsp.permissive <> 'PERMISSIVE' OR nsp.roles_txt <> '{authenticated}' OR nsp.cmd <> nsp.expected_cmd THEN 'FAIL'
+              WHEN nsp.permissive <> 'PERMISSIVE' OR nsp.roles_txt <> nsp.expected_roles OR nsp.cmd <> nsp.expected_cmd THEN 'FAIL'
               WHEN (nsp.expected_qual IS NULL AND nsp.raw_qual IS NOT NULL)
                 OR (nsp.expected_qual IS NOT NULL AND nsp.norm_qual <> nsp.expected_norm_qual) THEN 'FAIL'
               WHEN (nsp.expected_with_check IS NULL AND nsp.raw_with_check IS NOT NULL)
@@ -2640,8 +3196,55 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         storage_policies_summary AS (
           SELECT
             count(*) = 4
-            AND bool_and(policy_verdict = 'PASS') AS ok
+            AND bool_and(policy_verdict = 'PASS')
+            AND (
+              SELECT count(*) = 4
+              FROM pg_catalog.pg_policies p_all
+              WHERE p_all.schemaname = 'storage'
+                AND p_all.tablename = 'objects'
+            ) AS ok
           FROM per_storage_policy_audit
+        ),
+        no_direct_client_mutation_policy_check AS (
+          SELECT
+            count(*) = 0 AS ok
+          FROM pg_catalog.pg_policies pol
+          WHERE pol.schemaname = 'storage'
+            AND pol.tablename = 'objects'
+            AND (
+              (pol.cmd IN ('INSERT', 'UPDATE', 'DELETE', 'ALL') AND pol.roles && ARRAY['public', 'anon', 'authenticated']::name[])
+              OR pol.policyname NOT IN (
+                'pdi_storage_select_owner_or_super_admin',
+                'pdi_storage_insert_owner_prefix_only',
+                'pdi_storage_update_owner_prefix_only',
+                'pdi_storage_delete_owner_or_super_admin'
+              )
+            )
+        ),
+        no_excessive_storage_privileges_check AS (
+          SELECT
+            (
+              SELECT
+                (c.relacl IS NULL OR array_to_string(c.relacl, ',') !~ '(^|,)=[^/]*[arwdDxt]')
+              FROM pg_catalog.pg_class c
+              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'storage' AND c.relname = 'objects'
+            )
+            AND NOT has_table_privilege('anon', 'storage.objects', 'SELECT')
+            AND NOT has_table_privilege('anon', 'storage.objects', 'INSERT')
+            AND NOT has_table_privilege('anon', 'storage.objects', 'UPDATE')
+            AND NOT has_table_privilege('anon', 'storage.objects', 'DELETE')
+            AND NOT has_table_privilege('anon', 'storage.objects', 'TRUNCATE')
+            AND NOT has_table_privilege('authenticated', 'storage.objects', 'INSERT')
+            AND NOT has_table_privilege('authenticated', 'storage.objects', 'UPDATE')
+            AND NOT has_table_privilege('authenticated', 'storage.objects', 'DELETE')
+            AND NOT has_table_privilege('authenticated', 'storage.objects', 'TRUNCATE')
+            AND NOT has_table_privilege('authenticated', 'storage.objects', 'TRIGGER')
+            AND NOT has_table_privilege('authenticated', 'storage.objects', 'REFERENCES')
+            AND has_table_privilege('service_role', 'storage.objects', 'SELECT')
+            AND has_table_privilege('service_role', 'storage.objects', 'INSERT')
+            AND has_table_privilege('service_role', 'storage.objects', 'UPDATE')
+            AND has_table_privilege('service_role', 'storage.objects', 'DELETE') AS ok
         ),
         super_admin_check AS (
           SELECT
@@ -2663,11 +3266,45 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         UNION ALL
         SELECT 'SINGLE_EXACT_5_VALUE_FILE_KIND_CHECK_CONSTRAINT', CASE WHEN ok THEN 'PASS' ELSE 'FAIL' END FROM file_kind_check
         UNION ALL
-        SELECT 'STORAGE_BUCKET_13_EXACT_MIMES', CASE WHEN ok THEN 'PASS' ELSE 'FAIL' END FROM bucket_check
+        SELECT 'STORAGE_BUCKET_13_EXACT_MIMES',
+          CASE
+            WHEN NOT (SELECT can_verify_storage FROM catalog_access) THEN 'NOT_VERIFIABLE'
+            WHEN ok THEN 'PASS'
+            ELSE 'FAIL'
+          END
+        FROM bucket_check
         UNION ALL
-        SELECT 'STORAGE_OBJECTS_4_NORMALIZED_HARDENED_POLICIES', CASE WHEN ok THEN 'PASS' ELSE 'FAIL' END FROM storage_policies_summary
+        SELECT 'STORAGE_OBJECTS_4_NORMALIZED_HARDENED_POLICIES',
+          CASE
+            WHEN NOT (SELECT can_verify_storage FROM catalog_access) THEN 'NOT_VERIFIABLE'
+            WHEN ok THEN 'PASS'
+            ELSE 'FAIL'
+          END
+        FROM storage_policies_summary
         UNION ALL
-        SELECT 'SUPER_ADMIN_IMMUTABLE_INTEGRITY', CASE WHEN ok THEN 'PASS' ELSE 'FAIL' END FROM super_admin_check;
+        SELECT 'NO_DIRECT_CLIENT_STORAGE_MUTATION_POLICY',
+          CASE
+            WHEN NOT (SELECT can_verify_storage FROM catalog_access) THEN 'NOT_VERIFIABLE'
+            WHEN ok THEN 'PASS'
+            ELSE 'FAIL'
+          END
+        FROM no_direct_client_mutation_policy_check
+        UNION ALL
+        SELECT 'NO_EXCESSIVE_STORAGE_OBJECTS_PRIVILEGES',
+          CASE
+            WHEN NOT (SELECT can_verify_storage FROM catalog_access) THEN 'NOT_VERIFIABLE'
+            WHEN ok THEN 'PASS'
+            ELSE 'FAIL'
+          END
+        FROM no_excessive_storage_privileges_check
+        UNION ALL
+        SELECT 'SUPER_ADMIN_IMMUTABLE_INTEGRITY',
+          CASE
+            WHEN NOT (SELECT can_verify_auth_users FROM catalog_access) THEN 'NOT_VERIFIABLE'
+            WHEN ok THEN 'PASS'
+            ELSE 'FAIL'
+          END
+        FROM super_admin_check;
       `;
 
       const strictVerdicts = await db.query<{ check_id: string; verdict: string }>(
@@ -2680,13 +3317,15 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         { check_id: "SINGLE_EXACT_5_VALUE_FILE_KIND_CHECK_CONSTRAINT", verdict: "PASS" },
         { check_id: "STORAGE_BUCKET_13_EXACT_MIMES", verdict: "PASS" },
         { check_id: "STORAGE_OBJECTS_4_NORMALIZED_HARDENED_POLICIES", verdict: "PASS" },
+        { check_id: "NO_DIRECT_CLIENT_STORAGE_MUTATION_POLICY", verdict: "PASS" },
+        { check_id: "NO_EXCESSIVE_STORAGE_OBJECTS_PRIVILEGES", verdict: "PASS" },
         { check_id: "SUPER_ADMIN_IMMUTABLE_INTEGRITY", verdict: "PASS" },
       ]);
 
       // =====================================================================
       // SECTION 9 — TESTS NÉGATIFS OBLIGATOIRES (DÉTECTION DES FAUX PASS)
       // Chaque altération est exécutée dans un bloc SAVEPOINT puis ROLLBACK
-      // afin de prouver que le diagnostic bascule immédiatement en FAIL.
+      // afin de prouver que le diagnostic bascule immédiatement en FAIL ou NOT_VERIFIABLE.
       // =====================================================================
 
       // Test négatif 1 : Table absente (ex: suppression de public.subscriber_usage) -> ALL_17_PUBLIC_TABLES_AND_FORCED_RLS = FAIL
@@ -2742,26 +3381,43 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         await db.exec("ROLLBACK;");
       }
 
-      // Test négatif 4 : Politique Storage incomplète (contenant can_edit_project et !~* mais omettant la vérification de structure à 3 segments ou la liste des extensions) -> FAIL
+      // Test négatif 4 : Politique Storage autorisant un DELETE direct client (TO authenticated) ou une politique permissive additionnelle (FOR ALL) -> FAIL
       await db.exec(`
         BEGIN;
-        DROP POLICY pdi_storage_insert_owner_prefix_only ON storage.objects;
-        CREATE POLICY pdi_storage_insert_owner_prefix_only
-          ON storage.objects FOR INSERT TO authenticated
-          WITH CHECK (
-            bucket_id = 'pdi-project-files'
-            AND public.can_edit_project(split_part(name, '/', 2)::uuid)
-            AND name !~* '\\.exe$'
-          );
+        DROP POLICY pdi_storage_delete_owner_or_super_admin ON storage.objects;
+        CREATE POLICY pdi_storage_delete_owner_or_super_admin
+          ON storage.objects FOR DELETE TO authenticated
+          USING (bucket_id = 'pdi-project-files');
       `);
       try {
-        const resIncompletePolicy = await db.query<{ check_id: string; verdict: string }>(
+        const resDirectDeletePolicy = await db.query<{ check_id: string; verdict: string }>(
           lockedDiagnosticSql
         );
-        const polRow = resIncompletePolicy.rows.find(
+        const polRow = resDirectDeletePolicy.rows.find(
           (r) => r.check_id === "STORAGE_OBJECTS_4_NORMALIZED_HARDENED_POLICIES"
         );
+        const noDirectRow = resDirectDeletePolicy.rows.find(
+          (r) => r.check_id === "NO_DIRECT_CLIENT_STORAGE_MUTATION_POLICY"
+        );
         expect(polRow?.verdict).toBe("FAIL");
+        expect(noDirectRow?.verdict).toBe("FAIL");
+      } finally {
+        await db.exec("ROLLBACK;");
+      }
+
+      // Test négatif 4b : Privilège direct DELETE réaccordé à `authenticated` sur `storage.objects` -> NO_EXCESSIVE_STORAGE_OBJECTS_PRIVILEGES = FAIL
+      await db.exec(`
+        BEGIN;
+        GRANT DELETE ON TABLE storage.objects TO authenticated;
+      `);
+      try {
+        const resExcessiveGrant = await db.query<{ check_id: string; verdict: string }>(
+          lockedDiagnosticSql
+        );
+        const privRow = resExcessiveGrant.rows.find(
+          (r) => r.check_id === "NO_EXCESSIVE_STORAGE_OBJECTS_PRIVILEGES"
+        );
+        expect(privRow?.verdict).toBe("FAIL");
       } finally {
         await db.exec("ROLLBACK;");
       }
@@ -2786,6 +3442,1007 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         await db.exec("ROLLBACK;");
       }
     });
+
+    it("MIG-06-REMOTE-ALIGNMENT-09 (Sections 5, 6, 7 & 8.4) : vérifie les 57 politiques RLS exactes des 17 tables public.*, les privilèges détaillés de storage.objects, le verrouillage BEFORE DELETE sur storage_file, l'idempotence de 20261129000300, tous les tests négatifs RLS et le verdict NOT_VERIFIABLE", async () => {
+      await setSession("service_role", null);
+
+      // 1. Spécification complète : exactement 57 politiques couvrant les 17 tables public.*
+      expect(EXPECTED_17_TABLES_RLS_SPEC.length).toBe(57);
+      const distinctTablesInSpec = new Set(EXPECTED_17_TABLES_RLS_SPEC.map((p) => p.tablename));
+      expect(distinctTablesInSpec.size).toBe(17);
+
+      // 2. Réexécution idempotente de la nouvelle migration 20261129000300
+      const mig06005 = fs.readFileSync(
+        path.join(
+          ROOT_DIR,
+          "supabase/migrations/20261129000300_mig06_storage_deletion_reconciliation.sql"
+        ),
+        "utf8"
+      );
+      await db.exec(mig06005);
+      await db.exec(mig06005);
+
+      // 3. Exécution du diagnostic complet exact (10 contrôles stricts PASS / FAIL / NOT_VERIFIABLE)
+      const exactDiagSql = buildStrictReadOnlySecurityDiagnosticSql();
+      const diagRes = await db.query<{ check_id: string; verdict: string }>(exactDiagSql);
+      expect(diagRes.rows).toEqual([
+        { check_id: "ALL_17_PUBLIC_TABLES_AND_FORCED_RLS", verdict: "PASS" },
+        { check_id: "EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH", verdict: "PASS" },
+        { check_id: "ALL_20_FUNCTIONS_EXACT_REGPROCEDURE_SIGNATURES", verdict: "PASS" },
+        { check_id: "SINGLE_EXACT_5_VALUE_FILE_KIND_CHECK_CONSTRAINT", verdict: "PASS" },
+        { check_id: "PROJECT_FILES_DELETION_STATE_LIFECYCLE_CONSTRAINT", verdict: "PASS" },
+        { check_id: "STORAGE_BUCKET_13_EXACT_MIMES", verdict: "PASS" },
+        { check_id: "STORAGE_OBJECTS_4_NORMALIZED_HARDENED_POLICIES", verdict: "PASS" },
+        { check_id: "NO_DIRECT_CLIENT_STORAGE_MUTATION_POLICY", verdict: "PASS" },
+        { check_id: "NO_EXCESSIVE_STORAGE_OBJECTS_PRIVILEGES", verdict: "PASS" },
+        { check_id: "SUPER_ADMIN_IMMUTABLE_INTEGRITY", verdict: "PASS" },
+      ]);
+
+      // 4. Diagnostic détaillé des privilèges et politiques de storage.objects (Section 6)
+      const storagePrivDetail = await db.query<{
+        table_owner: string;
+        rls_enabled: boolean;
+        policy_count: string;
+        public_has_any_privilege: boolean;
+        anon_select: boolean;
+        anon_insert: boolean;
+        anon_update: boolean;
+        anon_delete: boolean;
+        authenticated_select: boolean;
+        authenticated_insert: boolean;
+        authenticated_update: boolean;
+        authenticated_delete: boolean;
+        authenticated_truncate: boolean;
+        authenticated_trigger: boolean;
+        authenticated_references: boolean;
+        service_role_select: boolean;
+        service_role_insert: boolean;
+        service_role_update: boolean;
+        service_role_delete: boolean;
+        client_mutation_policy_count: string;
+      }>(STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL);
+      expect(storagePrivDetail.rows).toHaveLength(1);
+      const priv = storagePrivDetail.rows[0];
+      expect(priv.rls_enabled).toBe(true);
+      expect(Number(priv.policy_count)).toBe(4);
+      expect(priv.public_has_any_privilege).toBe(false);
+      expect(priv.anon_select).toBe(false);
+      expect(priv.anon_insert).toBe(false);
+      expect(priv.anon_update).toBe(false);
+      expect(priv.anon_delete).toBe(false);
+      expect(priv.authenticated_select).toBe(true);
+      expect(priv.authenticated_insert).toBe(false);
+      expect(priv.authenticated_update).toBe(false);
+      expect(priv.authenticated_delete).toBe(false);
+      expect(priv.authenticated_truncate).toBe(false);
+      expect(priv.authenticated_trigger).toBe(false);
+      expect(priv.authenticated_references).toBe(false);
+      expect(priv.service_role_select).toBe(true);
+      expect(priv.service_role_insert).toBe(true);
+      expect(priv.service_role_update).toBe(true);
+      expect(priv.service_role_delete).toBe(true);
+      expect(Number(priv.client_mutation_policy_count)).toBe(0);
+
+      // 5. Trigger BEFORE DELETE & deletion_* immutability sur public.project_files (20261129000300) :
+      //    - Un client `authenticated` (même propriétaire) NE PEUT PAS supprimer directement un `storage_file` dans project_files
+      //    - Un client `authenticated` NE PEUT PAS muter `deletion_state` directement
+      //    - Un client `authenticated` PEUT toujours créer, mettre à jour et supprimer les 4 catégories non-Storage (`drive_file`, `isometric`, `cad_export`, `attachment`)
+      const sha = crypto.createHash("sha256").update("deletion-guard-test").digest("hex");
+      const sfRes = await db.query<{ id: string }>(
+        `INSERT INTO public.project_files (
+          project_id, owner_id, file_kind, name, mime_type, size_bytes,
+          storage_bucket, storage_path, checksum_sha256, status, deletion_state
+        ) VALUES ($1, $2, 'storage_file', 'guarded-delete.pdf', 'application/pdf', 1024,
+          'pdi-project-files', $3, $4, 'draft', 'active')
+        RETURNING id`,
+        [PROJECT_A_UUID, USER_A_UUID, `${USER_A_UUID}/${PROJECT_A_UUID}/ab12cd_guarded-delete.pdf`, sha]
+      );
+      const guardedStorageFileId = sfRes.rows[0].id;
+
+      await setSession("authenticated", USER_A_UUID);
+      await expect(
+        db.query(`DELETE FROM public.project_files WHERE id = $1`, [guardedStorageFileId])
+      ).rejects.toThrow(/storage_file records must be deleted via the server endpoint \/api\/files\/:id/i);
+
+      await expect(
+        db.query(`UPDATE public.project_files SET deletion_state = 'deleted' WHERE id = $1`, [
+          guardedStorageFileId,
+        ])
+      ).rejects.toThrow(/deletion lifecycle fields on project_files are reserved to server authority/i);
+
+      // Catégories non-Storage : INSERT + UPDATE + DELETE directs par User A restent pleinement fonctionnels
+      const nonStorageIns = await db.query<{ id: string }>(
+        `INSERT INTO public.project_files (project_id, owner_id, file_kind, name, mime_type, size_bytes, status)
+         VALUES ($1, $2, 'drive_file', 'client-drive-delete-ok.json', 'application/json', 512, 'draft')
+         RETURNING id`,
+        [PROJECT_A_UUID, USER_A_UUID]
+      );
+      const driveRowId = nonStorageIns.rows[0].id;
+      await expect(
+        db.query(`UPDATE public.project_files SET deletion_state = 'deleted' WHERE id = $1`, [
+          driveRowId,
+        ])
+      ).rejects.toThrow(/deletion lifecycle fields on project_files are reserved to server authority/i);
+
+      const deletedDrive = await db.query<{ id: string }>(
+        `DELETE FROM public.project_files WHERE id = $1 RETURNING id`,
+        [driveRowId]
+      );
+      expect(deletedDrive.rows).toHaveLength(1);
+
+      // =====================================================================
+      // TESTS NÉGATIFS EXACTS RLS & NOT_VERIFIABLE (Section 8.4)
+      // =====================================================================
+      await setSession("service_role", null);
+
+      // Négatif A : Table manquante -> ALL_17_PUBLIC_TABLES_AND_FORCED_RLS = FAIL & EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH = FAIL
+      await db.exec("BEGIN; DROP TABLE public.commercial_visits CASCADE;");
+      try {
+        const res = await db.query<{ check_id: string; verdict: string }>(exactDiagSql);
+        expect(res.rows.find((r) => r.check_id === "ALL_17_PUBLIC_TABLES_AND_FORCED_RLS")?.verdict).toBe("FAIL");
+        expect(res.rows.find((r) => r.check_id === "EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH")?.verdict).toBe("FAIL");
+      } finally {
+        await db.exec("ROLLBACK;");
+      }
+
+      // Négatif B : Politique attendue absente -> EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH = FAIL
+      await db.exec("BEGIN; DROP POLICY projects_select_member_or_super_admin ON public.projects;");
+      try {
+        const res = await db.query<{ check_id: string; verdict: string }>(exactDiagSql);
+        expect(res.rows.find((r) => r.check_id === "EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH")?.verdict).toBe("FAIL");
+      } finally {
+        await db.exec("ROLLBACK;");
+      }
+
+      // Négatif C : Politique permissive supplémentaire -> EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH = FAIL
+      await db.exec(`
+        BEGIN;
+        CREATE POLICY backdoor_permissive_projects
+          ON public.projects FOR ALL TO authenticated
+          USING (true) WITH CHECK (true);
+      `);
+      try {
+        const res = await db.query<{ check_id: string; verdict: string }>(exactDiagSql);
+        expect(res.rows.find((r) => r.check_id === "EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH")?.verdict).toBe("FAIL");
+      } finally {
+        await db.exec("ROLLBACK;");
+      }
+
+      // Négatif D : Mauvais rôle (TO public au lieu de TO authenticated) -> EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH = FAIL
+      await db.exec(`
+        BEGIN;
+        DROP POLICY project_files_select_member_or_super_admin ON public.project_files;
+        CREATE POLICY project_files_select_member_or_super_admin
+          ON public.project_files FOR SELECT TO public
+          USING (public.is_project_member(project_id) OR public.is_super_admin());
+      `);
+      try {
+        const res = await db.query<{ check_id: string; verdict: string }>(exactDiagSql);
+        expect(res.rows.find((r) => r.check_id === "EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH")?.verdict).toBe("FAIL");
+      } finally {
+        await db.exec("ROLLBACK;");
+      }
+
+      // Négatif E : Mauvaise commande (FOR ALL au lieu de FOR SELECT) -> EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH = FAIL
+      await db.exec(`
+        BEGIN;
+        DROP POLICY profiles_select_self_or_super_admin ON public.profiles;
+        CREATE POLICY profiles_select_self_or_super_admin
+          ON public.profiles FOR ALL TO authenticated
+          USING (id = auth.uid() OR public.is_super_admin());
+      `);
+      try {
+        const res = await db.query<{ check_id: string; verdict: string }>(exactDiagSql);
+        expect(res.rows.find((r) => r.check_id === "EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH")?.verdict).toBe("FAIL");
+      } finally {
+        await db.exec("ROLLBACK;");
+      }
+
+      // Négatif F : Mauvaise expression USING -> EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH = FAIL
+      await db.exec(`
+        BEGIN;
+        DROP POLICY projects_select_member_or_super_admin ON public.projects;
+        CREATE POLICY projects_select_member_or_super_admin
+          ON public.projects FOR SELECT TO authenticated
+          USING (true);
+      `);
+      try {
+        const res = await db.query<{ check_id: string; verdict: string }>(exactDiagSql);
+        expect(res.rows.find((r) => r.check_id === "EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH")?.verdict).toBe("FAIL");
+      } finally {
+        await db.exec("ROLLBACK;");
+      }
+
+      // Négatif G : Mauvaise expression WITH CHECK -> EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH = FAIL
+      await db.exec(`
+        BEGIN;
+        DROP POLICY projects_insert_owner_only ON public.projects;
+        CREATE POLICY projects_insert_owner_only
+          ON public.projects FOR INSERT TO authenticated
+          WITH CHECK (true);
+      `);
+      try {
+        const res = await db.query<{ check_id: string; verdict: string }>(exactDiagSql);
+        expect(res.rows.find((r) => r.check_id === "EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH")?.verdict).toBe("FAIL");
+      } finally {
+        await db.exec("ROLLBACK;");
+      }
+
+      // Négatif H : Politique/privilège direct DELETE sur storage.objects -> FAIL
+      await db.exec(`
+        BEGIN;
+        GRANT DELETE ON TABLE storage.objects TO authenticated;
+        DROP POLICY pdi_storage_delete_owner_or_super_admin ON storage.objects;
+        CREATE POLICY pdi_storage_delete_owner_or_super_admin
+          ON storage.objects FOR DELETE TO authenticated
+          USING (bucket_id = 'pdi-project-files');
+      `);
+      try {
+        const res = await db.query<{ check_id: string; verdict: string }>(exactDiagSql);
+        expect(res.rows.find((r) => r.check_id === "STORAGE_OBJECTS_4_NORMALIZED_HARDENED_POLICIES")?.verdict).toBe("FAIL");
+        expect(res.rows.find((r) => r.check_id === "NO_DIRECT_CLIENT_STORAGE_MUTATION_POLICY")?.verdict).toBe("FAIL");
+        expect(res.rows.find((r) => r.check_id === "NO_EXCESSIVE_STORAGE_OBJECTS_PRIVILEGES")?.verdict).toBe("FAIL");
+      } finally {
+        await db.exec("ROLLBACK;");
+      }
+
+      // Négatif I : Accès catalogue insuffisant -> NOT_VERIFIABLE (JAMAIS PASS)
+      const insufficientCatalogSql = buildStrictReadOnlySecurityDiagnosticSql({
+        simulateInsufficientCatalogAccess: true,
+      });
+      const notVerifiableRes = await db.query<{ check_id: string; verdict: string }>(
+        insufficientCatalogSql
+      );
+      expect(notVerifiableRes.rows.length).toBe(10);
+      for (const row of notVerifiableRes.rows) {
+        expect(row.verdict, `Expected NOT_VERIFIABLE for ${row.check_id}`).toBe("NOT_VERIFIABLE");
+      }
+    });
+  });
+
+  // =========================================================================
+  // MIG-06-REMOTE-ALIGNMENT-09 — TESTS COMPLETS :
+  // 1. Machine à états de suppression idempotente, erreurs ambiguës, réconciliation & concurrence
+  // 2. Sélection explicite des 3 environnements (`vercel_mvp`, `hostinger_kvm2`, `development`) & rejets de contradictions
+  // 3. Streaming binaire réel borné, spool disque 50 Mo, nettoyage sur interruption/dépassement/timeout & concurrence 429
+  // =========================================================================
+  describe("MIG-06-REMOTE-ALIGNMENT-09 — Garanties Storage, Environnements & Streaming Spool Disque", () => {
+    function createIsolatedDeletionHarness() {
+      const files = new Map<string, any>();
+      const storageObjects = new Set<string>();
+      const removeCalls: string[] = [];
+      let removeImpl: (paths: string[]) => Promise<{ data?: any; error?: any }> = async (
+        paths
+      ) => {
+        for (const p of paths) {
+          removeCalls.push(p);
+          if (!storageObjects.has(p)) {
+            return { data: null, error: { statusCode: 404, message: "Object not found" } };
+          }
+          storageObjects.delete(p);
+        }
+        return { data: paths, error: null };
+      };
+      let failUpdatePredicate: ((patch: Record<string, any>) => Error | null) | null = null;
+
+      const adminClient = {
+        from(table: string) {
+          if (table === "projects") {
+            return {
+              select: () => ({
+                eq: (_c: string, id: string) => ({
+                  maybeSingle: async () => ({
+                    data:
+                      id === PROJECT_A_UUID
+                        ? { id: PROJECT_A_UUID, owner_id: USER_A_UUID }
+                        : id === PROJECT_B_UUID
+                          ? { id: PROJECT_B_UUID, owner_id: USER_B_UUID }
+                          : null,
+                    error: null,
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === "project_members") {
+            return {
+              select: () => ({
+                eq: (_c1: string, pid: string) => ({
+                  eq: (_c2: string, uid: string) => ({
+                    maybeSingle: async () => {
+                      if (pid === PROJECT_A_UUID && uid === USER_VIEWER_UUID) {
+                        return { data: { member_role: "viewer" }, error: null };
+                      }
+                      if (pid === PROJECT_A_UUID && uid === USER_EDITOR_UUID) {
+                        return { data: { member_role: "editor" }, error: null };
+                      }
+                      return { data: null, error: null };
+                    },
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === "project_files") {
+            return {
+              select: () => ({
+                eq: (col: string, val: string) => ({
+                  maybeSingle: async () => ({
+                    data: col === "id" ? files.get(val) ?? null : null,
+                    error: null,
+                  }),
+                  order: () => ({
+                    limit: async (n: number) => ({
+                      data: [...files.values()].filter((r) => r[col] === val).slice(0, n),
+                      error: null,
+                    }),
+                  }),
+                }),
+              }),
+              update: (patch: Record<string, any>) => ({
+                eq: async (_c: string, id: string) => {
+                  if (failUpdatePredicate) {
+                    const err = failUpdatePredicate(patch);
+                    if (err) return { data: null, error: err };
+                  }
+                  const cur = files.get(id);
+                  if (!cur) return { data: null, error: null };
+                  const next = { ...cur, ...patch };
+                  files.set(id, next);
+                  return { data: next, error: null };
+                },
+              }),
+            };
+          }
+          return { insert: async () => ({ data: null, error: null }) };
+        },
+        storage: {
+          from: () => ({
+            remove: (paths: string[]) => removeImpl(paths),
+            createSignedUrl: async (p: string) => ({
+              data: { signedUrl: `https://signed.local/${p}` },
+              error: null,
+            }),
+          }),
+        },
+      } as any;
+
+      const seedFile = (id: string, overrides: Record<string, any> = {}) => {
+        const storagePath = `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_${id}.pdf`;
+        const row = {
+          id,
+          project_id: PROJECT_A_UUID,
+          owner_id: USER_A_UUID,
+          file_kind: "storage_file",
+          name: `${id}.pdf`,
+          mime_type: "application/pdf",
+          size_bytes: 2048,
+          storage_bucket: PDI_STORAGE_BUCKET,
+          storage_path: storagePath,
+          status: "draft",
+          deletion_state: "active",
+          deletion_attempts: 0,
+          deletion_requested_at: null,
+          deletion_completed_at: null,
+          deletion_last_error: null,
+          deletion_requested_by: null,
+          ...overrides,
+        };
+        files.set(id, row);
+        if (overrides.putInStorage !== false) {
+          storageObjects.add(storagePath);
+        }
+        return row;
+      };
+
+      return {
+        files,
+        storageObjects,
+        removeCalls,
+        adminClient,
+        seedFile,
+        setRemoveImpl(fn: typeof removeImpl) {
+          removeImpl = fn;
+        },
+        setFailUpdatePredicate(fn: typeof failUpdatePredicate) {
+          failUpdatePredicate = fn;
+        },
+      };
+    }
+
+    it("Section 8.1 (P0) : valide les 10 scénarios applicatifs de suppression idempotente, erreurs ambiguës, réconciliation, concurrence et autorisations", async () => {
+      // 1. Classification exacte des réponses Storage
+      expect(classifyStorageRemoveOutcome({ data: ["p"], error: null })).toBe("deleted");
+      expect(
+        classifyStorageRemoveOutcome({ data: null, error: { statusCode: 404, message: "not_found" } })
+      ).toBe("already_absent");
+      expect(
+        classifyStorageRemoveOutcome(null, new Error("ETIMEDOUT: request timed out"))
+      ).toBe("ambiguous_error");
+      expect(
+        classifyStorageRemoveOutcome({ data: null, error: { statusCode: 503, message: "Service Unavailable" } })
+      ).toBe("ambiguous_error");
+      expect(
+        classifyStorageRemoveOutcome({ data: null, error: { statusCode: 403, message: "Invalid bucket policy" } })
+      ).toBe("definite_error");
+
+      // 2. Suppression normale (`active` -> `deletion_pending` -> `deleted`)
+      {
+        const h = createIsolatedDeletionHarness();
+        const row = h.seedFile("file-normal");
+        const svc = createSupabaseStorageService(h.adminClient, { PDI_UPLOAD_TARGET: "development" });
+        const res = await svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_A_UUID);
+        expect(res).toEqual({
+          found: true,
+          deleted: true,
+          state: "deleted",
+          alreadyDeleted: false,
+          storageOutcome: "deleted",
+          attempts: 1,
+        });
+        expect(h.files.get(row.id).deletion_state).toBe("deleted");
+        expect(h.files.get(row.id).deletion_completed_at).toBeTruthy();
+        expect(h.storageObjects.has(row.storage_path)).toBe(false);
+        expect(await svc.listUserFiles(USER_A_UUID, PROJECT_A_UUID, false)).toEqual([]);
+        expect(await svc.createSignedDownloadUrl(USER_A_UUID, row.id, false, PROJECT_A_UUID)).toBeNull();
+      }
+
+      // 3. Objet Storage déjà absent (404) -> finalisé en `deleted` (`already_absent`)
+      {
+        const h = createIsolatedDeletionHarness();
+        const row = h.seedFile("file-already-absent", { putInStorage: false });
+        const svc = createSupabaseStorageService(h.adminClient, { PDI_UPLOAD_TARGET: "development" });
+        const res = await svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_A_UUID);
+        expect(res.deleted).toBe(true);
+        expect(res.storageOutcome).toBe("already_absent");
+        expect(h.files.get(row.id).deletion_state).toBe("deleted");
+      }
+
+      // 4. Timeout AVANT suppression effective -> reste `deletion_pending` (JAMAIS réactivé en `active`) + retry idempotent
+      {
+        const h = createIsolatedDeletionHarness();
+        const row = h.seedFile("file-timeout-before");
+        h.setRemoveImpl(async () => {
+          throw new Error("ETIMEDOUT before reaching Storage");
+        });
+        const svc = createSupabaseStorageService(h.adminClient, { PDI_UPLOAD_TARGET: "development" });
+        await expect(
+          svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_A_UUID)
+        ).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-pending-reconciliation",
+          deletionState: "deletion_pending",
+        });
+        expect(h.files.get(row.id).deletion_state).toBe("deletion_pending");
+        expect(h.files.get(row.id).deletion_attempts).toBe(1);
+        expect(h.files.get(row.id).deletion_last_error).toContain("ambiguous_error");
+        expect(h.storageObjects.has(row.storage_path)).toBe(true);
+
+        // Retry sûr après rétablissement réseau
+        h.setRemoveImpl(async (paths) => {
+          for (const p of paths) h.storageObjects.delete(p);
+          return { data: paths, error: null };
+        });
+        const retryRes = await svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_A_UUID);
+        expect(retryRes.deleted).toBe(true);
+        expect(retryRes.attempts).toBe(2);
+        expect(h.files.get(row.id).deletion_state).toBe("deleted");
+        expect(h.files.get(row.id).deletion_last_error).toBeNull();
+        expect(h.storageObjects.has(row.storage_path)).toBe(false);
+
+        // 3e appel idempotent sur fichier déjà `deleted` -> 0 appel Storage supplémentaire
+        let extraRemoveCalled = false;
+        h.setRemoveImpl(async () => {
+          extraRemoveCalled = true;
+          return { data: [], error: null };
+        });
+        const idempotentRes = await svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_A_UUID);
+        expect(idempotentRes.alreadyDeleted).toBe(true);
+        expect(idempotentRes.state).toBe("deleted");
+        expect(extraRemoveCalled).toBe(false);
+      }
+
+      // 5. Timeout APRÈS suppression effective avant réception de la réponse -> reste `deletion_pending`, puis réconcilié via `already_absent`
+      {
+        const h = createIsolatedDeletionHarness();
+        const row = h.seedFile("file-timeout-after");
+        h.setRemoveImpl(async (paths) => {
+          // L'objet EST supprimé côté Storage distant, puis la connexion coupe avant le retour HTTP
+          for (const p of paths) h.storageObjects.delete(p);
+          throw new Error("socket hang up after server delete");
+        });
+        const svc = createSupabaseStorageService(h.adminClient, { PDI_UPLOAD_TARGET: "development" });
+        await expect(
+          svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_A_UUID)
+        ).rejects.toThrow(StorageDeletionPendingError);
+        expect(h.files.get(row.id).deletion_state).toBe("deletion_pending");
+        expect(h.storageObjects.has(row.storage_path)).toBe(false);
+
+        // La réconciliation périodique appelle remove(), reçoit 404 (`already_absent`) et finalise en `deleted` !
+        h.setRemoveImpl(async (paths) => {
+          const missing = paths.some((p) => !h.storageObjects.has(p));
+          if (missing) return { data: null, error: { statusCode: 404, message: "Object not found" } };
+          return { data: paths, error: null };
+        });
+        const reconReport = await reconcilePendingStorageDeletions(h.adminClient);
+        expect(reconReport).toEqual({
+          scanned: 1,
+          finalized: 1,
+          alreadyAbsent: 1,
+          stillPending: 0,
+          errors: [],
+        });
+        expect(h.files.get(row.id).deletion_state).toBe("deleted");
+      }
+
+      // 6. Erreur PostgreSQL lors de la finalisation (`deletion_pending` -> `deleted`) -> reste `deletion_pending`, puis réconcilié
+      {
+        const h = createIsolatedDeletionHarness();
+        const row = h.seedFile("file-pg-finalize-fail");
+        h.setFailUpdatePredicate((patch) =>
+          patch.deletion_state === "deleted" ? new Error("PG connection lost during finalize") : null
+        );
+        const svc = createSupabaseStorageService(h.adminClient, { PDI_UPLOAD_TARGET: "development" });
+        await expect(
+          svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_A_UUID)
+        ).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-reconciliation-error",
+          deletionState: "deletion_pending",
+        });
+        expect(h.files.get(row.id).deletion_state).toBe("deletion_pending");
+        expect(h.storageObjects.has(row.storage_path)).toBe(false);
+
+        // Réconciliation ultérieure une fois PostgreSQL rétabli -> `deleted`
+        h.setFailUpdatePredicate(null);
+        const recon = await reconcilePendingStorageDeletions(h.adminClient);
+        expect(recon.finalized).toBe(1);
+        expect(recon.alreadyAbsent).toBe(1);
+        expect(h.files.get(row.id).deletion_state).toBe("deleted");
+      }
+
+      // 7. Échec de mise à jour d'erreur / compensation après erreur Storage -> 503 `storage/deletion-reconciliation-error`
+      {
+        const h = createIsolatedDeletionHarness();
+        const row = h.seedFile("file-comp-fail");
+        h.setRemoveImpl(async () => ({
+          data: null,
+          error: { statusCode: 502, message: "Bad Gateway" },
+        }));
+        h.setFailUpdatePredicate((patch) =>
+          typeof patch.deletion_last_error === "string"
+            ? new Error("PG unavailable while recording deletion_last_error")
+            : null
+        );
+        const svc = createSupabaseStorageService(h.adminClient, { PDI_UPLOAD_TARGET: "development" });
+        await expect(
+          svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_A_UUID)
+        ).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-reconciliation-error",
+        });
+        expect(h.files.get(row.id).deletion_state).toBe("deletion_pending");
+      }
+
+      // 8. Suppression concurrente (2 appels simultanés sur le même fileId) -> sérialisés, 1 seul `storage.remove()`, 2 succès idempotents
+      {
+        const h = createIsolatedDeletionHarness();
+        const row = h.seedFile("file-concurrent");
+        let removeCount = 0;
+        h.setRemoveImpl(async (paths) => {
+          removeCount += 1;
+          await new Promise((r) => setTimeout(r, 40));
+          for (const p of paths) h.storageObjects.delete(p);
+          return { data: paths, error: null };
+        });
+        const svc = createSupabaseStorageService(h.adminClient, { PDI_UPLOAD_TARGET: "development" });
+        const [r1, r2] = await Promise.all([
+          svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_A_UUID),
+          svc.deleteProjectFile(USER_EDITOR_UUID, row.id, false, PROJECT_A_UUID),
+        ]);
+        expect(removeCount).toBe(1);
+        expect(r1.deleted).toBe(true);
+        expect(r2.deleted).toBe(true);
+        expect(r1.alreadyDeleted).toBe(false);
+        expect(r2.alreadyDeleted).toBe(true);
+        expect(h.files.get(row.id).deletion_state).toBe("deleted");
+      }
+
+      // 9 & 10. Tentative inter-projets, utilisateur non autorisé (User B) et Viewer -> 403 sans altérer `deletion_state`
+      {
+        const h = createIsolatedDeletionHarness();
+        const row = h.seedFile("file-authz-check");
+        const svc = createSupabaseStorageService(h.adminClient, { PDI_UPLOAD_TARGET: "development" });
+
+        await expect(
+          svc.deleteProjectFile(USER_A_UUID, row.id, false, PROJECT_B_UUID)
+        ).rejects.toMatchObject({ statusCode: 403, code: "storage/forbidden-file-access" });
+        await expect(
+          svc.deleteProjectFile(USER_B_UUID, row.id, false, PROJECT_A_UUID)
+        ).rejects.toMatchObject({ statusCode: 403, code: "storage/forbidden-file-access" });
+        await expect(
+          svc.deleteProjectFile(USER_VIEWER_UUID, row.id, false, PROJECT_A_UUID)
+        ).rejects.toMatchObject({ statusCode: 403, code: "storage/forbidden-file-access" });
+
+        expect(h.files.get(row.id).deletion_state).toBe("active");
+        expect(h.storageObjects.has(row.storage_path)).toBe(true);
+      }
+    });
+
+    it("Section 8.2 (P1) : sélection explicite des 3 environnements (`vercel_mvp`, `hostinger_kvm2`, `development`), repli conservateur sans 50 Mo implicite et rejet de toute configuration inconnue ou contradictoire", () => {
+      // 1. Cible explicite `vercel_mvp`
+      const vercelCfg = resolveServerUploadRuntimeConfig({ PDI_UPLOAD_TARGET: "vercel_mvp" });
+      expect(vercelCfg.deploymentTarget).toBe("vercel_mvp");
+      expect(vercelCfg.explicitTargetConfigured).toBe(true);
+      expect(vercelCfg.maxUploadBytes).toBe(PDI_VERCEL_MVP_MAX_UPLOAD_BYTES);
+      expect(vercelCfg.maxUploadBytes).toBe(3_145_728);
+      expect(vercelCfg.httpBodyLimit).toBe("4352kb");
+      expect(vercelCfg.preferredTransport).toBe("json_base64");
+      expect(vercelCfg.useDiskSpoolForStreams).toBe(false);
+
+      // 2. Cible explicite `hostinger_kvm2` avec paramètres serveur dédiés
+      const hostingerCfg = resolveServerUploadRuntimeConfig({
+        PDI_UPLOAD_TARGET: "hostinger_kvm2",
+        PDI_MAX_UPLOAD_BYTES: String(50 * 1024 * 1024),
+        PDI_UPLOAD_REVERSE_PROXY_MAX_BODY_BYTES: String(52 * 1024 * 1024),
+        PDI_UPLOAD_TIMEOUT_MS: "90000",
+        PDI_UPLOAD_MAX_CONCURRENT: "6",
+      });
+      expect(hostingerCfg.deploymentTarget).toBe("hostinger_kvm2");
+      expect(hostingerCfg.explicitTargetConfigured).toBe(true);
+      expect(hostingerCfg.maxUploadBytes).toBe(52_428_800);
+      expect(hostingerCfg.preferredTransport).toBe("binary_stream");
+      expect(hostingerCfg.useDiskSpoolForStreams).toBe(true);
+      expect(hostingerCfg.reverseProxyMaxBodyBytes).toBe(52 * 1024 * 1024);
+      expect(hostingerCfg.uploadTimeoutMs).toBe(90_000);
+      expect(hostingerCfg.maxConcurrentUploads).toBe(6);
+
+      // 3. Cible explicite `development` (5 Mo contrôlé, JAMAIS 50 Mo implicite)
+      const devCfg = resolveServerUploadRuntimeConfig({ PDI_UPLOAD_TARGET: "development" });
+      expect(devCfg.deploymentTarget).toBe("development");
+      expect(devCfg.explicitTargetConfigured).toBe(true);
+      expect(devCfg.maxUploadBytes).toBe(PDI_DEVELOPMENT_MAX_UPLOAD_BYTES);
+      expect(devCfg.maxUploadBytes).toBe(5_242_880);
+      expect(devCfg.maxUploadBytes).toBeLessThan(PDI_MAX_UPLOAD_BYTES);
+
+      // 4. Variables absentes : JAMAIS de bascule implicite vers `hostinger_kvm2` ou 50 Mo !
+      const emptyDevCfg = resolveServerUploadRuntimeConfig({ NODE_ENV: "development" });
+      expect(emptyDevCfg.deploymentTarget).toBe("development");
+      expect(emptyDevCfg.maxUploadBytes).toBe(5_242_880);
+
+      const prodWithoutTargetCfg = resolveServerUploadRuntimeConfig({ NODE_ENV: "production" });
+      expect(prodWithoutTargetCfg.deploymentTarget).toBe("vercel_mvp");
+      expect(prodWithoutTargetCfg.explicitTargetConfigured).toBe(false);
+      expect(prodWithoutTargetCfg.maxUploadBytes).toBe(3_145_728);
+
+      // Variables client VITE_* strictement ignorées côté serveur
+      const viteSpoofCfg = resolveServerUploadRuntimeConfig({
+        NODE_ENV: "production",
+        VITE_PDI_UPLOAD_TARGET: "hostinger_kvm2",
+        VITE_PDI_MAX_UPLOAD_BYTES: "52428800",
+      });
+      expect(viteSpoofCfg.deploymentTarget).toBe("vercel_mvp");
+      expect(viteSpoofCfg.maxUploadBytes).toBe(3_145_728);
+
+      // 5. Cible inconnue -> rejet explicite UploadRuntimeConfigError
+      expect(() =>
+        resolveServerUploadRuntimeConfig({ PDI_UPLOAD_TARGET: "unknown_cloud_provider" })
+      ).toThrow(UploadRuntimeConfigError);
+      expect(() =>
+        resolveServerUploadRuntimeConfig({ PDI_UPLOAD_TARGET: "hostinger" })
+      ).toThrow(UploadRuntimeConfigError);
+
+      // 6. Combinaisons contradictoires -> rejet explicite UploadRuntimeConfigError
+      expect(() =>
+        resolveServerUploadRuntimeConfig({ VERCEL: "1", PDI_UPLOAD_TARGET: "hostinger_kvm2" })
+      ).toThrow(UploadRuntimeConfigError);
+      expect(() =>
+        resolveServerUploadRuntimeConfig({ VERCEL: "1", PDI_UPLOAD_TARGET: "development" })
+      ).toThrow(UploadRuntimeConfigError);
+      expect(() =>
+        resolveServerUploadRuntimeConfig({
+          PDI_UPLOAD_TARGET: "vercel_mvp",
+          PDI_MAX_UPLOAD_BYTES: String(10 * 1024 * 1024),
+        })
+      ).toThrow(UploadRuntimeConfigError);
+      expect(() =>
+        resolveServerUploadRuntimeConfig({
+          PDI_UPLOAD_TARGET: "hostinger_kvm2",
+          PDI_MAX_UPLOAD_BYTES: String(60 * 1024 * 1024),
+        })
+      ).toThrow(UploadRuntimeConfigError);
+      expect(() =>
+        resolveServerUploadRuntimeConfig({
+          PDI_UPLOAD_TARGET: "hostinger_kvm2",
+          PDI_MAX_UPLOAD_BYTES: String(50 * 1024 * 1024),
+          PDI_UPLOAD_REVERSE_PROXY_MAX_BODY_BYTES: String(20 * 1024 * 1024),
+        })
+      ).toThrow(UploadRuntimeConfigError);
+      expect(() =>
+        resolveServerUploadRuntimeConfig({
+          PDI_UPLOAD_TARGET: "vercel_mvp",
+          PDI_UPLOAD_USE_DISK_SPOOL: "true",
+        })
+      ).toThrow(UploadRuntimeConfigError);
+    });
+
+    it("Section 8.3 (P1) : valide 3 Mo sur Vercel, rejet > 3 Mo (413), streaming borné 50 Mo sur spool disque (0o700/0o600 + Readable + duplex:'half' + nettoyage garanti) uniquement sous hostinger_kvm2, flux interrompu, dépassement en cours de flux, timeout et limite de concurrence 429", async () => {
+      const testSpoolDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdi-align09-spool-"));
+
+      try {
+        // Prépare un mock Supabase qui valide l'objet envoyé à `storage.upload()`
+        let lastUploadedBody: any = null;
+        let lastUploadedOpts: any = null;
+        let lastUploadedByteCount = 0;
+        let lastSpoolFileModeObserved: number | null = null;
+        let uploadDelayMs = 0;
+        const insertedFiles: any[] = [];
+
+        const streamMockAdmin = {
+          from(table: string) {
+            if (table === "projects") {
+              return {
+                select: () => ({
+                  eq: (_c: string, id: string) => ({
+                    maybeSingle: async () => ({
+                      data: id === PROJECT_A_UUID ? { id: PROJECT_A_UUID, owner_id: USER_A_UUID } : null,
+                      error: null,
+                    }),
+                  }),
+                }),
+              };
+            }
+            if (table === "project_files") {
+              return {
+                insert: (row: any) => ({
+                  select: () => ({
+                    single: async () => {
+                      const rec = { id: crypto.randomUUID(), ...row };
+                      insertedFiles.push(rec);
+                      return { data: rec, error: null };
+                    },
+                  }),
+                }),
+              };
+            }
+            return { insert: async () => ({ data: null, error: null }) };
+          },
+          storage: {
+            from: () => ({
+              upload: async (storagePath: string, body: any, opts: any) => {
+                lastUploadedBody = body;
+                lastUploadedOpts = opts;
+                lastUploadedByteCount = 0;
+                if (uploadDelayMs > 0) {
+                  await new Promise((r) => setTimeout(r, uploadDelayMs));
+                }
+                if (body && typeof body.pipe === "function") {
+                  // Vérifie les permissions 0600 du fichier spool tant qu'il existe pendant l'upload
+                  const spoolFilesNow = fs.readdirSync(testSpoolDir);
+                  if (spoolFilesNow.length > 0) {
+                    const st = fs.statSync(path.join(testSpoolDir, spoolFilesNow[0]));
+                    lastSpoolFileModeObserved = st.mode & 0o777;
+                  }
+                  for await (const chunk of body) {
+                    lastUploadedByteCount += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
+                  }
+                } else if (Buffer.isBuffer(body)) {
+                  lastUploadedByteCount = body.byteLength;
+                }
+                return { data: { path: storagePath }, error: null };
+              },
+              remove: async () => ({ data: [], error: null }),
+            }),
+          },
+        } as any;
+
+        // Helper générateur de flux PDF valide de taille exacte sans allouer toute la taille en RAM
+        function createPdfByteStream(
+          totalBytes: number,
+          options?: { abortAfterBytes?: number; emitErrorAfterBytes?: number; chunkDelayMs?: number }
+        ): Readable {
+          const header = Buffer.from("%PDF-1.7\n%Orthogonal Stream Test\n", "utf8");
+          const chunkSize = 64 * 1024;
+          const fillerChunk = Buffer.alloc(chunkSize, 0x20); // espaces valides PDF
+          let emitted = 0;
+          return new Readable({
+            async read() {
+              if (options?.chunkDelayMs) {
+                await new Promise((r) => setTimeout(r, options.chunkDelayMs));
+              }
+              if (options?.emitErrorAfterBytes && emitted >= options.emitErrorAfterBytes) {
+                this.destroy(new Error("Simulated client TCP disconnect mid-stream"));
+                return;
+              }
+              if (emitted === 0) {
+                const slice = header.subarray(0, Math.min(header.byteLength, totalBytes));
+                emitted += slice.byteLength;
+                this.push(slice);
+                if (emitted >= totalBytes) this.push(null);
+                return;
+              }
+              if (emitted >= totalBytes) {
+                this.push(null);
+                return;
+              }
+              const remaining = totalBytes - emitted;
+              const size = Math.min(chunkSize, remaining);
+              const out = size === chunkSize ? fillerChunk : fillerChunk.subarray(0, size);
+              emitted += size;
+              this.push(out);
+              if (emitted >= totalBytes) {
+                this.push(null);
+              }
+            },
+          });
+        }
+
+        // 1. Fichier exact 3 Mo (3 145 728 octets) ACCEPTÉ sur `vercel_mvp`
+        const vercelSvc = createSupabaseStorageService(streamMockAdmin, {
+          PDI_UPLOAD_TARGET: "vercel_mvp",
+        });
+        const exact3MbPdf = Buffer.concat([
+          Buffer.from("%PDF-1.7\n", "utf8"),
+          Buffer.alloc(PDI_VERCEL_MVP_MAX_UPLOAD_BYTES - 9, 0x20),
+        ]);
+        const ok3Mb = await vercelSvc.uploadProjectFile({
+          userId: USER_A_UUID,
+          projectId: PROJECT_A_UUID,
+          fileName: "vercel-exact-3mb.pdf",
+          mimeType: "application/pdf",
+          contentBase64: exact3MbPdf.toString("base64"),
+        });
+        expect(ok3Mb.size_bytes).toBe(PDI_VERCEL_MVP_MAX_UPLOAD_BYTES);
+
+        // 2. Fichier > 3 Mo REJETÉ (StoragePayloadTooLargeError -> 413) sur `vercel_mvp`
+        await expect(
+          vercelSvc.uploadProjectFile({
+            userId: USER_A_UUID,
+            projectId: PROJECT_A_UUID,
+            fileName: "vercel-over-3mb.pdf",
+            mimeType: "application/pdf",
+            contentBuffer: Buffer.concat([exact3MbPdf, Buffer.from("X")]),
+          })
+        ).rejects.toMatchObject({
+          statusCode: 413,
+          code: "storage/file-too-large",
+          deploymentTarget: "vercel_mvp",
+        });
+
+        // 3. Fichier 50 Mo (52 428 800 octets) ACCEPTÉ UNIQUEMENT sous `hostinger_kvm2` en streaming borné sur spool disque
+        const hostingerSvc = createSupabaseStorageService(streamMockAdmin, {
+          PDI_UPLOAD_TARGET: "hostinger_kvm2",
+          PDI_UPLOAD_SPOOL_DIR: testSpoolDir,
+          PDI_UPLOAD_TIMEOUT_MS: "60000",
+          PDI_UPLOAD_MAX_CONCURRENT: "2",
+        });
+
+        const ok50Mb = await hostingerSvc.uploadProjectFile({
+          userId: USER_A_UUID,
+          projectId: PROJECT_A_UUID,
+          fileName: "hostinger-50mb-asbuilt.pdf",
+          mimeType: "application/pdf",
+          contentStream: createPdfByteStream(52_428_800),
+        });
+        expect(ok50Mb.size_bytes).toBe(52_428_800);
+        expect(lastUploadedByteCount).toBe(52_428_800);
+        expect(lastUploadedBody instanceof Readable).toBe(true);
+        expect(lastUploadedOpts?.duplex).toBe("half");
+        expect(lastSpoolFileModeObserved).toBe(0o600);
+        // Permissions du répertoire de spool 0700 et ZÉRO fichier temporaire résiduel après upload
+        expect(fs.statSync(testSpoolDir).mode & 0o777).toBe(0o700);
+        expect(fs.readdirSync(testSpoolDir)).toEqual([]);
+
+        // Vérifie qu'un fichier de 6 Mo est REJETÉ sous `development` (plafond 5 Mo)
+        const devSvc = createSupabaseStorageService(streamMockAdmin, {
+          PDI_UPLOAD_TARGET: "development",
+          PDI_UPLOAD_SPOOL_DIR: testSpoolDir,
+        });
+        await expect(
+          devSvc.uploadProjectFile({
+            userId: USER_A_UUID,
+            projectId: PROJECT_A_UUID,
+            fileName: "dev-over-5mb.pdf",
+            mimeType: "application/pdf",
+            contentStream: createPdfByteStream(6 * 1024 * 1024),
+          })
+        ).rejects.toMatchObject({
+          statusCode: 413,
+          code: "storage/file-too-large",
+          deploymentTarget: "development",
+        });
+        expect(fs.readdirSync(testSpoolDir)).toEqual([]);
+
+        // 4. Flux interrompu (déconnexion client en cours de flux) -> StorageUploadAbortedError & 0 résidu disque
+        await expect(
+          hostingerSvc.uploadProjectFile({
+            userId: USER_A_UUID,
+            projectId: PROJECT_A_UUID,
+            fileName: "interrupted-stream.pdf",
+            mimeType: "application/pdf",
+            contentStream: createPdfByteStream(5 * 1024 * 1024, {
+              emitErrorAfterBytes: 256 * 1024,
+            }),
+          })
+        ).rejects.toThrow(StorageUploadAbortedError);
+        expect(fs.readdirSync(testSpoolDir)).toEqual([]);
+
+        // 5. Flux dépassant la limite en cours de transfert (50 Mo + 128 Ko) -> destruction immédiate + 413 + 0 résidu disque
+        const oversizedStream = createPdfByteStream(52_428_800 + 128 * 1024);
+        await expect(
+          hostingerSvc.uploadProjectFile({
+            userId: USER_A_UUID,
+            projectId: PROJECT_A_UUID,
+            fileName: "midflight-oversized.pdf",
+            mimeType: "application/pdf",
+            contentStream: oversizedStream,
+          })
+        ).rejects.toThrow(StoragePayloadTooLargeError);
+        expect(oversizedStream.destroyed).toBe(true);
+        expect(fs.readdirSync(testSpoolDir)).toEqual([]);
+
+        // 6. Timeout en cours de flux -> StorageUploadTimeoutError (408) & 0 résidu disque
+        await expect(
+          spoolBinaryStreamToDisk(
+            createPdfByteStream(5 * 1024 * 1024, { chunkDelayMs: 60 }),
+            {
+              spoolDir: testSpoolDir,
+              maxAllowedBytes: 10 * 1024 * 1024,
+              maxUploadLabel: "10 MB",
+              deploymentTarget: "hostinger_kvm2",
+              timeoutMs: 90,
+              fileExt: ".pdf",
+            }
+          )
+        ).rejects.toThrow(StorageUploadTimeoutError);
+        expect(fs.readdirSync(testSpoolDir)).toEqual([]);
+
+        // 7. Limitation de concurrence (`maxConcurrentUploads = 2`) -> 3e upload simultané rejeté 429, puis slots relâchés à 0
+        uploadDelayMs = 80;
+        const limiter = createUploadConcurrencyLimiter(2);
+        const limitedSvc = createSupabaseStorageService(
+          streamMockAdmin,
+          {
+            PDI_UPLOAD_TARGET: "hostinger_kvm2",
+            PDI_UPLOAD_SPOOL_DIR: testSpoolDir,
+            PDI_UPLOAD_MAX_CONCURRENT: "2",
+          },
+          { concurrencyLimiter: limiter }
+        );
+        const p1 = limitedSvc.uploadProjectFile({
+          userId: USER_A_UUID,
+          projectId: PROJECT_A_UUID,
+          fileName: "conc-1.pdf",
+          mimeType: "application/pdf",
+          contentStream: createPdfByteStream(16 * 1024),
+        });
+        const p2 = limitedSvc.uploadProjectFile({
+          userId: USER_A_UUID,
+          projectId: PROJECT_A_UUID,
+          fileName: "conc-2.pdf",
+          mimeType: "application/pdf",
+          contentStream: createPdfByteStream(16 * 1024),
+        });
+        // Attends un tick pour que p1 et p2 aient acquis leurs slots
+        await new Promise((r) => setTimeout(r, 15));
+        await expect(
+          limitedSvc.uploadProjectFile({
+            userId: USER_A_UUID,
+            projectId: PROJECT_A_UUID,
+            fileName: "conc-3-rejected.pdf",
+            mimeType: "application/pdf",
+            contentStream: createPdfByteStream(16 * 1024),
+          })
+        ).rejects.toThrow(StorageConcurrencyError);
+
+        await Promise.all([p1, p2]);
+        expect(limiter.getActiveCount()).toBe(0);
+        expect(fs.readdirSync(testSpoolDir)).toEqual([]);
+      } finally {
+        fs.rmSync(testSpoolDir, { recursive: true, force: true });
+      }
+    }, 30_000);
   });
 });
+
 

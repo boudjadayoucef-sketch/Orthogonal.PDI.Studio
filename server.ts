@@ -62,8 +62,17 @@ import {
   createSupabaseStorageService,
   createSupabaseWebhookAuthAdapter,
   createSupabaseWebhookIdempotencyRepository,
+  createUploadConcurrencyLimiter,
+  resolveServerUploadRuntimeConfig,
   ServerDatabaseUnavailableError,
   StorageAuthorizationError,
+  StorageConcurrencyError,
+  StorageDeletionPendingError,
+  StoragePayloadTooLargeError,
+  StorageUploadAbortedError,
+  StorageUploadTimeoutError,
+  UploadRuntimeConfigError,
+  type DeleteProjectFileResult,
 } from "./src/server/supabaseRepositories.js";
 import { PDI_DEFAULT_COUNTRIES } from "./src/pdi/data/pdiGeoData.js";
 
@@ -131,6 +140,21 @@ function sendClassifiedServerError(
   fallbackCode: string
 ) {
   if (err instanceof StorageAuthorizationError) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+    });
+  }
+  if (err instanceof StorageDeletionPendingError) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+      fileId: err.fileId,
+      deletionState: err.deletionState,
+      retryable: err.retryable,
+    });
+  }
+  if (err instanceof UploadRuntimeConfigError) {
     return res.status(err.statusCode).json({
       error: err.message,
       code: err.code,
@@ -886,6 +910,21 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   // 6. SUPABASE STORAGE PRIVÉ (`pdi-project-files` + `public.project_files`)
   //    LOT P0-03 : Protection anti-IDOR stricte & vérification `project_members`
   // =========================================================================
+  const uploadRuntimeConfig = resolveServerUploadRuntimeConfig(runtimeEnv);
+  const uploadConcurrencyLimiter = createUploadConcurrencyLimiter(
+    uploadRuntimeConfig.maxConcurrentUploads
+  );
+  const inFlightFileDeletions = new Map<string, Promise<DeleteProjectFileResult>>();
+  const getStorageService = () =>
+    createSupabaseStorageService(getSupabaseAdminClient(), runtimeEnv, {
+      concurrencyLimiter: uploadConcurrencyLimiter,
+      inFlightDeletions: inFlightFileDeletions,
+    });
+
+  const filesUploadJsonParser = express.json({
+    limit: uploadRuntimeConfig.httpBodyLimit,
+  });
+
   app.get(
     "/api/files",
     sandboxGuard,
@@ -913,13 +952,24 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           typeof req.query?.projectId === "string" && req.query.projectId.trim().length > 0
             ? req.query.projectId.trim()
             : undefined;
-        const storage = createSupabaseStorageService(getSupabaseAdminClient());
+        const storage = getStorageService();
         const files = await storage.listUserFiles(
           session.userId,
           projectId,
           session.isSuperAdmin
         );
-        return res.json({ ok: true, files });
+        return res.json({
+          ok: true,
+          files,
+          uploadLimits: {
+            deploymentTarget: uploadRuntimeConfig.deploymentTarget,
+            maxUploadBytes: uploadRuntimeConfig.maxUploadBytes,
+            maxUploadLabel: uploadRuntimeConfig.maxUploadLabel,
+            preferredTransport: uploadRuntimeConfig.preferredTransport,
+            maxConcurrentUploads: uploadRuntimeConfig.maxConcurrentUploads,
+            uploadTimeoutMs: uploadRuntimeConfig.uploadTimeoutMs,
+          },
+        });
       } catch (err) {
         return sendClassifiedServerError(
           res,
@@ -935,25 +985,168 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     "/api/files",
     sandboxGuard,
     supabaseAuthMiddleware,
+    (req, res, next) => {
+      const contentType = String(req.headers["content-type"] ?? "")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      // Phase B (Hostinger KVM 2) : si le client transmet directement le flux binaire (ex: application/pdf, application/dxf, application/octet-stream)
+      // avec les métadonnées dans les en-têtes X-PDI-Project-Id / X-PDI-File-Name, on ne parse pas le corps en JSON/Base64.
+      if (contentType && contentType !== "application/json") {
+        return next();
+      }
+      return filesUploadJsonParser(req, res, (err) => {
+        if (err) {
+          const status = Number((err as any)?.status || (err as any)?.statusCode || 500);
+          const errorType = typeof (err as any)?.type === "string" ? (err as any).type : "";
+          if (errorType === "entity.too.large" || status === 413) {
+            return res.status(413).json({
+              error: `Le fichier dépasse la taille maximale autorisée sur cet environnement (${uploadRuntimeConfig.maxUploadLabel} max, corps HTTP plafonné à ${uploadRuntimeConfig.httpBodyLimit}).`,
+              code: "storage/file-too-large",
+              maxUploadBytes: uploadRuntimeConfig.maxUploadBytes,
+              deploymentTarget: uploadRuntimeConfig.deploymentTarget,
+            });
+          }
+          return next(err);
+        }
+        return next();
+      });
+    },
     async (req: SupabaseAuthRequest, res) => {
       try {
         const session = req.supabaseSession;
         if (!session) return res.status(401).json({ error: "Unauthorized" });
 
-        // Rejet explicite de toute tentative d'injection d'ownerId / userId dans le corps de la requête
+        const rawContentType = String(req.headers["content-type"] ?? "")
+          .split(";")[0]
+          .trim()
+          .toLowerCase();
+        const isBinaryStreamTransport =
+          Boolean(rawContentType) && rawContentType !== "application/json";
+
+        // Rejet explicite de toute tentative d'injection d'ownerId / userId dans le corps ou les en-têtes
+        const headerOwnerId =
+          typeof req.headers["x-pdi-owner-id"] === "string"
+            ? req.headers["x-pdi-owner-id"].trim()
+            : "";
         const bodyOwnerId =
-          typeof req.body?.ownerId === "string"
+          headerOwnerId ||
+          (typeof req.body?.ownerId === "string"
             ? req.body.ownerId.trim()
             : typeof req.body?.owner_id === "string"
               ? req.body.owner_id.trim()
               : typeof req.body?.userId === "string"
                 ? req.body.userId.trim()
-                : "";
+                : "");
         if (bodyOwnerId && bodyOwnerId !== session.userId) {
           return res.status(403).json({
             error: "Forbidden: Client ownerId override is strictly prohibited.",
             code: "storage/forbidden-owner-override",
           });
+        }
+
+        // Rejet explicite de toute tentative d'imposer un chemin Storage, un bucket alternatif ou une URL signée d'upload
+        const headerPathOverride =
+          typeof req.headers["x-pdi-storage-path"] === "string"
+            ? req.headers["x-pdi-storage-path"].trim()
+            : typeof req.headers["x-pdi-storage-bucket"] === "string"
+              ? req.headers["x-pdi-storage-bucket"].trim()
+              : "";
+        const forbiddenPathOverride =
+          headerPathOverride ||
+          (typeof req.body?.storagePath === "string"
+            ? req.body.storagePath.trim()
+            : typeof req.body?.storage_path === "string"
+              ? req.body.storage_path.trim()
+              : typeof req.body?.storageBucket === "string"
+                ? req.body.storageBucket.trim()
+                : typeof req.body?.storage_bucket === "string"
+                  ? req.body.storage_bucket.trim()
+                  : typeof req.body?.signedUploadUrl === "string"
+                    ? req.body.signedUploadUrl.trim()
+                    : typeof req.body?.signedUrl === "string"
+                      ? req.body.signedUrl.trim()
+                      : typeof req.body?.uploadUrl === "string"
+                        ? req.body.uploadUrl.trim()
+                        : "");
+        if (forbiddenPathOverride) {
+          return res.status(403).json({
+            error: "Forbidden: Client-supplied storage paths or signed upload URLs are strictly prohibited.",
+            code: "storage/forbidden-path-override",
+          });
+        }
+
+        // Rejet explicite de toute tentative client de modifier la limite de taille ou la cible serveur
+        const forbiddenLimitOverride =
+          typeof req.headers["x-pdi-max-upload-bytes"] === "string" ||
+          typeof req.headers["x-pdi-upload-target"] === "string" ||
+          req.body?.maxAllowedBytes !== undefined ||
+          req.body?.max_allowed_bytes !== undefined ||
+          req.body?.maxUploadBytes !== undefined ||
+          req.body?.deploymentTarget !== undefined;
+        if (forbiddenLimitOverride) {
+          return res.status(403).json({
+            error:
+              "Forbidden: Client-supplied upload size limits or deployment targets are strictly prohibited.",
+            code: "storage/forbidden-limit-override",
+          });
+        }
+
+        const storage = getStorageService();
+
+        if (isBinaryStreamTransport) {
+          const projectId =
+            typeof req.headers["x-pdi-project-id"] === "string"
+              ? req.headers["x-pdi-project-id"].trim()
+              : typeof req.query?.projectId === "string"
+                ? req.query.projectId.trim()
+                : "";
+          const fileName =
+            typeof req.headers["x-pdi-file-name"] === "string"
+              ? req.headers["x-pdi-file-name"].trim()
+              : typeof req.query?.fileName === "string"
+                ? req.query.fileName.trim()
+                : "";
+          const mimeType =
+            typeof req.headers["x-pdi-mime-type"] === "string"
+              ? req.headers["x-pdi-mime-type"].trim()
+              : rawContentType;
+
+          if (!projectId || !fileName) {
+            return res.status(400).json({
+              error: "En-têtes X-PDI-Project-Id et X-PDI-File-Name requis pour l'upload binaire en flux.",
+              code: "storage/invalid-upload",
+            });
+          }
+
+          const abortController = new AbortController();
+          const onClientAbort = () => abortController.abort();
+          const onResponseClose = () => {
+            if (!res.writableEnded) {
+              abortController.abort();
+            }
+          };
+          req.once("aborted", onClientAbort);
+          res.once("close", onResponseClose);
+
+          try {
+            const file = await storage.uploadProjectFile({
+              userId: session.userId,
+              projectId,
+              fileName,
+              mimeType,
+              contentStream: req,
+              maxAllowedBytes: uploadRuntimeConfig.maxUploadBytes,
+              isSuperAdmin: session.isSuperAdmin,
+              requestedOwnerId: bodyOwnerId || undefined,
+              forbiddenClientPathOverride: forbiddenPathOverride || undefined,
+              abortSignal: abortController.signal,
+            });
+            return res.status(201).json({ ok: true, file });
+          } finally {
+            req.off("aborted", onClientAbort);
+            res.off("close", onResponseClose);
+          }
         }
 
         const { projectId, fileName, mimeType, contentBase64 } = req.body ?? {};
@@ -967,15 +1160,16 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
             code: "storage/invalid-upload",
           });
         }
-        const storage = createSupabaseStorageService(getSupabaseAdminClient());
         const file = await storage.uploadProjectFile({
           userId: session.userId,
           projectId,
           fileName,
           mimeType: typeof mimeType === "string" ? mimeType : "",
           contentBase64,
+          maxAllowedBytes: uploadRuntimeConfig.maxUploadBytes,
           isSuperAdmin: session.isSuperAdmin,
           requestedOwnerId: bodyOwnerId || undefined,
+          forbiddenClientPathOverride: forbiddenPathOverride || undefined,
         });
         return res.status(201).json({ ok: true, file });
       } catch (err: any) {
@@ -985,9 +1179,47 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
             code: err.code,
           });
         }
+        if (err instanceof StoragePayloadTooLargeError) {
+          return res.status(err.statusCode).json({
+            error: err.message,
+            code: err.code,
+            maxUploadBytes: err.maxUploadBytes,
+            deploymentTarget: err.deploymentTarget,
+          });
+        }
+        if (err instanceof StorageConcurrencyError) {
+          return res.status(err.statusCode).json({
+            error: err.message,
+            code: err.code,
+            maxConcurrentUploads: err.maxConcurrentUploads,
+          });
+        }
+        if (err instanceof StorageUploadTimeoutError) {
+          return res.status(err.statusCode).json({
+            error: err.message,
+            code: err.code,
+          });
+        }
+        if (err instanceof StorageUploadAbortedError) {
+          return res.status(err.statusCode).json({
+            error: err.message,
+            code: err.code,
+          });
+        }
         if (
           err instanceof Error &&
-          /Invalid file name|Unsupported MIME type|File size must be|Invalid owner UUID/i.test(
+          /File size exceeds|File size must be between/i.test(err.message)
+        ) {
+          return res.status(413).json({
+            error: err.message,
+            code: "storage/file-too-large",
+            maxUploadBytes: uploadRuntimeConfig.maxUploadBytes,
+            deploymentTarget: uploadRuntimeConfig.deploymentTarget,
+          });
+        }
+        if (
+          err instanceof Error &&
+          /Invalid file name|Unsupported MIME type|Invalid owner UUID|Invalid file upload payload/i.test(
             err.message
           )
         ) {
@@ -1022,7 +1254,7 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           typeof req.query?.projectId === "string" && req.query.projectId.trim().length > 0
             ? req.query.projectId.trim()
             : undefined;
-        const storage = createSupabaseStorageService(getSupabaseAdminClient());
+        const storage = getStorageService();
         const signed = await storage.createSignedDownloadUrl(
           session.userId,
           fileId,
@@ -1063,20 +1295,26 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           typeof req.query?.projectId === "string" && req.query.projectId.trim().length > 0
             ? req.query.projectId.trim()
             : undefined;
-        const storage = createSupabaseStorageService(getSupabaseAdminClient());
-        const deleted = await storage.deleteProjectFile(
+        const storage = getStorageService();
+        const deletion = await storage.deleteProjectFile(
           session.userId,
           fileId,
           session.isSuperAdmin,
           expectedProjectId
         );
-        if (!deleted) {
+        if (!deletion.found) {
           return res.status(404).json({
             error: "Fichier introuvable ou accès refusé.",
             code: "storage/not-found",
           });
         }
-        return res.json({ ok: true, deleted: true });
+        return res.json({
+          ok: true,
+          deleted: true,
+          state: deletion.state,
+          alreadyDeleted: deletion.alreadyDeleted,
+          attempts: deletion.attempts,
+        });
       } catch (err) {
         return sendClassifiedServerError(
           res,

@@ -38,6 +38,8 @@ export const MIG06_MIGRATION_FILES = [
   "supabase/migrations/20261128000100_mig06_supabase_complete_schema.sql",
   "supabase/migrations/20261128000200_mig06_supabase_rls_and_storage.sql",
   "supabase/migrations/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql",
+  "supabase/migrations/20261129000200_mig06_disable_direct_client_storage_upload.sql",
+  "supabase/migrations/20261129000300_mig06_storage_deletion_reconciliation.sql",
 ] as const;
 
 export const MIG02_SUPABASE_TABLES = [
@@ -214,6 +216,17 @@ export const projectFiles = pgTable("project_files", {
   drawingNumber: text("drawing_number"),
   linePid: text("line_pid"),
   fluidCode: text("fluid_code"),
+  storageBucket: text("storage_bucket"),
+  storagePath: text("storage_path"),
+  checksumSha256: text("checksum_sha256"),
+  deletionState: text("deletion_state").notNull().default("active"),
+  deletionRequestedAt: timestamp("deletion_requested_at", { withTimezone: true }),
+  deletionCompletedAt: timestamp("deletion_completed_at", { withTimezone: true }),
+  deletionAttempts: integer("deletion_attempts").notNull().default(0),
+  deletionLastError: text("deletion_last_error"),
+  deletionRequestedBy: uuid("deletion_requested_by").references(() => supabaseProfiles.id, {
+    onDelete: "set null",
+  }),
   status: text("status").notNull().default("draft"),
   dataJson: jsonb("data_json"),
   lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
