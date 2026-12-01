@@ -1848,7 +1848,8 @@ export class StorageDeletionPendingError extends Error {
   readonly statusCode = 503;
   readonly code:
     | "storage/deletion-pending-reconciliation"
-    | "storage/deletion-reconciliation-error";
+    | "storage/deletion-reconciliation-error"
+    | "storage/deletion-lease-rpc-unavailable";
   readonly fileId: string;
   readonly deletionState: "deletion_pending";
   readonly retryable = true;
@@ -1858,7 +1859,8 @@ export class StorageDeletionPendingError extends Error {
     message: string,
     code:
       | "storage/deletion-pending-reconciliation"
-      | "storage/deletion-reconciliation-error" = "storage/deletion-pending-reconciliation"
+      | "storage/deletion-reconciliation-error"
+      | "storage/deletion-lease-rpc-unavailable" = "storage/deletion-pending-reconciliation"
   ) {
     super(message);
     this.name = "StorageDeletionPendingError";
@@ -2341,93 +2343,45 @@ export async function reconcilePendingStorageDeletions(
   const nowDate = options?.now ?? new Date();
   const nowMs = nowDate.getTime();
   const cutoffIso = new Date(nowMs - minPendingAgeMs).toISOString();
-  const leaseExpiresIso = new Date(nowMs + leaseDurationMs).toISOString();
   const workerPrefix = generateFileDeletionLeaseToken(options?.workerId || "recon");
 
-  let pendingRows: Array<Record<string, any>> = [];
-  const hasRpc = typeof (adminClient as any).rpc === "function";
-  let claimedViaRpc = false;
+  if (typeof (adminClient as any)?.rpc !== "function") {
+    throw new StorageDeletionPendingError(
+      "batch_reconciliation",
+      "Mandatory PostgreSQL lease RPC claim_pending_project_file_deletion_batch is unavailable on Supabase client (fail-closed).",
+      "storage/deletion-lease-rpc-unavailable"
+    );
+  }
 
-  if (hasRpc) {
-    const rpcRes = await adminClient.rpc("claim_pending_project_file_deletion_batch", {
+  let rpcRes: { data?: any; error?: any };
+  try {
+    rpcRes = await adminClient.rpc("claim_pending_project_file_deletion_batch", {
       p_worker_token_prefix: workerPrefix,
       p_batch_size: batchSize,
       p_min_pending_age_ms: minPendingAgeMs,
       p_lease_duration_ms: leaseDurationMs,
     });
-    if (!rpcRes.error && Array.isArray(rpcRes.data)) {
-      pendingRows = rpcRes.data as Array<Record<string, any>>;
-      claimedViaRpc = true;
-    } else if (
-      rpcRes.error &&
-      !/claim_pending_project_file_deletion_batch|function .* does not exist/i.test(
-        String(rpcRes.error?.message ?? rpcRes.error)
-      )
-    ) {
-      throw new Error(
-        `Supabase RPC claim_pending_project_file_deletion_batch failed: ${sanitizeSupabaseAdminError(
-          rpcRes.error
-        )}`
-      );
-    }
+  } catch (rpcErr) {
+    throw new StorageDeletionPendingError(
+      "batch_reconciliation",
+      `Mandatory PostgreSQL lease RPC claim_pending_project_file_deletion_batch failed (fail-closed): ${sanitizeSupabaseAdminError(
+        rpcErr
+      )}`,
+      "storage/deletion-lease-rpc-unavailable"
+    );
   }
 
-  if (!claimedViaRpc) {
-    const { data: rows, error } = await adminClient
-      .from("project_files")
-      .select("*")
-      .eq("deletion_state", "deletion_pending")
-      .order("deletion_requested_at", { ascending: true })
-      .limit(batchSize);
-
-    if (error) {
-      throw new Error(
-        `Supabase project_files reconciliation scan failed: ${sanitizeSupabaseAdminError(error)}`
-      );
-    }
-
-    const candidates = (Array.isArray(rows) ? rows : []).filter((row: any) => {
-      if (row?.deletion_state !== "deletion_pending") return false;
-      if (minPendingAgeMs > 0) {
-        const reqAt = typeof row?.deletion_requested_at === "string" ? row.deletion_requested_at : "";
-        if (reqAt && reqAt > cutoffIso) return false;
-      }
-      const existingToken =
-        typeof row?.deletion_lease_token === "string" ? row.deletion_lease_token : "";
-      const existingExp =
-        typeof row?.deletion_lease_expires_at === "string"
-          ? Date.parse(row.deletion_lease_expires_at)
-          : NaN;
-      if (existingToken && Number.isFinite(existingExp) && existingExp > nowMs) {
-        return false;
-      }
-      return true;
-    });
-
-    for (const candidate of candidates) {
-      const fileId = String(candidate.id ?? "");
-      const nextAttempts = Number(candidate.deletion_attempts ?? 0) + 1;
-      const leaseToken = `${workerPrefix}:${fileId}:${nextAttempts}`.slice(0, 128);
-      const { data: updatedData, error: claimErr } = await adminClient
-        .from("project_files")
-        .update({
-          deletion_state: "deletion_pending",
-          deletion_attempts: nextAttempts,
-          deletion_lease_token: leaseToken,
-          deletion_lease_expires_at: leaseExpiresIso,
-        })
-        .eq("id", fileId);
-
-      if (!claimErr && updatedData !== null) {
-        pendingRows.push({
-          ...candidate,
-          deletion_attempts: nextAttempts,
-          deletion_lease_token: leaseToken,
-          deletion_lease_expires_at: leaseExpiresIso,
-        });
-      }
-    }
+  if (rpcRes?.error || !Array.isArray(rpcRes?.data)) {
+    throw new StorageDeletionPendingError(
+      "batch_reconciliation",
+      `Mandatory PostgreSQL lease RPC claim_pending_project_file_deletion_batch failed (fail-closed): ${sanitizeSupabaseAdminError(
+        rpcRes?.error || "invalid RPC payload"
+      )}`,
+      "storage/deletion-lease-rpc-unavailable"
+    );
   }
+
+  const pendingRows = rpcRes.data as Array<Record<string, any>>;
 
   let finalized = 0;
   let alreadyAbsent = 0;
@@ -2437,121 +2391,89 @@ export async function reconcilePendingStorageDeletions(
 
   const finalizeClaimedRow = async (
     fileId: string,
-    leaseToken: string,
-    attempts: number
+    leaseToken: string
   ): Promise<{ ok: boolean; conflict?: boolean; errorMsg?: string }> => {
-    if (hasRpc) {
-      const rpcFin = await adminClient.rpc("complete_project_file_deletion_lease", {
+    let rpcFin: { data?: any; error?: any };
+    try {
+      rpcFin = await adminClient.rpc("complete_project_file_deletion_lease", {
         p_file_id: fileId,
         p_lease_token: leaseToken,
       });
-      if (!rpcFin.error && rpcFin.data && typeof rpcFin.data === "object") {
-        const payload = rpcFin.data as Record<string, any>;
-        if (payload.ok === true) {
-          return { ok: true };
-        }
-        if (payload.outcome === "lease_conflict") {
-          return { ok: false, conflict: true, errorMsg: "Deletion lease token superseded" };
-        }
-        return { ok: false, errorMsg: String(payload.code ?? "Finalize RPC rejected") };
-      }
-      if (
-        rpcFin.error &&
-        !/complete_project_file_deletion_lease|function .* does not exist/i.test(
-          String(rpcFin.error?.message ?? rpcFin.error)
-        )
-      ) {
-        return { ok: false, errorMsg: sanitizeSupabaseAdminError(rpcFin.error) };
-      }
+    } catch (rpcErr) {
+      return {
+        ok: false,
+        errorMsg: `Mandatory RPC complete_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+          rpcErr
+        )}`,
+      };
     }
 
-    const { data: checkRow } = await adminClient
-      .from("project_files")
-      .select("*")
-      .eq("id", fileId)
-      .maybeSingle();
-    if (checkRow && checkRow.deletion_state === "deleted") {
+    if (rpcFin?.error || !rpcFin?.data || typeof rpcFin.data !== "object") {
+      return {
+        ok: false,
+        errorMsg: `Mandatory RPC complete_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+          rpcFin?.error || "invalid RPC payload"
+        )}`,
+      };
+    }
+
+    const payload = rpcFin.data as Record<string, any>;
+    if (payload.ok === true) {
       return { ok: true };
     }
-    if (
-      checkRow &&
-      typeof checkRow.deletion_lease_token === "string" &&
-      checkRow.deletion_lease_token.length > 0 &&
-      checkRow.deletion_lease_token !== leaseToken
-    ) {
+    if (payload.outcome === "lease_conflict") {
       return { ok: false, conflict: true, errorMsg: "Deletion lease token superseded" };
     }
-
-    const { error: finErr } = await adminClient
-      .from("project_files")
-      .update({
-        deletion_state: "deleted",
-        deletion_completed_at: new Date().toISOString(),
-        deletion_attempts: attempts,
-        deletion_last_error: null,
-        deletion_lease_token: null,
-        deletion_lease_expires_at: null,
-      })
-      .eq("id", fileId);
-
-    if (finErr) {
-      return { ok: false, errorMsg: sanitizeSupabaseAdminError(finErr) };
-    }
-    return { ok: true };
+    return { ok: false, errorMsg: String(payload.code ?? "Finalize RPC rejected") };
   };
 
   const failClaimedRow = async (
     fileId: string,
     leaseToken: string,
-    attempts: number,
     formattedError: string
-  ): Promise<void> => {
-    if (hasRpc) {
-      const rpcFail = await adminClient.rpc("fail_project_file_deletion_lease", {
+  ): Promise<{ ok: boolean; errorMsg?: string }> => {
+    let rpcFail: { data?: any; error?: any };
+    try {
+      rpcFail = await adminClient.rpc("fail_project_file_deletion_lease", {
         p_file_id: fileId,
         p_lease_token: leaseToken,
         p_error_message: formattedError,
       });
-      if (!rpcFail.error && rpcFail.data) {
-        return;
-      }
+    } catch (rpcErr) {
+      return {
+        ok: false,
+        errorMsg: `Mandatory RPC fail_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+          rpcErr
+        )}`,
+      };
     }
 
-    const { data: checkRow } = await adminClient
-      .from("project_files")
-      .select("*")
-      .eq("id", fileId)
-      .maybeSingle();
-    if (!checkRow || checkRow.deletion_state === "deleted") {
-      return;
-    }
-    if (
-      typeof checkRow.deletion_lease_token === "string" &&
-      checkRow.deletion_lease_token.length > 0 &&
-      checkRow.deletion_lease_token !== leaseToken
-    ) {
-      return;
+    if (rpcFail?.error || !rpcFail?.data || typeof rpcFail.data !== "object") {
+      return {
+        ok: false,
+        errorMsg: `Mandatory RPC fail_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+          rpcFail?.error || "invalid RPC payload"
+        )}`,
+      };
     }
 
-    await adminClient
-      .from("project_files")
-      .update({
-        deletion_state: "deletion_pending",
-        deletion_attempts: attempts,
-        deletion_last_error: formattedError.slice(0, 500),
-        deletion_lease_token: null,
-        deletion_lease_expires_at: null,
-      })
-      .eq("id", fileId);
+    return { ok: true };
   };
 
   for (const row of pendingRows) {
     const fileId = String(row.id ?? "");
-    const attempts = Number(row.deletion_attempts ?? 1);
     const leaseToken =
-      typeof row.deletion_lease_token === "string" && row.deletion_lease_token.length > 0
-        ? row.deletion_lease_token
-        : `${workerPrefix}:${fileId}:${attempts}`.slice(0, 128);
+      typeof row.deletion_lease_token === "string" ? row.deletion_lease_token.trim() : "";
+
+    if (!fileId || !leaseToken) {
+      stillPending += 1;
+      errors.push({
+        fileId: fileId || "unknown_file",
+        reason: "Missing atomic lease token from claim_pending_project_file_deletion_batch (fail-closed).",
+      });
+      continue;
+    }
+
     const hasStoragePath = typeof row.storage_path === "string" && row.storage_path.length > 0;
 
     try {
@@ -2583,7 +2505,7 @@ export async function reconcilePendingStorageDeletions(
       }
 
       if (outcome === "deleted" || outcome === "already_absent") {
-        const finResult = await finalizeClaimedRow(fileId, leaseToken, attempts);
+        const finResult = await finalizeClaimedRow(fileId, leaseToken);
         if (!finResult.ok) {
           if (finResult.conflict) {
             leaseConflicts += 1;
@@ -2604,13 +2526,18 @@ export async function reconcilePendingStorageDeletions(
         stillPending += 1;
         const errSummary = sanitizeSupabaseAdminError(rawErr).slice(0, 480);
         const formattedErr = `[${outcome}] ${errSummary}`.slice(0, 500);
-        await failClaimedRow(fileId, leaseToken, attempts, formattedErr);
-        errors.push({ fileId, reason: `[${outcome}] ${errSummary}` });
+        const failRes = await failClaimedRow(fileId, leaseToken, formattedErr);
+        errors.push({
+          fileId,
+          reason: failRes.ok
+            ? `[${outcome}] ${errSummary}`
+            : `[${outcome}] ${errSummary} (fail RPC error: ${failRes.errorMsg || "unknown"})`,
+        });
       }
     } catch (err) {
       stillPending += 1;
       const errSummary = sanitizeSupabaseAdminError(err).slice(0, 480);
-      await failClaimedRow(fileId, leaseToken, attempts, `[exception] ${errSummary}`).catch(() => {});
+      await failClaimedRow(fileId, leaseToken, `[exception] ${errSummary}`).catch(() => {});
       errors.push({ fileId, reason: errSummary });
     }
   }
@@ -3215,214 +3142,125 @@ export function createSupabaseStorageService(
         deletionOptions.leaseToken.trim().length >= 8
           ? deletionOptions.leaseToken.trim().slice(0, 128)
           : generateFileDeletionLeaseToken("del");
-      const hasRpc = typeof (adminClient as any).rpc === "function";
-
       const acquireDeletionLease = async (): Promise<{
         outcome: "not_found" | "already_deleted" | "in_progress" | "acquired";
         attempts: number;
         record: Record<string, any> | null;
       }> => {
-        if (hasRpc) {
-          const rpcRes = await adminClient.rpc("acquire_project_file_deletion_lease", {
+        if (typeof (adminClient as any)?.rpc !== "function") {
+          throw new StorageDeletionPendingError(
+            fileId,
+            "Mandatory PostgreSQL lease RPC acquire_project_file_deletion_lease is unavailable on Supabase client (fail-closed).",
+            "storage/deletion-lease-rpc-unavailable"
+          );
+        }
+
+        let rpcRes: { data?: any; error?: any };
+        try {
+          rpcRes = await adminClient.rpc("acquire_project_file_deletion_lease", {
             p_file_id: fileId,
             p_actor_user_id: userId,
             p_lease_token: leaseToken,
             p_lease_duration_ms: leaseDurationMs,
           });
-          if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === "object") {
-            const payload = rpcRes.data as Record<string, any>;
-            const outcome = payload.outcome as
-              | "not_found"
-              | "already_deleted"
-              | "in_progress"
-              | "acquired";
-            return {
-              outcome,
-              attempts: Number(payload.attempts ?? payload.record?.deletion_attempts ?? 0),
-              record: (payload.record as Record<string, any>) ?? null,
-            };
-          }
-          if (
-            rpcRes.error &&
-            !/acquire_project_file_deletion_lease|function .* does not exist/i.test(
-              String(rpcRes.error?.message ?? rpcRes.error)
-            )
-          ) {
-            throw new Error(
-              `Supabase RPC acquire_project_file_deletion_lease failed: ${sanitizeSupabaseAdminError(
-                rpcRes.error
-              )}`
-            );
-          }
-        }
-
-        // Fallback atomique simulé pour les mocks unitaires qui n'implémentent pas adminClient.rpc
-        const { data: freshRow, error: freshErr } = await adminClient
-          .from("project_files")
-          .select("*")
-          .eq("id", fileId)
-          .maybeSingle();
-
-        if (freshErr) {
-          throw new Error(
-            `Supabase project_files lookup failed: ${sanitizeSupabaseAdminError(freshErr)}`
+        } catch (rpcErr) {
+          throw new StorageDeletionPendingError(
+            fileId,
+            `Mandatory PostgreSQL lease RPC acquire_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+              rpcErr
+            )}`,
+            "storage/deletion-lease-rpc-unavailable"
           );
         }
-        if (!freshRow) {
-          return {
-            outcome: "already_deleted",
-            attempts: Number(data.deletion_attempts ?? 0),
-            record: null,
-          };
-        }
-        if (freshRow.deletion_state === "deleted") {
-          return {
-            outcome: "already_deleted",
-            attempts: Number(freshRow.deletion_attempts ?? 0),
-            record: freshRow,
-          };
+
+        if (rpcRes?.error || !rpcRes?.data || typeof rpcRes.data !== "object") {
+          throw new StorageDeletionPendingError(
+            fileId,
+            `Mandatory PostgreSQL lease RPC acquire_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+              rpcRes?.error || "invalid RPC payload"
+            )}`,
+            "storage/deletion-lease-rpc-unavailable"
+          );
         }
 
-        const nowMs = Date.now();
-        const existingToken =
-          typeof freshRow.deletion_lease_token === "string" ? freshRow.deletion_lease_token : "";
-        const existingExpiresMs =
-          typeof freshRow.deletion_lease_expires_at === "string"
-            ? Date.parse(freshRow.deletion_lease_expires_at)
-            : NaN;
+        const payload = rpcRes.data as Record<string, any>;
+        const outcome = payload.outcome as
+          | "not_found"
+          | "already_deleted"
+          | "in_progress"
+          | "acquired";
 
         if (
-          freshRow.deletion_state === "deletion_pending" &&
-          existingToken.length > 0 &&
-          Number.isFinite(existingExpiresMs) &&
-          existingExpiresMs > nowMs
+          outcome !== "not_found" &&
+          outcome !== "already_deleted" &&
+          outcome !== "in_progress" &&
+          outcome !== "acquired"
         ) {
-          return {
-            outcome: "in_progress",
-            attempts: Number(freshRow.deletion_attempts ?? 1),
-            record: freshRow,
-          };
-        }
-
-        const nextAttempts = Number(freshRow.deletion_attempts ?? 0) + 1;
-        const requestedAt = freshRow.deletion_requested_at || new Date(nowMs).toISOString();
-        const leaseExpiresIso = new Date(nowMs + leaseDurationMs).toISOString();
-
-        const { error: pendingErr } = await adminClient
-          .from("project_files")
-          .update({
-            deletion_state: "deletion_pending",
-            deletion_requested_at: requestedAt,
-            deletion_requested_by: freshRow.deletion_requested_by || userId,
-            deletion_attempts: nextAttempts,
-            deletion_lease_token: leaseToken,
-            deletion_lease_expires_at: leaseExpiresIso,
-          })
-          .eq("id", fileId);
-
-        if (pendingErr) {
-          throw new Error(
-            `Supabase project_files transition to deletion_pending failed: ${sanitizeSupabaseAdminError(
-              pendingErr
-            )}`
+          throw new StorageDeletionPendingError(
+            fileId,
+            `Mandatory PostgreSQL lease RPC acquire_project_file_deletion_lease returned invalid outcome (fail-closed): ${String(
+              payload.outcome ?? "unknown"
+            )}`,
+            "storage/deletion-lease-rpc-unavailable"
           );
         }
 
         return {
-          outcome: "acquired",
-          attempts: nextAttempts,
-          record: {
-            ...freshRow,
-            deletion_state: "deletion_pending",
-            deletion_requested_at: requestedAt,
-            deletion_attempts: nextAttempts,
-            deletion_lease_token: leaseToken,
-            deletion_lease_expires_at: leaseExpiresIso,
-          },
+          outcome,
+          attempts: Number(payload.attempts ?? payload.record?.deletion_attempts ?? 0),
+          record: (payload.record as Record<string, any>) ?? null,
         };
       };
 
-      const completeDeletionLease = async (
-        expectedAttempts: number
-      ): Promise<{ ok: boolean; outcome: string; errorMsg?: string }> => {
-        if (hasRpc) {
-          const rpcRes = await adminClient.rpc("complete_project_file_deletion_lease", {
+      const completeDeletionLease = async (): Promise<{
+        ok: boolean;
+        outcome: string;
+        errorMsg?: string;
+      }> => {
+        if (typeof (adminClient as any)?.rpc !== "function") {
+          return {
+            ok: false,
+            outcome: "rpc_unavailable",
+            errorMsg:
+              "Mandatory PostgreSQL lease RPC complete_project_file_deletion_lease is unavailable (fail-closed).",
+          };
+        }
+
+        let rpcRes: { data?: any; error?: any };
+        try {
+          rpcRes = await adminClient.rpc("complete_project_file_deletion_lease", {
             p_file_id: fileId,
             p_lease_token: leaseToken,
           });
-          if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === "object") {
-            const payload = rpcRes.data as Record<string, any>;
-            if (payload.ok === true) {
-              return { ok: true, outcome: String(payload.outcome ?? "completed") };
-            }
-            return {
-              ok: false,
-              outcome: String(payload.outcome ?? "lease_conflict"),
-              errorMsg: String(payload.code ?? "Deletion lease conflict during completion"),
-            };
-          }
-          if (
-            rpcRes.error &&
-            !/complete_project_file_deletion_lease|function .* does not exist/i.test(
-              String(rpcRes.error?.message ?? rpcRes.error)
-            )
-          ) {
-            return {
-              ok: false,
-              outcome: "db_error",
-              errorMsg: sanitizeSupabaseAdminError(rpcRes.error),
-            };
-          }
-        }
-
-        const { data: currentRow, error: curErr } = await adminClient
-          .from("project_files")
-          .select("*")
-          .eq("id", fileId)
-          .maybeSingle();
-
-        if (curErr) {
+        } catch (rpcErr) {
           return {
             ok: false,
             outcome: "db_error",
-            errorMsg: sanitizeSupabaseAdminError(curErr),
-          };
-        }
-        if (!currentRow || currentRow.deletion_state === "deleted") {
-          return { ok: true, outcome: "already_deleted" };
-        }
-        if (
-          typeof currentRow.deletion_lease_token === "string" &&
-          currentRow.deletion_lease_token.length > 0 &&
-          currentRow.deletion_lease_token !== leaseToken
-        ) {
-          return {
-            ok: false,
-            outcome: "lease_conflict",
-            errorMsg: "DELETION_LEASE_CONFLICT",
+            errorMsg: `Mandatory PostgreSQL lease RPC complete_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+              rpcErr
+            )}`,
           };
         }
 
-        const { error: finalizeErr } = await adminClient
-          .from("project_files")
-          .update({
-            deletion_state: "deleted",
-            deletion_completed_at: new Date().toISOString(),
-            deletion_attempts: expectedAttempts,
-            deletion_last_error: null,
-            deletion_lease_token: null,
-            deletion_lease_expires_at: null,
-          })
-          .eq("id", fileId);
-
-        if (finalizeErr) {
+        if (rpcRes?.error || !rpcRes?.data || typeof rpcRes.data !== "object") {
           return {
             ok: false,
             outcome: "db_error",
-            errorMsg: sanitizeSupabaseAdminError(finalizeErr),
+            errorMsg: `Mandatory PostgreSQL lease RPC complete_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+              rpcRes?.error || "invalid RPC payload"
+            )}`,
           };
         }
-        return { ok: true, outcome: "completed" };
+
+        const payload = rpcRes.data as Record<string, any>;
+        if (payload.ok === true) {
+          return { ok: true, outcome: String(payload.outcome ?? "completed") };
+        }
+        return {
+          ok: false,
+          outcome: String(payload.outcome ?? "lease_conflict"),
+          errorMsg: String(payload.code ?? "Deletion lease conflict during completion"),
+        };
       };
 
       const failDeletionLease = async (
@@ -3434,105 +3272,68 @@ export function createSupabaseStorageService(
         attempts?: number;
         errorMsg?: string;
       }> => {
-        if (hasRpc) {
-          const rpcRes = await adminClient.rpc("fail_project_file_deletion_lease", {
+        if (typeof (adminClient as any)?.rpc !== "function") {
+          return {
+            ok: false,
+            outcome: "db_error",
+            errorMsg:
+              "Mandatory PostgreSQL lease RPC fail_project_file_deletion_lease is unavailable (fail-closed).",
+          };
+        }
+
+        let rpcRes: { data?: any; error?: any };
+        try {
+          rpcRes = await adminClient.rpc("fail_project_file_deletion_lease", {
             p_file_id: fileId,
             p_lease_token: leaseToken,
             p_error_message: formattedError,
           });
-          if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === "object") {
-            const payload = rpcRes.data as Record<string, any>;
-            if (payload.outcome === "already_deleted") {
-              return {
-                ok: false,
-                outcome: "already_deleted",
-                attempts: Number(payload.attempts ?? expectedAttempts),
-              };
-            }
-            if (payload.outcome === "lease_conflict") {
-              return {
-                ok: false,
-                outcome: "lease_conflict",
-                attempts: Number(payload.attempts ?? expectedAttempts),
-              };
-            }
-            if (payload.ok === true) {
-              return {
-                ok: true,
-                outcome: "recorded_pending",
-                attempts: Number(payload.attempts ?? expectedAttempts),
-              };
-            }
-          }
-          if (
-            rpcRes.error &&
-            !/fail_project_file_deletion_lease|function .* does not exist/i.test(
-              String(rpcRes.error?.message ?? rpcRes.error)
-            )
-          ) {
-            return {
-              ok: false,
-              outcome: "db_error",
-              errorMsg: sanitizeSupabaseAdminError(rpcRes.error),
-            };
-          }
-        }
-
-        const { data: currentRow, error: curErr } = await adminClient
-          .from("project_files")
-          .select("*")
-          .eq("id", fileId)
-          .maybeSingle();
-
-        if (curErr) {
+        } catch (rpcErr) {
           return {
             ok: false,
             outcome: "db_error",
-            errorMsg: sanitizeSupabaseAdminError(curErr),
+            errorMsg: `Mandatory PostgreSQL lease RPC fail_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+              rpcErr
+            )}`,
           };
         }
-        // Protection absolue contre toute régression d'un état terminal `deleted`
-        if (!currentRow || currentRow.deletion_state === "deleted") {
+
+        if (rpcRes?.error || !rpcRes?.data || typeof rpcRes.data !== "object") {
+          return {
+            ok: false,
+            outcome: "db_error",
+            errorMsg: `Mandatory PostgreSQL lease RPC fail_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
+              rpcRes?.error || "invalid RPC payload"
+            )}`,
+          };
+        }
+
+        const payload = rpcRes.data as Record<string, any>;
+        if (payload.outcome === "already_deleted") {
           return {
             ok: false,
             outcome: "already_deleted",
-            attempts: Number(currentRow?.deletion_attempts ?? expectedAttempts),
+            attempts: Number(payload.attempts ?? expectedAttempts),
           };
         }
-        if (
-          typeof currentRow.deletion_lease_token === "string" &&
-          currentRow.deletion_lease_token.length > 0 &&
-          currentRow.deletion_lease_token !== leaseToken
-        ) {
+        if (payload.outcome === "lease_conflict") {
           return {
             ok: false,
             outcome: "lease_conflict",
-            attempts: Number(currentRow.deletion_attempts ?? expectedAttempts),
+            attempts: Number(payload.attempts ?? expectedAttempts),
           };
         }
-
-        const { error: recordErr } = await adminClient
-          .from("project_files")
-          .update({
-            deletion_state: "deletion_pending",
-            deletion_attempts: expectedAttempts,
-            deletion_last_error: formattedError.slice(0, 500),
-            deletion_lease_token: null,
-            deletion_lease_expires_at: null,
-          })
-          .eq("id", fileId);
-
-        if (recordErr) {
+        if (payload.ok === true) {
           return {
-            ok: false,
-            outcome: "db_error",
-            errorMsg: sanitizeSupabaseAdminError(recordErr),
+            ok: true,
+            outcome: "recorded_pending",
+            attempts: Number(payload.attempts ?? expectedAttempts),
           };
         }
         return {
-          ok: true,
-          outcome: "recorded_pending",
-          attempts: expectedAttempts,
+          ok: false,
+          outcome: "db_error",
+          errorMsg: String(payload.code ?? "fail_project_file_deletion_lease rejected"),
         };
       };
 
@@ -3618,7 +3419,7 @@ export function createSupabaseStorageService(
           storageOutcome === "already_absent" ||
           storageOutcome === "no_storage_object"
         ) {
-          const completion = await completeDeletionLease(nextAttempts);
+          const completion = await completeDeletionLease();
 
           if (!completion.ok) {
             // Si le bail a expiré pendant l'appel Storage et qu'un second worker a déjà finalisé la suppression,

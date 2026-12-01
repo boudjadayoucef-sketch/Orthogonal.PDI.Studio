@@ -60,6 +60,7 @@ import {
   EXPECTED_17_TABLES_RLS_SPEC,
   STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL,
   buildAlignment10ComprehensiveDiagnosticSql,
+  buildStorageObjectsDetailedPrivilegesDiagnosticSql,
   buildStrictReadOnlySecurityDiagnosticSql,
 } from "../../server/supabaseRlsDiagnosticsSpec";
 import {
@@ -665,6 +666,160 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
             },
             error: null,
           };
+        }
+        if (fnName === "acquire_project_file_deletion_lease") {
+          const fileId = String(args.p_file_id ?? "");
+          const actorUserId = String(args.p_actor_user_id ?? "");
+          const leaseToken = String(args.p_lease_token ?? "");
+          const leaseDurationMs = Number(args.p_lease_duration_ms ?? 60_000);
+          const cur = projectFilesTable.get(fileId);
+          if (!cur) {
+            return { data: { ok: true, outcome: "not_found", attempts: 0, record: null }, error: null };
+          }
+          if (cur.deletion_state === "deleted") {
+            return {
+              data: {
+                ok: true,
+                outcome: "already_deleted",
+                attempts: Number(cur.deletion_attempts ?? 0),
+                record: cur,
+              },
+              error: null,
+            };
+          }
+          const nowMs = Date.now();
+          const existingExp =
+            typeof cur.deletion_lease_expires_at === "string"
+              ? Date.parse(cur.deletion_lease_expires_at)
+              : NaN;
+          if (
+            cur.deletion_state === "deletion_pending" &&
+            typeof cur.deletion_lease_token === "string" &&
+            cur.deletion_lease_token.length > 0 &&
+            cur.deletion_lease_token !== leaseToken &&
+            Number.isFinite(existingExp) &&
+            existingExp > nowMs
+          ) {
+            return {
+              data: {
+                ok: true,
+                outcome: "in_progress",
+                attempts: Number(cur.deletion_attempts ?? 1),
+                record: cur,
+              },
+              error: null,
+            };
+          }
+          const nextAttempts = Number(cur.deletion_attempts ?? 0) + 1;
+          const updated = {
+            ...cur,
+            deletion_state: "deletion_pending",
+            deletion_requested_at: cur.deletion_requested_at || new Date(nowMs).toISOString(),
+            deletion_requested_by: cur.deletion_requested_by || actorUserId,
+            deletion_attempts: nextAttempts,
+            deletion_lease_token: leaseToken,
+            deletion_lease_expires_at: new Date(nowMs + leaseDurationMs).toISOString(),
+          };
+          projectFilesTable.set(fileId, updated);
+          return {
+            data: {
+              ok: true,
+              outcome: "acquired",
+              attempts: nextAttempts,
+              record: updated,
+            },
+            error: null,
+          };
+        }
+        if (fnName === "complete_project_file_deletion_lease") {
+          const fileId = String(args.p_file_id ?? "");
+          const leaseToken = String(args.p_lease_token ?? "");
+          const cur = projectFilesTable.get(fileId);
+          if (!cur || cur.deletion_state === "deleted") {
+            return { data: { ok: true, outcome: "already_deleted" }, error: null };
+          }
+          if (cur.deletion_state !== "deletion_pending" || cur.deletion_lease_token !== leaseToken) {
+            return {
+              data: { ok: false, outcome: "lease_conflict", code: "DELETION_LEASE_CONFLICT" },
+              error: null,
+            };
+          }
+          const updated = {
+            ...cur,
+            deletion_state: "deleted",
+            deletion_completed_at: new Date().toISOString(),
+            deletion_last_error: null,
+            deletion_lease_token: null,
+            deletion_lease_expires_at: null,
+          };
+          projectFilesTable.set(fileId, updated);
+          return { data: { ok: true, outcome: "completed", record: updated }, error: null };
+        }
+        if (fnName === "fail_project_file_deletion_lease") {
+          const fileId = String(args.p_file_id ?? "");
+          const leaseToken = String(args.p_lease_token ?? "");
+          const errorMessage = String(args.p_error_message ?? "");
+          const cur = projectFilesTable.get(fileId);
+          if (!cur || cur.deletion_state === "deleted") {
+            return { data: { ok: false, outcome: "already_deleted" }, error: null };
+          }
+          if (cur.deletion_state !== "deletion_pending" || cur.deletion_lease_token !== leaseToken) {
+            return {
+              data: { ok: false, outcome: "lease_conflict", code: "DELETION_LEASE_CONFLICT" },
+              error: null,
+            };
+          }
+          const updated = {
+            ...cur,
+            deletion_state: "deletion_pending",
+            deletion_last_error: errorMessage.slice(0, 500),
+            deletion_lease_token: null,
+            deletion_lease_expires_at: null,
+          };
+          projectFilesTable.set(fileId, updated);
+          return {
+            data: {
+              ok: true,
+              outcome: "recorded_pending",
+              attempts: Number(updated.deletion_attempts ?? 1),
+            },
+            error: null,
+          };
+        }
+        if (fnName === "claim_pending_project_file_deletion_batch") {
+          const workerPrefix = String(args.p_worker_token_prefix ?? "recon");
+          const batchSize = Number(args.p_batch_size ?? 50);
+          const minPendingAgeMs = Number(args.p_min_pending_age_ms ?? 0);
+          const leaseDurationMs = Number(args.p_lease_duration_ms ?? 60_000);
+          const nowMs = Date.now();
+          const cutoffIso = new Date(nowMs - minPendingAgeMs).toISOString();
+          const leaseExpiresIso = new Date(nowMs + leaseDurationMs).toISOString();
+          const claimed: any[] = [];
+          for (const cur of projectFilesTable.values()) {
+            if (claimed.length >= batchSize) break;
+            if (cur.deletion_state !== "deletion_pending") continue;
+            if (minPendingAgeMs > 0 && cur.deletion_requested_at && cur.deletion_requested_at > cutoffIso) {
+              continue;
+            }
+            const expMs =
+              typeof cur.deletion_lease_expires_at === "string"
+                ? Date.parse(cur.deletion_lease_expires_at)
+                : NaN;
+            if (cur.deletion_lease_token && Number.isFinite(expMs) && expMs > nowMs) {
+              continue;
+            }
+            const nextAttempts = Number(cur.deletion_attempts ?? 0) + 1;
+            const leaseToken = `${workerPrefix}:${cur.id}:${nextAttempts}`.slice(0, 128);
+            const updated = {
+              ...cur,
+              deletion_attempts: nextAttempts,
+              deletion_lease_token: leaseToken,
+              deletion_lease_expires_at: leaseExpiresIso,
+            };
+            projectFilesTable.set(cur.id, updated);
+            claimed.push(updated);
+          }
+          return { data: claimed, error: null };
         }
         return { data: null, error: new Error(`Unknown RPC ${fnName}`) };
       },
@@ -3770,6 +3925,175 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       let failUpdatePredicate: ((patch: Record<string, any>) => Error | null) | null = null;
 
       const adminClient = {
+        async rpc(fnName: string, args: Record<string, any>) {
+          if (fnName === "acquire_project_file_deletion_lease") {
+            const fileId = String(args.p_file_id ?? "");
+            const actorUserId = String(args.p_actor_user_id ?? "");
+            const leaseToken = String(args.p_lease_token ?? "");
+            const leaseDurationMs = Number(args.p_lease_duration_ms ?? 60_000);
+            const cur = files.get(fileId);
+            if (!cur) {
+              return { data: { ok: true, outcome: "not_found", attempts: 0, record: null }, error: null };
+            }
+            if (cur.deletion_state === "deleted") {
+              return {
+                data: {
+                  ok: true,
+                  outcome: "already_deleted",
+                  attempts: Number(cur.deletion_attempts ?? 0),
+                  record: cur,
+                },
+                error: null,
+              };
+            }
+            const nowMs = Date.now();
+            const existingExp =
+              typeof cur.deletion_lease_expires_at === "string"
+                ? Date.parse(cur.deletion_lease_expires_at)
+                : NaN;
+            if (
+              cur.deletion_state === "deletion_pending" &&
+              typeof cur.deletion_lease_token === "string" &&
+              cur.deletion_lease_token.length > 0 &&
+              cur.deletion_lease_token !== leaseToken &&
+              Number.isFinite(existingExp) &&
+              existingExp > nowMs
+            ) {
+              return {
+                data: {
+                  ok: true,
+                  outcome: "in_progress",
+                  attempts: Number(cur.deletion_attempts ?? 1),
+                  record: cur,
+                },
+                error: null,
+              };
+            }
+            const nextAttempts = Number(cur.deletion_attempts ?? 0) + 1;
+            const patch = {
+              deletion_state: "deletion_pending",
+              deletion_requested_at: cur.deletion_requested_at || new Date(nowMs).toISOString(),
+              deletion_requested_by: cur.deletion_requested_by || actorUserId,
+              deletion_attempts: nextAttempts,
+              deletion_lease_token: leaseToken,
+              deletion_lease_expires_at: new Date(nowMs + leaseDurationMs).toISOString(),
+            };
+            if (failUpdatePredicate) {
+              const err = failUpdatePredicate(patch);
+              if (err) return { data: null, error: err };
+            }
+            const next = { ...cur, ...patch };
+            files.set(fileId, next);
+            return {
+              data: {
+                ok: true,
+                outcome: "acquired",
+                attempts: nextAttempts,
+                record: next,
+              },
+              error: null,
+            };
+          }
+          if (fnName === "complete_project_file_deletion_lease") {
+            const fileId = String(args.p_file_id ?? "");
+            const leaseToken = String(args.p_lease_token ?? "");
+            const cur = files.get(fileId);
+            if (!cur || cur.deletion_state === "deleted") {
+              return { data: { ok: true, outcome: "already_deleted" }, error: null };
+            }
+            if (cur.deletion_state !== "deletion_pending" || cur.deletion_lease_token !== leaseToken) {
+              return {
+                data: { ok: false, outcome: "lease_conflict", code: "DELETION_LEASE_CONFLICT" },
+                error: null,
+              };
+            }
+            const patch = {
+              deletion_state: "deleted",
+              deletion_completed_at: new Date().toISOString(),
+              deletion_last_error: null,
+              deletion_lease_token: null,
+              deletion_lease_expires_at: null,
+            };
+            if (failUpdatePredicate) {
+              const err = failUpdatePredicate(patch);
+              if (err) return { data: null, error: err };
+            }
+            const next = { ...cur, ...patch };
+            files.set(fileId, next);
+            return { data: { ok: true, outcome: "completed", record: next }, error: null };
+          }
+          if (fnName === "fail_project_file_deletion_lease") {
+            const fileId = String(args.p_file_id ?? "");
+            const leaseToken = String(args.p_lease_token ?? "");
+            const errorMessage = String(args.p_error_message ?? "");
+            const cur = files.get(fileId);
+            if (!cur || cur.deletion_state === "deleted") {
+              return { data: { ok: false, outcome: "already_deleted" }, error: null };
+            }
+            if (cur.deletion_state !== "deletion_pending" || cur.deletion_lease_token !== leaseToken) {
+              return {
+                data: { ok: false, outcome: "lease_conflict", code: "DELETION_LEASE_CONFLICT" },
+                error: null,
+              };
+            }
+            const patch = {
+              deletion_state: "deletion_pending",
+              deletion_last_error: errorMessage.slice(0, 500),
+              deletion_lease_token: null,
+              deletion_lease_expires_at: null,
+            };
+            if (failUpdatePredicate) {
+              const err = failUpdatePredicate(patch);
+              if (err) return { data: null, error: err };
+            }
+            const next = { ...cur, ...patch };
+            files.set(fileId, next);
+            return {
+              data: {
+                ok: true,
+                outcome: "recorded_pending",
+                attempts: Number(next.deletion_attempts ?? 1),
+              },
+              error: null,
+            };
+          }
+          if (fnName === "claim_pending_project_file_deletion_batch") {
+            const workerPrefix = String(args.p_worker_token_prefix ?? "recon");
+            const batchSize = Number(args.p_batch_size ?? 50);
+            const minPendingAgeMs = Number(args.p_min_pending_age_ms ?? 0);
+            const leaseDurationMs = Number(args.p_lease_duration_ms ?? 60_000);
+            const nowMs = Date.now();
+            const cutoffIso = new Date(nowMs - minPendingAgeMs).toISOString();
+            const leaseExpiresIso = new Date(nowMs + leaseDurationMs).toISOString();
+            const claimed: any[] = [];
+            for (const cur of files.values()) {
+              if (claimed.length >= batchSize) break;
+              if (cur.deletion_state !== "deletion_pending") continue;
+              if (minPendingAgeMs > 0 && cur.deletion_requested_at && cur.deletion_requested_at > cutoffIso) {
+                continue;
+              }
+              const expMs =
+                typeof cur.deletion_lease_expires_at === "string"
+                  ? Date.parse(cur.deletion_lease_expires_at)
+                  : NaN;
+              if (cur.deletion_lease_token && Number.isFinite(expMs) && expMs > nowMs) {
+                continue;
+              }
+              const nextAttempts = Number(cur.deletion_attempts ?? 0) + 1;
+              const leaseToken = `${workerPrefix}:${cur.id}:${nextAttempts}`.slice(0, 128);
+              const next = {
+                ...cur,
+                deletion_attempts: nextAttempts,
+                deletion_lease_token: leaseToken,
+                deletion_lease_expires_at: leaseExpiresIso,
+              };
+              files.set(cur.id, next);
+              claimed.push(next);
+            }
+            return { data: claimed, error: null };
+          }
+          return { data: null, error: new Error(`Unknown RPC ${fnName}`) };
+        },
         from(table: string) {
           if (table === "projects") {
             return {
@@ -5244,7 +5568,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
                   storage_path: pendingStoragePath,
                   deletion_state: "deletion_pending",
                   deletion_attempts: 2,
-                  deletion_lease_token: args.p_lease_token,
+                  deletion_lease_token: `${String(args.p_worker_token_prefix ?? "recon")}:${pendingRowId}:2`,
                 },
               ],
               error: null,
@@ -5418,6 +5742,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         expect(okRes.status).toBe(200);
         const okJson = await okRes.json();
         expect(okJson.ok).toBe(true);
+        expect(okJson.auditRecorded).toBe(true);
         expect(okJson.reconciliation).toEqual({
           scanned: 1,
           finalized: 1,
@@ -5446,7 +5771,659 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       }
     });
   });
+
+  // =========================================================================
+  // MIG-06-REMOTE-ALIGNMENT-11 — FAIL-CLOSED DES RPC DE SUPPRESSION,
+  // DIAGNOSTIC COMPLET DES PRIVILÈGES STORAGE (TRUNCATE/TRIGGER/REFERENCES)
+  // ET TRAÇABILITÉ EXPLICITE DE L'AUDIT DE RÉCONCILIATION
+  // =========================================================================
+  describe("MIG-06-REMOTE-ALIGNMENT-11 — Fail-Closed des RPC de suppression, Diagnostic complet des privilèges Storage et Audit de réconciliation", () => {
+    it("Sections 1 & 4 (P0) : fail-closed strict des 4 RPC obligatoires (RPC absente, 42883 ou 42501), zéro appel storage.remove() sans bail acquis, zéro fallback SELECT/UPDATE direct, concurrence inter-instances, expiration de bail, jeton périmé rejeté et absence de régression depuis deleted", async () => {
+      const fileId = "11111111-aaaa-4222-8333-444444444444";
+      const storagePath = `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_align11-file.pdf`;
+
+      const createFailClosedHarness = (rpcBehavior: {
+        omitRpcMethod?: boolean;
+        acquireError?: any;
+        completeError?: any;
+        failError?: any;
+        claimBatchError?: any;
+      }) => {
+        let directUpdateCalls = 0;
+        let storageRemoveCalls = 0;
+        const rows = new Map<string, any>([
+          [
+            fileId,
+            {
+              id: fileId,
+              project_id: PROJECT_A_UUID,
+              owner_id: USER_A_UUID,
+              file_kind: "storage_file",
+              name: "align11-file.pdf",
+              mime_type: "application/pdf",
+              size_bytes: 1024,
+              storage_bucket: PDI_STORAGE_BUCKET,
+              storage_path: storagePath,
+              status: "draft",
+              deletion_state: "active",
+              deletion_attempts: 0,
+              deletion_requested_at: null,
+              deletion_completed_at: null,
+              deletion_last_error: null,
+              deletion_requested_by: null,
+              deletion_lease_token: null,
+              deletion_lease_expires_at: null,
+            },
+          ],
+        ]);
+
+        const client: any = {
+          from(table: string) {
+            if (table === "projects") {
+              return {
+                select: () => ({
+                  eq: (_c: string, id: string) => ({
+                    maybeSingle: async () => ({
+                      data: id === PROJECT_A_UUID ? { id: PROJECT_A_UUID, owner_id: USER_A_UUID } : null,
+                      error: null,
+                    }),
+                  }),
+                }),
+              };
+            }
+            if (table === "project_files") {
+              return {
+                select: () => ({
+                  eq: (col: string, val: string) => ({
+                    maybeSingle: async () => ({
+                      data: col === "id" ? rows.get(val) ?? null : null,
+                      error: null,
+                    }),
+                    order: () => ({
+                      limit: async () => ({
+                        data: [...rows.values()],
+                        error: null,
+                      }),
+                    }),
+                  }),
+                }),
+                update: () => ({
+                  eq: async () => {
+                    directUpdateCalls += 1;
+                    throw new Error("FORBIDDEN_NON_ATOMIC_DIRECT_UPDATE_CALLED");
+                  },
+                }),
+              };
+            }
+            return { insert: async () => ({ data: null, error: null }) };
+          },
+          storage: {
+            from: () => ({
+              remove: async (paths: string[]) => {
+                storageRemoveCalls += 1;
+                return { data: paths, error: null };
+              },
+            }),
+          },
+        };
+
+        if (!rpcBehavior.omitRpcMethod) {
+          client.rpc = async (fnName: string, args: Record<string, any>) => {
+            if (fnName === "acquire_project_file_deletion_lease") {
+              if (rpcBehavior.acquireError) {
+                return { data: null, error: rpcBehavior.acquireError };
+              }
+              const cur = rows.get(String(args.p_file_id));
+              if (!cur) {
+                return { data: { ok: true, outcome: "not_found", attempts: 0, record: null }, error: null };
+              }
+              const next = {
+                ...cur,
+                deletion_state: "deletion_pending",
+                deletion_attempts: Number(cur.deletion_attempts ?? 0) + 1,
+                deletion_lease_token: String(args.p_lease_token),
+                deletion_lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+              };
+              rows.set(cur.id, next);
+              return {
+                data: {
+                  ok: true,
+                  outcome: "acquired",
+                  attempts: next.deletion_attempts,
+                  record: next,
+                },
+                error: null,
+              };
+            }
+            if (fnName === "complete_project_file_deletion_lease") {
+              if (rpcBehavior.completeError) {
+                return { data: null, error: rpcBehavior.completeError };
+              }
+              const cur = rows.get(String(args.p_file_id));
+              if (!cur || cur.deletion_lease_token !== args.p_lease_token) {
+                return {
+                  data: { ok: false, outcome: "lease_conflict", code: "DELETION_LEASE_CONFLICT" },
+                  error: null,
+                };
+              }
+              const next = {
+                ...cur,
+                deletion_state: "deleted",
+                deletion_lease_token: null,
+                deletion_lease_expires_at: null,
+              };
+              rows.set(cur.id, next);
+              return { data: { ok: true, outcome: "completed", record: next }, error: null };
+            }
+            if (fnName === "fail_project_file_deletion_lease") {
+              if (rpcBehavior.failError) {
+                return { data: null, error: rpcBehavior.failError };
+              }
+              const cur = rows.get(String(args.p_file_id));
+              if (!cur || cur.deletion_lease_token !== args.p_lease_token) {
+                return {
+                  data: { ok: false, outcome: "lease_conflict", code: "DELETION_LEASE_CONFLICT" },
+                  error: null,
+                };
+              }
+              const next = {
+                ...cur,
+                deletion_state: "deletion_pending",
+                deletion_last_error: String(args.p_error_message ?? ""),
+                deletion_lease_token: null,
+                deletion_lease_expires_at: null,
+              };
+              rows.set(cur.id, next);
+              return { data: { ok: true, outcome: "recorded_pending" }, error: null };
+            }
+            if (fnName === "claim_pending_project_file_deletion_batch") {
+              if (rpcBehavior.claimBatchError) {
+                return { data: null, error: rpcBehavior.claimBatchError };
+              }
+              return { data: [], error: null };
+            }
+            return { data: null, error: new Error(`Unknown RPC ${fnName}`) };
+          };
+        }
+
+        return {
+          client,
+          rows,
+          getDirectUpdateCalls: () => directUpdateCalls,
+          getStorageRemoveCalls: () => storageRemoveCalls,
+        };
+      };
+
+      // 1. RPC absente sur le client (`adminClient.rpc` absent) -> fail-closed 503, 0 storage.remove(), 0 project_files.update()
+      {
+        const h = createFailClosedHarness({ omitRpcMethod: true });
+        const svc = createSupabaseStorageService(h.client, { PDI_UPLOAD_TARGET: "development" });
+
+        await expect(
+          svc.deleteProjectFile(USER_A_UUID, fileId, false, PROJECT_A_UUID)
+        ).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-lease-rpc-unavailable",
+        });
+        expect(h.getStorageRemoveCalls()).toBe(0);
+        expect(h.getDirectUpdateCalls()).toBe(0);
+
+        await expect(reconcilePendingStorageDeletions(h.client)).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-lease-rpc-unavailable",
+        });
+        expect(h.getStorageRemoveCalls()).toBe(0);
+        expect(h.getDirectUpdateCalls()).toBe(0);
+      }
+
+      // 2. RPC absente en base PostgreSQL (`42883 function does not exist`) -> fail-closed 503, 0 storage.remove(), 0 fallback .update()
+      {
+        const h = createFailClosedHarness({
+          acquireError: {
+            code: "42883",
+            message:
+              "function public.acquire_project_file_deletion_lease(uuid, uuid, text, integer) does not exist",
+          },
+          claimBatchError: {
+            code: "42883",
+            message:
+              "function public.claim_pending_project_file_deletion_batch(text, integer, integer, integer) does not exist",
+          },
+        });
+        const svc = createSupabaseStorageService(h.client, { PDI_UPLOAD_TARGET: "development" });
+
+        await expect(
+          svc.deleteProjectFile(USER_A_UUID, fileId, false, PROJECT_A_UUID)
+        ).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-lease-rpc-unavailable",
+        });
+        expect(h.getStorageRemoveCalls()).toBe(0);
+        expect(h.getDirectUpdateCalls()).toBe(0);
+
+        await expect(reconcilePendingStorageDeletions(h.client)).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-lease-rpc-unavailable",
+        });
+        expect(h.getStorageRemoveCalls()).toBe(0);
+        expect(h.getDirectUpdateCalls()).toBe(0);
+      }
+
+      // 3. RPC inaccessible (`42501 permission denied for function`) -> fail-closed 503, 0 storage.remove(), 0 fallback .update()
+      {
+        const h = createFailClosedHarness({
+          acquireError: {
+            code: "42501",
+            message: "permission denied for function acquire_project_file_deletion_lease",
+          },
+          claimBatchError: {
+            code: "42501",
+            message: "permission denied for function claim_pending_project_file_deletion_batch",
+          },
+        });
+        const svc = createSupabaseStorageService(h.client, { PDI_UPLOAD_TARGET: "development" });
+
+        await expect(
+          svc.deleteProjectFile(USER_A_UUID, fileId, false, PROJECT_A_UUID)
+        ).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-lease-rpc-unavailable",
+        });
+        expect(h.getStorageRemoveCalls()).toBe(0);
+        expect(h.getDirectUpdateCalls()).toBe(0);
+
+        await expect(reconcilePendingStorageDeletions(h.client)).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-lease-rpc-unavailable",
+        });
+        expect(h.getStorageRemoveCalls()).toBe(0);
+        expect(h.getDirectUpdateCalls()).toBe(0);
+      }
+
+      // 4. RPC de finalisation (`complete_project_file_deletion_lease`) absente (42883) ou inaccessible (42501) :
+      //    après le bail acquis et l'appel Storage, la finalisation échoue de manière fermée (503) SANS fallback .update() !
+      {
+        const h = createFailClosedHarness({
+          completeError: {
+            code: "42883",
+            message: "function public.complete_project_file_deletion_lease(uuid, text) does not exist",
+          },
+          failError: {
+            code: "42883",
+            message: "function public.fail_project_file_deletion_lease(uuid, text, text) does not exist",
+          },
+        });
+        const svc = createSupabaseStorageService(h.client, { PDI_UPLOAD_TARGET: "development" });
+
+        await expect(
+          svc.deleteProjectFile(USER_A_UUID, fileId, false, PROJECT_A_UUID)
+        ).rejects.toMatchObject({
+          statusCode: 503,
+          code: "storage/deletion-reconciliation-error",
+        });
+        expect(h.getDirectUpdateCalls()).toBe(0);
+        expect(h.rows.get(fileId)?.deletion_state).toBe("deletion_pending");
+      }
+
+      // 5. Preuve statique sur le code de production `src/server/supabaseRepositories.ts` :
+      //    aucune mise à jour directe `.from("project_files").update(` n'existe dans tout le fichier !
+      const repoSource = fs.readFileSync(
+        path.join(ROOT_DIR, "src/server/supabaseRepositories.ts"),
+        "utf8"
+      );
+      expect(repoSource).not.toMatch(/\.from\(\s*["']project_files["']\s*\)\s*\.update\s*\(/);
+      expect(repoSource).not.toMatch(/Fallback atomique simulé/i);
+      expect(repoSource).not.toMatch(/function \.\* does not exist/i);
+    });
+
+    it("Section 2 & 4 (P1) : le diagnostic des privilèges Storage classe immédiatement TRUNCATE, TRIGGER ou REFERENCES accordé à PUBLIC, anon ou authenticated comme EXPOSED_UNSAFE (JAMAIS GRANTED_BUT_BLOCKED_BY_RLS) et retourne NOT_VERIFIABLE si le catalogue est inaccessible", async () => {
+      const db = new PGlite();
+      try {
+        await db.exec(`
+          CREATE ROLE anon NOLOGIN;
+          CREATE ROLE authenticated NOLOGIN;
+          CREATE ROLE service_role NOLOGIN BYPASSRLS;
+          CREATE ROLE supabase_storage_admin NOLOGIN;
+
+          CREATE SCHEMA IF NOT EXISTS auth;
+          CREATE TABLE IF NOT EXISTS auth.users (
+            id uuid PRIMARY KEY,
+            email text UNIQUE NOT NULL,
+            email_confirmed_at timestamptz
+          );
+          CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $fn$
+            SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+          $fn$;
+          CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $fn$
+            SELECT COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), 'anon');
+          $fn$;
+
+          GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+          GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+          GRANT SELECT ON auth.users TO anon, authenticated, service_role;
+
+          CREATE SCHEMA IF NOT EXISTS storage;
+          CREATE TABLE IF NOT EXISTS storage.buckets (
+            id text PRIMARY KEY,
+            name text NOT NULL,
+            public boolean NOT NULL DEFAULT false,
+            file_size_limit bigint,
+            allowed_mime_types text[]
+          );
+
+          CREATE TABLE IF NOT EXISTS storage.objects (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            bucket_id text NOT NULL REFERENCES storage.buckets(id) ON DELETE CASCADE,
+            name text NOT NULL,
+            owner uuid,
+            created_at timestamptz NOT NULL DEFAULT timezone('utc', now()),
+            updated_at timestamptz NOT NULL DEFAULT timezone('utc', now())
+          );
+          ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+          GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+          GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE storage.objects TO anon, authenticated, service_role;
+        `);
+
+        for (const relPath of MIG06_MIGRATION_FILES) {
+          const sql = fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8");
+          await db.exec(sql);
+        }
+
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.exec(`
+          INSERT INTO auth.users (id, email, email_confirmed_at)
+          VALUES ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', '2026-11-23T00:00:00Z');
+          INSERT INTO public.profiles (id, email, name, role, status)
+          VALUES ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', 'Orthogonal Super Admin', 'super_admin', 'active');
+          ALTER TABLE storage.objects OWNER TO supabase_storage_admin;
+        `);
+
+        const fullDiagSql = buildAlignment10ComprehensiveDiagnosticSql();
+
+        // État nominal après les 6 migrations (avec storage.objects appartenant à supabase_storage_admin et REVOKE appliqués) :
+        {
+          const privRes = await db.query<Record<string, any>>(
+            STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL
+          );
+          expect(privRes.rows).toHaveLength(1);
+          expect(privRes.rows[0].table_owner).toBe("supabase_storage_admin");
+          expect(privRes.rows[0].rls_enabled).toBe(true);
+          expect(privRes.rows[0].public_has_any_privilege).toBe(false);
+          expect(privRes.rows[0].public_truncate).toBe(false);
+          expect(privRes.rows[0].anon_truncate).toBe(false);
+          expect(privRes.rows[0].authenticated_truncate).toBe(false);
+          expect(["REVOKED", "GRANTED_BUT_BLOCKED_BY_RLS"]).toContain(
+            privRes.rows[0].privilege_disposition
+          );
+        }
+
+        // Cas A : Simule l'état distant Supabase où les privilèges DML (SELECT, INSERT, UPDATE, DELETE) restent accordés
+        //         sur storage.objects (propriétaire supabase_storage_admin), MAIS SANS TRUNCATE/TRIGGER/REFERENCES ni PUBLIC
+        //         -> `GRANTED_BUT_BLOCKED_BY_RLS` et `PASS`
+        await db.exec("BEGIN;");
+        try {
+          await db.exec(`
+            GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE storage.objects TO anon, authenticated;
+          `);
+          const privRes = await db.query<Record<string, any>>(
+            STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL
+          );
+          expect(privRes.rows[0].privilege_disposition).toBe("GRANTED_BUT_BLOCKED_BY_RLS");
+
+          const diagRes = await db.query<{ check_id: string; verdict: string }>(fullDiagSql);
+          expect(
+            diagRes.rows.find((r) => r.check_id === "STORAGE_OBJECTS_PRIVILEGES_AND_RLS_MUTATION_BLOCK")
+              ?.verdict
+          ).toBe("PASS");
+        } finally {
+          await db.exec("ROLLBACK;");
+        }
+
+        // Cas B (Exigence critique Section 2) : TRUNCATE accordé à `anon` sur storage.objects (même avec RLS activé,
+        //         table appartenant à supabase_storage_admin et 0 politique de mutation client)
+        //         -> RLS ne protège PAS TRUNCATE : doit retourner `EXPOSED_UNSAFE` et `FAIL` !
+        await db.exec("BEGIN;");
+        try {
+          await db.exec(`
+            GRANT TRUNCATE ON TABLE storage.objects TO anon;
+          `);
+          const privRes = await db.query<Record<string, any>>(
+            STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL
+          );
+          expect(privRes.rows[0].anon_truncate).toBe(true);
+          expect(privRes.rows[0].privilege_disposition).toBe("EXPOSED_UNSAFE");
+
+          const diagRes = await db.query<{ check_id: string; verdict: string }>(fullDiagSql);
+          expect(
+            diagRes.rows.find((r) => r.check_id === "STORAGE_OBJECTS_PRIVILEGES_AND_RLS_MUTATION_BLOCK")
+              ?.verdict
+          ).toBe("FAIL");
+        } finally {
+          await db.exec("ROLLBACK;");
+        }
+
+        // Cas C (Exigence critique Section 2) : TRUNCATE accordé à `PUBLIC` sur storage.objects
+        //         -> doit retourner `EXPOSED_UNSAFE` et `FAIL` !
+        await db.exec("BEGIN;");
+        try {
+          await db.exec(`
+            GRANT TRUNCATE ON TABLE storage.objects TO PUBLIC;
+          `);
+          const privRes = await db.query<Record<string, any>>(
+            STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL
+          );
+          expect(privRes.rows[0].public_has_any_privilege).toBe(true);
+          expect(privRes.rows[0].public_truncate).toBe(true);
+          expect(privRes.rows[0].privilege_disposition).toBe("EXPOSED_UNSAFE");
+
+          const diagRes = await db.query<{ check_id: string; verdict: string }>(fullDiagSql);
+          expect(
+            diagRes.rows.find((r) => r.check_id === "STORAGE_OBJECTS_PRIVILEGES_AND_RLS_MUTATION_BLOCK")
+              ?.verdict
+          ).toBe("FAIL");
+        } finally {
+          await db.exec("ROLLBACK;");
+        }
+
+        // Cas D : TRUNCATE, TRIGGER ou REFERENCES accordé à `authenticated` sur storage.objects
+        //         -> doit retourner `EXPOSED_UNSAFE` et `FAIL` !
+        for (const dangerousPriv of ["TRUNCATE", "TRIGGER", "REFERENCES"] as const) {
+          await db.exec("BEGIN;");
+          try {
+            await db.exec(`GRANT ${dangerousPriv} ON TABLE storage.objects TO authenticated;`);
+            const privRes = await db.query<Record<string, any>>(
+              STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL
+            );
+            expect(
+              privRes.rows[0].privilege_disposition,
+              `Expected EXPOSED_UNSAFE when ${dangerousPriv} is granted to authenticated`
+            ).toBe("EXPOSED_UNSAFE");
+
+            const diagRes = await db.query<{ check_id: string; verdict: string }>(fullDiagSql);
+            expect(
+              diagRes.rows.find(
+                (r) => r.check_id === "STORAGE_OBJECTS_PRIVILEGES_AND_RLS_MUTATION_BLOCK"
+              )?.verdict
+            ).toBe("FAIL");
+          } finally {
+            await db.exec("ROLLBACK;");
+          }
+        }
+
+        // Cas E : Privilèges incomplets ou catalogue inaccessible -> `NOT_VERIFIABLE` (jamais `PASS` ni `REVOKED`)
+        {
+          const notVerifiablePrivSql = buildStorageObjectsDetailedPrivilegesDiagnosticSql({
+            simulateInsufficientCatalogAccess: true,
+          });
+          const nvPrivRes = await db.query<Record<string, any>>(notVerifiablePrivSql);
+          expect(nvPrivRes.rows).toHaveLength(1);
+          expect(nvPrivRes.rows[0].privilege_disposition).toBe("NOT_VERIFIABLE");
+
+          const notVerifiableFullSql = buildAlignment10ComprehensiveDiagnosticSql({
+            simulateInsufficientCatalogAccess: true,
+          });
+          const nvFullRes = await db.query<{ check_id: string; verdict: string }>(
+            notVerifiableFullSql
+          );
+          expect(
+            nvFullRes.rows.find(
+              (r) => r.check_id === "STORAGE_OBJECTS_PRIVILEGES_AND_RLS_MUTATION_BLOCK"
+            )?.verdict
+          ).toBe("NOT_VERIFIABLE");
+        }
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("Section 3 (Auditabilité de la réconciliation) : POST /api/admin/storage/reconcile-deletions échoue de manière explicite (503 storage/reconciliation-audit-failed, auditRecorded: false) si l'écriture dans audit_logs échoue ou retourne une erreur, sans jamais exposer service_role", async () => {
+      const nowEpoch = Math.floor(Date.now() / 1000);
+      const superAdminJwt = buildTestSupabaseJwt({
+        sub: SUPER_ADMIN_UUID,
+        email: SUPER_ADMIN_EMAIL,
+        aud: "authenticated",
+        role: "authenticated",
+        iss: `${TEST_SUPABASE_URL}/auth/v1`,
+        exp: nowEpoch + 3600,
+        iat: nowEpoch - 30,
+      });
+
+      let simulateAuditInsertMode: "ok" | "return_error" | "throw_exception" = "return_error";
+
+      const mockAdminClient = {
+        async rpc(fnName: string) {
+          if (fnName === "claim_pending_project_file_deletion_batch") {
+            return { data: [], error: null };
+          }
+          return { data: { ok: true }, error: null };
+        },
+        from(table: string) {
+          if (table === "audit_logs") {
+            return {
+              insert: async () => {
+                if (simulateAuditInsertMode === "return_error") {
+                  return {
+                    data: null,
+                    error: { code: "42P01", message: "relation public.audit_logs is unavailable" },
+                  };
+                }
+                if (simulateAuditInsertMode === "throw_exception") {
+                  throw new Error("Connection reset while writing to audit_logs (sb_secret_hidden)");
+                }
+                return { data: {}, error: null };
+              },
+            };
+          }
+          return {
+            select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+            insert: async () => ({ data: null, error: null }),
+          };
+        },
+        storage: {
+          from: () => ({
+            remove: async (paths: string[]) => ({ data: paths, error: null }),
+          }),
+        },
+      } as any;
+
+      const reconGateway = {
+        verifyAccessTokenAndGetUser: async (token: string) =>
+          token === superAdminJwt
+            ? {
+                id: SUPER_ADMIN_UUID,
+                email: SUPER_ADMIN_EMAIL,
+                email_confirmed_at: "2026-11-23T00:00:00.000Z",
+                user_metadata: { role: "super_admin" },
+              }
+            : null,
+        findProfileByUserId: async (userId: string) =>
+          userId === SUPER_ADMIN_UUID
+            ? {
+                id: SUPER_ADMIN_UUID,
+                email: SUPER_ADMIN_EMAIL,
+                name: "Orthogonal Super Admin",
+                role: "super_admin",
+                status: "active",
+              }
+            : null,
+        getSuperAdminOverview: async () => ({} as any),
+      };
+
+      const started = await startServer({
+        host: "127.0.0.1",
+        port: 0,
+        attachFrontend: false,
+        env: {
+          NODE_ENV: "development",
+          PDI_ENV: "development",
+          VITE_PDI_ENV: "development",
+          SUPABASE_URL: TEST_SUPABASE_URL,
+          SUPABASE_SECRET_KEY: "sb_secret_p0_test_key",
+        },
+        dependencies: {
+          supabaseAuthGateway: reconGateway as any,
+          supabaseAdminClient: mockAdminClient,
+        },
+      });
+
+      try {
+        const base = `http://127.0.0.1:${started.port}`;
+
+        // 1. `audit_logs.insert` retourne `{ error }` -> 503 explicite, ok: false, auditRecorded: false
+        simulateAuditInsertMode = "return_error";
+        const errRes = await fetch(`${base}/api/admin/storage/reconcile-deletions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${superAdminJwt}`,
+          },
+          body: JSON.stringify({ batchSize: 10 }),
+        });
+        expect(errRes.status).toBe(503);
+        const errBody = await errRes.json();
+        expect(errBody.ok).toBe(false);
+        expect(errBody.auditRecorded).toBe(false);
+        expect(errBody.code).toBe("storage/reconciliation-audit-failed");
+        expect(JSON.stringify(errBody)).not.toContain("sb_secret_");
+
+        // 2. `audit_logs.insert` lève une exception -> 503 explicite, ok: false, auditRecorded: false, zéro fuite de secret
+        simulateAuditInsertMode = "throw_exception";
+        const excRes = await fetch(`${base}/api/admin/storage/reconcile-deletions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${superAdminJwt}`,
+          },
+          body: JSON.stringify({ batchSize: 10 }),
+        });
+        expect(excRes.status).toBe(503);
+        const excBody = await excRes.json();
+        expect(excBody.ok).toBe(false);
+        expect(excBody.auditRecorded).toBe(false);
+        expect(excBody.code).toBe("storage/reconciliation-audit-failed");
+        expect(JSON.stringify(excBody)).not.toContain("sb_secret_");
+
+        // 3. `audit_logs.insert` réussit -> 200 OK, ok: true, auditRecorded: true
+        simulateAuditInsertMode = "ok";
+        const okRes = await fetch(`${base}/api/admin/storage/reconcile-deletions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${superAdminJwt}`,
+          },
+          body: JSON.stringify({ batchSize: 10 }),
+        });
+        expect(okRes.status).toBe(200);
+        const okBody = await okRes.json();
+        expect(okBody.ok).toBe(true);
+        expect(okBody.auditRecorded).toBe(true);
+      } finally {
+        await started.close();
+      }
+    });
+  });
 });
+
 
 
 

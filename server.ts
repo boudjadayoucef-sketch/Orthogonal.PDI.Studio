@@ -1403,9 +1403,10 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           workerId: `admin_${session.userId.slice(0, 8)}`,
         });
 
-        // Journalisation structurée sans secret dans audit_logs (best-effort)
+        // Journalisation d'audit obligatoire dans public.audit_logs (zéro secret exposé, fail-closed si l'audit échoue)
+        let auditRecorded = false;
         try {
-          await getSupabaseAdminClient()
+          const auditRes = await getSupabaseAdminClient()
             .from("audit_logs")
             .insert({
               actor_user_id: session.userId,
@@ -1422,14 +1423,30 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
                 errorCount: report.errors.length,
                 batchSize,
                 minPendingAgeMs,
+                leaseDurationMs,
               },
             });
+          if (!auditRes || !auditRes.error) {
+            auditRecorded = true;
+          }
         } catch {
-          // Ne bloque pas la réponse de réconciliation si la table audit_logs est indisponible dans un mock
+          auditRecorded = false;
+        }
+
+        if (!auditRecorded) {
+          return res.status(503).json({
+            ok: false,
+            auditRecorded: false,
+            code: "storage/reconciliation-audit-failed",
+            error:
+              "La réconciliation Storage a été exécutée, mais l'écriture obligatoire dans le journal d'audit (audit_logs) a échoué.",
+            reconciliation: report,
+          });
         }
 
         return res.json({
           ok: true,
+          auditRecorded: true,
           reconciliation: report,
         });
       } catch (err) {

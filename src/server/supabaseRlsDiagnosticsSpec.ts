@@ -1046,16 +1046,113 @@ export function buildStrictReadOnlySecurityDiagnosticSql(options?: {
 
 /**
  * Requête SQL d'inspection détaillée en lecture seule pour `storage.objects`
- * (propriétaire, relrowsecurity, relforcerowsecurity, relacl, privilèges effectifs et hérités
- * de PUBLIC, anon, authenticated et service_role, liste des politiques RLS, et distinction explicite :
- *   1. `REVOKED` : privilèges SQL de mutation effectivement révoqués pour anon/authenticated ;
- *   2. `GRANTED_BUT_BLOCKED_BY_RLS` : privilèges SQL encore accordés sur `storage.objects`
- *      (table système appartenant à `supabase_storage_admin`), mais 100 % des mutations directes
- *      bloquées par `relrowsecurity = true` + `client_mutation_policy_count = 0` ;
- *   3. `EXPOSED_UNSAFE` : RLS désactivé ou politique de mutation cliente présente).
+ * (propriétaire réel, relrowsecurity, relforcerowsecurity, relacl, privilèges effectifs et hérités
+ * de PUBLIC, anon, authenticated et service_role sur SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER et REFERENCES,
+ * liste des politiques RLS, et distinction explicite :
+ *   1. `REVOKED` : privilèges SQL de mutation et de contournement effectivement révoqués pour PUBLIC/anon/authenticated ;
+ *   2. `GRANTED_BUT_BLOCKED_BY_RLS` : uniquement si TOUTES les conditions de sécurité sont démontrées :
+ *      - `table_owner = 'supabase_storage_admin'`,
+ *      - `rls_enabled = true`,
+ *      - aucun privilège accordé à `PUBLIC` (`public_has_any_privilege = false`),
+ *      - aucun privilège contournant RLS (`TRUNCATE`, `TRIGGER`, `REFERENCES`) accordé à `PUBLIC`, `anon` ou `authenticated`,
+ *      - 0 politique RLS permissive/restrictive de mutation pour `public`, `anon` ou `authenticated` (`client_mutation_policy_count = 0`),
+ *      - les 4 politiques RLS durcies exactes sont présentes (`exact_4_hardened_policies_present = true`),
+ *      - `service_role` conserve ses privilèges serveur (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) ;
+ *   3. `EXPOSED_UNSAFE` : RLS désactivé, politique de mutation cliente présente, privilège `PUBLIC` présent,
+ *      ou privilège non protégé par RLS (`TRUNCATE`, `TRIGGER`, `REFERENCES`) accordé à `PUBLIC`, `anon` ou `authenticated` ;
+ *   4. `NOT_VERIFIABLE` : catalogue système ou table `storage.objects` inaccessible / non vérifiable).
  */
-export const STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL = `
-WITH storage_priv_raw AS (
+export function buildStorageObjectsDetailedPrivilegesDiagnosticSql(options?: {
+  simulateInsufficientCatalogAccess?: boolean;
+}): string {
+  const catalogOverride = options?.simulateInsufficientCatalogAccess ? "false" : "true";
+
+  return `
+WITH catalog_access AS (
+  SELECT
+    (${catalogOverride}::boolean
+      AND has_table_privilege(current_user, 'pg_catalog.pg_policies', 'SELECT')
+      AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+      AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+      AND to_regclass('storage.objects') IS NOT NULL
+    ) AS can_verify_storage_privileges
+),
+expected_storage_policies(policyname, expected_cmd, expected_roles, expected_qual, expected_with_check) AS (
+  VALUES
+    (
+      'pdi_storage_select_owner_or_super_admin',
+      'SELECT',
+      '{authenticated}',
+      $pol$(bucket_id = 'pdi-project-files') AND (((split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND public.is_project_member((split_part(name, '/', 2))::uuid)) OR public.is_super_admin())$pol$,
+      NULL
+    ),
+    (
+      'pdi_storage_insert_owner_prefix_only',
+      'INSERT',
+      '{service_role}',
+      NULL,
+      $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role() AND (position('..' in name) = 0) AND (split_part(name, '/', 1) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 3) <> '') AND (split_part(name, '/', 4) = '') AND (split_part(name, '/', 3) ~* '^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*\\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$') AND (split_part(name, '/', 3) !~* '\\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\\.|$)')$pol$
+    ),
+    (
+      'pdi_storage_update_owner_prefix_only',
+      'UPDATE',
+      '{service_role}',
+      $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role()$pol$,
+      $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role() AND (position('..' in name) = 0) AND (split_part(name, '/', 1) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 3) <> '') AND (split_part(name, '/', 4) = '') AND (split_part(name, '/', 3) ~* '^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*\\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$') AND (split_part(name, '/', 3) !~* '\\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\\.|$)')$pol$
+    ),
+    (
+      'pdi_storage_delete_owner_or_super_admin',
+      'DELETE',
+      '{service_role}',
+      $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role()$pol$,
+      NULL
+    )
+),
+normalized_storage_policies AS (
+  SELECT
+    esp.policyname,
+    pol.permissive,
+    pol.roles::text AS roles_txt,
+    pol.cmd,
+    pol.qual AS raw_qual,
+    pol.with_check AS raw_with_check,
+    esp.expected_cmd,
+    esp.expected_roles,
+    esp.expected_qual,
+    esp.expected_with_check,
+    regexp_replace(lower(COALESCE(pol.qual, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g') AS norm_qual,
+    regexp_replace(lower(COALESCE(pol.with_check, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g') AS norm_check,
+    regexp_replace(lower(COALESCE(esp.expected_qual, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g') AS expected_norm_qual,
+    regexp_replace(lower(COALESCE(esp.expected_with_check, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g') AS expected_norm_check
+  FROM expected_storage_policies esp
+  LEFT JOIN pg_catalog.pg_policies pol
+    ON pol.schemaname = 'storage' AND pol.tablename = 'objects' AND pol.policyname = esp.policyname
+),
+exact_storage_policies_check AS (
+  SELECT
+    count(*) = 4
+    AND bool_and(
+      nsp.cmd IS NOT NULL
+      AND nsp.permissive = 'PERMISSIVE'
+      AND nsp.roles_txt = nsp.expected_roles
+      AND nsp.cmd = nsp.expected_cmd
+      AND (
+        (nsp.expected_qual IS NULL AND nsp.raw_qual IS NULL)
+        OR (nsp.expected_qual IS NOT NULL AND nsp.norm_qual = nsp.expected_norm_qual)
+      )
+      AND (
+        (nsp.expected_with_check IS NULL AND nsp.raw_with_check IS NULL)
+        OR (nsp.expected_with_check IS NOT NULL AND nsp.norm_check = nsp.expected_norm_check)
+      )
+    )
+    AND (
+      SELECT count(*) = 4
+      FROM pg_catalog.pg_policies p_all
+      WHERE p_all.schemaname = 'storage' AND p_all.tablename = 'objects'
+    ) AS exact_4_hardened_policies_present
+  FROM normalized_storage_policies nsp
+),
+storage_priv_raw AS (
   SELECT
     c.relname AS table_name,
     pg_catalog.pg_get_userbyid(c.relowner) AS table_owner,
@@ -1063,10 +1160,20 @@ WITH storage_priv_raw AS (
     c.relforcerowsecurity AS rls_forced,
     COALESCE(array_to_string(c.relacl, ', '), '(default)') AS raw_relacl,
     (c.relacl IS NOT NULL AND array_to_string(c.relacl, ',') ~ '(^|,)=[^/]*[arwdDxt]') AS public_has_any_privilege,
+    (c.relacl IS NOT NULL AND array_to_string(c.relacl, ',') ~ '(^|,)=[^/]*r') AS public_select,
+    (c.relacl IS NOT NULL AND array_to_string(c.relacl, ',') ~ '(^|,)=[^/]*a') AS public_insert,
+    (c.relacl IS NOT NULL AND array_to_string(c.relacl, ',') ~ '(^|,)=[^/]*w') AS public_update,
+    (c.relacl IS NOT NULL AND array_to_string(c.relacl, ',') ~ '(^|,)=[^/]*d') AS public_delete,
+    (c.relacl IS NOT NULL AND array_to_string(c.relacl, ',') ~ '(^|,)=[^/]*D') AS public_truncate,
+    (c.relacl IS NOT NULL AND array_to_string(c.relacl, ',') ~ '(^|,)=[^/]*t') AS public_trigger,
+    (c.relacl IS NOT NULL AND array_to_string(c.relacl, ',') ~ '(^|,)=[^/]*x') AS public_references,
     has_table_privilege('anon', 'storage.objects', 'SELECT') AS anon_select,
     has_table_privilege('anon', 'storage.objects', 'INSERT') AS anon_insert,
     has_table_privilege('anon', 'storage.objects', 'UPDATE') AS anon_update,
     has_table_privilege('anon', 'storage.objects', 'DELETE') AS anon_delete,
+    has_table_privilege('anon', 'storage.objects', 'TRUNCATE') AS anon_truncate,
+    has_table_privilege('anon', 'storage.objects', 'TRIGGER') AS anon_trigger,
+    has_table_privilege('anon', 'storage.objects', 'REFERENCES') AS anon_references,
     has_table_privilege('authenticated', 'storage.objects', 'SELECT') AS authenticated_select,
     has_table_privilege('authenticated', 'storage.objects', 'INSERT') AS authenticated_insert,
     has_table_privilege('authenticated', 'storage.objects', 'UPDATE') AS authenticated_update,
@@ -1078,6 +1185,9 @@ WITH storage_priv_raw AS (
     has_table_privilege('service_role', 'storage.objects', 'INSERT') AS service_role_insert,
     has_table_privilege('service_role', 'storage.objects', 'UPDATE') AS service_role_update,
     has_table_privilege('service_role', 'storage.objects', 'DELETE') AS service_role_delete,
+    has_table_privilege('service_role', 'storage.objects', 'TRUNCATE') AS service_role_truncate,
+    has_table_privilege('service_role', 'storage.objects', 'TRIGGER') AS service_role_trigger,
+    has_table_privilege('service_role', 'storage.objects', 'REFERENCES') AS service_role_references,
     (
       SELECT count(*)
       FROM pg_catalog.pg_policies pol
@@ -1090,33 +1200,110 @@ WITH storage_priv_raw AS (
         AND pol.tablename = 'objects'
         AND pol.cmd IN ('INSERT', 'UPDATE', 'DELETE', 'ALL')
         AND pol.roles && ARRAY['public', 'anon', 'authenticated']::name[]
-    ) AS client_mutation_policy_count
+    ) AS client_mutation_policy_count,
+    (SELECT exact_4_hardened_policies_present FROM exact_storage_policies_check) AS exact_4_hardened_policies_present
   FROM pg_catalog.pg_class c
   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-  WHERE n.nspname = 'storage' AND c.relname = 'objects'
+  WHERE (SELECT can_verify_storage_privileges FROM catalog_access)
+    AND n.nspname = 'storage'
+    AND c.relname = 'objects'
 )
 SELECT
   s.*,
   CASE
-    WHEN NOT s.public_has_any_privilege
-     AND NOT s.anon_select
+    -- 1. Tout privilège échappant à RLS (TRUNCATE, TRIGGER, REFERENCES) ou accordé à PUBLIC,
+    --    ou absence de RLS, ou politique de mutation cliente, ou absence des 4 politiques durcies,
+    --    ou perte des privilèges service_role est immédiatement classé EXPOSED_UNSAFE.
+    --    (RLS ne protège JAMAIS contre TRUNCATE !)
+    WHEN s.rls_enabled IS NOT TRUE
+      OR s.client_mutation_policy_count > 0
+      OR s.exact_4_hardened_policies_present IS NOT TRUE
+      OR s.public_has_any_privilege = true
+      OR s.public_select = true
+      OR s.public_insert = true
+      OR s.public_update = true
+      OR s.public_delete = true
+      OR s.public_truncate = true
+      OR s.public_trigger = true
+      OR s.public_references = true
+      OR s.anon_truncate = true
+      OR s.anon_trigger = true
+      OR s.anon_references = true
+      OR s.authenticated_truncate = true
+      OR s.authenticated_trigger = true
+      OR s.authenticated_references = true
+      OR s.service_role_select IS NOT TRUE
+      OR s.service_role_insert IS NOT TRUE
+      OR s.service_role_update IS NOT TRUE
+      OR s.service_role_delete IS NOT TRUE
+    THEN 'EXPOSED_UNSAFE'
+    -- 2. REVOKED : tous les privilèges de mutation et de lecture anon sont révoqués
+    WHEN NOT s.anon_select
      AND NOT s.anon_insert
      AND NOT s.anon_update
      AND NOT s.anon_delete
      AND NOT s.authenticated_insert
      AND NOT s.authenticated_update
      AND NOT s.authenticated_delete
-     AND NOT s.authenticated_truncate
-     AND NOT s.authenticated_trigger
-     AND NOT s.authenticated_references
     THEN 'REVOKED'
-    WHEN s.rls_enabled = true
+    -- 3. GRANTED_BUT_BLOCKED_BY_RLS : uniquement si la table appartient à supabase_storage_admin
+    --    et que TOUTES les conditions de sécurité ci-dessus sont démontrées (RLS actif, 0 TRUNCATE/TRIGGER/REFERENCES,
+    --    0 privilège PUBLIC, 0 politique de mutation cliente, 4 politiques durcies actives)
+    WHEN s.table_owner = 'supabase_storage_admin'
+     AND s.rls_enabled = true
      AND s.client_mutation_policy_count = 0
+     AND s.exact_4_hardened_policies_present = true
     THEN 'GRANTED_BUT_BLOCKED_BY_RLS'
     ELSE 'EXPOSED_UNSAFE'
   END AS privilege_disposition
-FROM storage_priv_raw s;
+FROM storage_priv_raw s
+UNION ALL
+SELECT
+  'objects'::name AS table_name,
+  NULL::name AS table_owner,
+  NULL::boolean AS rls_enabled,
+  NULL::boolean AS rls_forced,
+  NULL::text AS raw_relacl,
+  NULL::boolean AS public_has_any_privilege,
+  NULL::boolean AS public_select,
+  NULL::boolean AS public_insert,
+  NULL::boolean AS public_update,
+  NULL::boolean AS public_delete,
+  NULL::boolean AS public_truncate,
+  NULL::boolean AS public_trigger,
+  NULL::boolean AS public_references,
+  NULL::boolean AS anon_select,
+  NULL::boolean AS anon_insert,
+  NULL::boolean AS anon_update,
+  NULL::boolean AS anon_delete,
+  NULL::boolean AS anon_truncate,
+  NULL::boolean AS anon_trigger,
+  NULL::boolean AS anon_references,
+  NULL::boolean AS authenticated_select,
+  NULL::boolean AS authenticated_insert,
+  NULL::boolean AS authenticated_update,
+  NULL::boolean AS authenticated_delete,
+  NULL::boolean AS authenticated_truncate,
+  NULL::boolean AS authenticated_trigger,
+  NULL::boolean AS authenticated_references,
+  NULL::boolean AS service_role_select,
+  NULL::boolean AS service_role_insert,
+  NULL::boolean AS service_role_update,
+  NULL::boolean AS service_role_delete,
+  NULL::boolean AS service_role_truncate,
+  NULL::boolean AS service_role_trigger,
+  NULL::boolean AS service_role_references,
+  NULL::bigint AS policy_count,
+  NULL::bigint AS client_mutation_policy_count,
+  NULL::boolean AS exact_4_hardened_policies_present,
+  'NOT_VERIFIABLE'::text AS privilege_disposition
+WHERE NOT (SELECT can_verify_storage_privileges FROM catalog_access)
+   OR NOT EXISTS (SELECT 1 FROM storage_priv_raw);
 `;
+}
+
+export const STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL =
+  buildStorageObjectsDetailedPrivilegesDiagnosticSql();
 
 /**
  * MIG-06-REMOTE-ALIGNMENT-10 (Sections 4, 5 & 9) :
@@ -1607,10 +1794,19 @@ export function buildAlignment10ComprehensiveDiagnosticSql(options?: {
             (
               SELECT
                 c.relrowsecurity = true
+                -- Aucun privilège (SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER, REFERENCES) accordé à PUBLIC
+                AND (c.relacl IS NULL OR array_to_string(c.relacl, ',') !~ '(^|,)=[^/]*[arwdDxt]')
+                -- Aucun privilège contournant RLS (TRUNCATE, TRIGGER, REFERENCES) accordé à anon ou authenticated
+                AND NOT has_table_privilege('anon', 'storage.objects', 'TRUNCATE')
+                AND NOT has_table_privilege('anon', 'storage.objects', 'TRIGGER')
+                AND NOT has_table_privilege('anon', 'storage.objects', 'REFERENCES')
+                AND NOT has_table_privilege('authenticated', 'storage.objects', 'TRUNCATE')
+                AND NOT has_table_privilege('authenticated', 'storage.objects', 'TRIGGER')
+                AND NOT has_table_privilege('authenticated', 'storage.objects', 'REFERENCES')
                 AND (
-                  -- Cas 1 : Privilèges SQL effectivement révoqués
+                  -- Cas 1 : Privilèges SQL DML effectivement révoqués
                   (
-                    (c.relacl IS NULL OR array_to_string(c.relacl, ',') !~ '(^|,)=[^/]*[arwdDxt]')
+                    NOT has_table_privilege('anon', 'storage.objects', 'SELECT')
                     AND NOT has_table_privilege('anon', 'storage.objects', 'INSERT')
                     AND NOT has_table_privilege('anon', 'storage.objects', 'UPDATE')
                     AND NOT has_table_privilege('anon', 'storage.objects', 'DELETE')
@@ -1619,8 +1815,8 @@ export function buildAlignment10ComprehensiveDiagnosticSql(options?: {
                     AND NOT has_table_privilege('authenticated', 'storage.objects', 'DELETE')
                   )
                   OR
-                  -- Cas 2 : Table appartenant à supabase_storage_admin avec privilèges SQL hérités,
-                  --         mais RLS activé + 0 politique de mutation pour public/anon/authenticated
+                  -- Cas 2 : Table appartenant à supabase_storage_admin avec uniquement des privilèges DML soumis à RLS,
+                  --         RLS activé + 0 politique de mutation client + 4 politiques durcies exactes
                   (
                     pg_catalog.pg_get_userbyid(c.relowner) = 'supabase_storage_admin'
                     AND c.relrowsecurity = true
@@ -1630,6 +1826,7 @@ export function buildAlignment10ComprehensiveDiagnosticSql(options?: {
               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
               WHERE n.nspname = 'storage' AND c.relname = 'objects'
             )
+            AND (SELECT ok FROM storage_policies_summary)
             AND (SELECT ok FROM no_direct_client_mutation_policy_check)
             AND has_table_privilege('service_role', 'storage.objects', 'SELECT')
             AND has_table_privilege('service_role', 'storage.objects', 'INSERT')
