@@ -65,6 +65,7 @@ import {
   createUploadConcurrencyLimiter,
   resolveServerUploadRuntimeConfig,
   ServerDatabaseUnavailableError,
+  startPeriodicStorageDeletionReconciliationWorker,
   StorageAuthorizationError,
   StorageConcurrencyError,
   StorageDeletionPendingError,
@@ -1327,6 +1328,122 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   );
 
   // =========================================================================
+  // 6-TER. RÉCONCILIATION OPÉRATIONNELLE DES SUPPRESSIONS STORAGE EN ATTENTE
+  //        (MIG-06-REMOTE-ALIGNMENT-10 Section 7 — Super Admin exclusivement)
+  //        Portable entre Vercel MVP (déclenchement Super Admin) et Hostinger KVM 2
+  //        (timer systemd / cron / worker Node périodique).
+  // =========================================================================
+  app.post(
+    "/api/admin/storage/reconcile-deletions",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session || !session.isSuperAdmin) {
+          return res.status(403).json({
+            error: "Forbidden: Super Admin authority is required to trigger storage reconciliation.",
+            code: "auth/super-admin-required",
+          });
+        }
+
+        const rawBatchSize = req.body?.batchSize;
+        if (
+          rawBatchSize !== undefined &&
+          (typeof rawBatchSize !== "number" ||
+            !Number.isInteger(rawBatchSize) ||
+            rawBatchSize < 1 ||
+            rawBatchSize > 200)
+        ) {
+          return res.status(400).json({
+            error: "Le paramètre batchSize doit être un entier compris entre 1 et 200.",
+            code: "storage/invalid-reconciliation-params",
+          });
+        }
+
+        const rawMinAge = req.body?.minPendingAgeMs;
+        if (
+          rawMinAge !== undefined &&
+          (typeof rawMinAge !== "number" ||
+            !Number.isInteger(rawMinAge) ||
+            rawMinAge < 0 ||
+            rawMinAge > 86_400_000)
+        ) {
+          return res.status(400).json({
+            error: "Le paramètre minPendingAgeMs doit être un entier compris entre 0 et 86400000.",
+            code: "storage/invalid-reconciliation-params",
+          });
+        }
+
+        const rawLeaseMs = req.body?.leaseDurationMs;
+        if (
+          rawLeaseMs !== undefined &&
+          (typeof rawLeaseMs !== "number" ||
+            !Number.isInteger(rawLeaseMs) ||
+            rawLeaseMs < 1_000 ||
+            rawLeaseMs > 600_000)
+        ) {
+          return res.status(400).json({
+            error: "Le paramètre leaseDurationMs doit être un entier compris entre 1000 et 600000.",
+            code: "storage/invalid-reconciliation-params",
+          });
+        }
+
+        const batchSize = typeof rawBatchSize === "number" ? rawBatchSize : 25;
+        const minPendingAgeMs = typeof rawMinAge === "number" ? rawMinAge : 0;
+        const leaseDurationMs = typeof rawLeaseMs === "number" ? rawLeaseMs : 60_000;
+
+        const storage = getStorageService();
+        const report = await storage.reconcilePendingDeletions({
+          batchSize,
+          minPendingAgeMs,
+          leaseDurationMs,
+          workerId: `admin_${session.userId.slice(0, 8)}`,
+        });
+
+        // Journalisation structurée sans secret dans audit_logs (best-effort)
+        try {
+          await getSupabaseAdminClient()
+            .from("audit_logs")
+            .insert({
+              actor_user_id: session.userId,
+              target_user_id: session.userId,
+              event_type: "storage_deletions_reconciled",
+              resource_type: "project_files",
+              resource_id: "batch_reconciliation",
+              severity: report.errors.length > 0 ? "warning" : "info",
+              metadata: {
+                scanned: report.scanned,
+                finalized: report.finalized,
+                alreadyAbsent: report.alreadyAbsent,
+                stillPending: report.stillPending,
+                errorCount: report.errors.length,
+                batchSize,
+                minPendingAgeMs,
+              },
+            });
+        } catch {
+          // Ne bloque pas la réponse de réconciliation si la table audit_logs est indisponible dans un mock
+        }
+
+        return res.json({
+          ok: true,
+          reconciliation: report,
+        });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Impossible d'exécuter la réconciliation des suppressions Storage.",
+          "storage/reconciliation-failed"
+        );
+      }
+    }
+  );
+
+  // =========================================================================
   // 6-BIS. PARTAGE CONTRÔLÉ DES DIAGRAMMES INTERACTIFS (LOT P0-04)
   // =========================================================================
   app.post(
@@ -1549,8 +1666,42 @@ export async function startServer(options: StartServerOptions = {}): Promise<Sta
   const boundPort = address && typeof address === "object" ? address.port : port;
   console.log(`Server running on http://${host}:${boundPort}`);
 
+  let periodicReconciliationWorker: ReturnType<
+    typeof startPeriodicStorageDeletionReconciliationWorker
+  > | null = null;
+
+  if (
+    runtimeEnv.PDI_ENABLE_STORAGE_RECONCILIATION_TIMER === "true" ||
+    runtimeEnv.PDI_ENABLE_STORAGE_RECONCILIATION_TIMER === "1"
+  ) {
+    const intervalMs = Math.max(
+      10_000,
+      Number(runtimeEnv.PDI_STORAGE_RECONCILIATION_INTERVAL_MS) || 60_000
+    );
+    const batchSize = Math.max(
+      1,
+      Math.min(200, Number(runtimeEnv.PDI_STORAGE_RECONCILIATION_BATCH_SIZE) || 25)
+    );
+    periodicReconciliationWorker = startPeriodicStorageDeletionReconciliationWorker(
+      () => createSupabaseAdminClient(runtimeEnv).client,
+      {
+        intervalMs,
+        batchSize,
+        onError: (err) => {
+          console.error(
+            "[StorageReconciliationWorker] Periodic tick error:",
+            err instanceof Error ? err.message : "unknown"
+          );
+        },
+      }
+    );
+  }
+
   const close = () =>
     new Promise<void>((resolve, reject) => {
+      if (periodicReconciliationWorker) {
+        periodicReconciliationWorker.stop();
+      }
       server.close((err) => (err ? reject(err) : resolve()));
     });
 

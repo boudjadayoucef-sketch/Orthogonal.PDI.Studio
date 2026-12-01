@@ -49,14 +49,17 @@ import {
   classifyStorageRemoveOutcome,
   createSupabaseStorageService,
   createUploadConcurrencyLimiter,
+  generateFileDeletionLeaseToken,
   reconcilePendingStorageDeletions,
   resolveServerUploadRuntimeConfig,
   spoolBinaryStreamToDisk,
+  startPeriodicStorageDeletionReconciliationWorker,
   validateUploadedFileContentAndMime,
 } from "../../server/supabaseRepositories";
 import {
   EXPECTED_17_TABLES_RLS_SPEC,
   STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL,
+  buildAlignment10ComprehensiveDiagnosticSql,
   buildStrictReadOnlySecurityDiagnosticSql,
 } from "../../server/supabaseRlsDiagnosticsSpec";
 import {
@@ -2432,6 +2435,37 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         $fn$;
         GRANT USAGE ON SCHEMA storage TO authenticated, service_role;
         GRANT SELECT, INSERT, UPDATE, DELETE ON storage.objects TO authenticated, service_role;
+
+        -- Simule l'état initial Supabase distant de public.rls_auto_enable() et du trigger événementiel ensure_rls
+        CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+        RETURNS event_trigger
+        LANGUAGE plpgsql
+        SECURITY DEFINER
+        SET search_path = pg_catalog
+        AS $rls_fn$
+        DECLARE
+          cmd record;
+        BEGIN
+          FOR cmd IN
+            SELECT *
+            FROM pg_event_trigger_ddl_commands()
+            WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+              AND object_type IN ('table', 'partitioned table')
+          LOOP
+            IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+              BEGIN
+                EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+              EXCEPTION
+                WHEN OTHERS THEN
+                  NULL;
+              END;
+            END IF;
+          END LOOP;
+        END;
+        $rls_fn$;
+
+        GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+        CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
       `);
 
       for (const relPath of MIG06_MIGRATION_FILES) {
@@ -3451,7 +3485,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       const distinctTablesInSpec = new Set(EXPECTED_17_TABLES_RLS_SPEC.map((p) => p.tablename));
       expect(distinctTablesInSpec.size).toBe(17);
 
-      // 2. Réexécution idempotente de la nouvelle migration 20261129000300
+      // 2. Réexécution idempotente des migrations 20261129000300 et 20261129000400
       const mig06005 = fs.readFileSync(
         path.join(
           ROOT_DIR,
@@ -3461,6 +3495,16 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       );
       await db.exec(mig06005);
       await db.exec(mig06005);
+
+      const mig06006 = fs.readFileSync(
+        path.join(
+          ROOT_DIR,
+          "supabase/migrations/20261129000400_mig06_distributed_deletion_lease_and_rls_auto_enable.sql"
+        ),
+        "utf8"
+      );
+      await db.exec(mig06006);
+      await db.exec(mig06006);
 
       // 3. Exécution du diagnostic complet exact (10 contrôles stricts PASS / FAIL / NOT_VERIFIABLE)
       const exactDiagSql = buildStrictReadOnlySecurityDiagnosticSql();
@@ -4443,6 +4487,966 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       }
     }, 30_000);
   });
+
+  // =========================================================================
+  // MIG-06-REMOTE-ALIGNMENT-10 — TESTS FINAUX AVANT APPLICATION DISTANTE :
+  // 1. Zéro fenêtre de sécurité Storage lors de l'application séquentielle de chaque migration MIG-06
+  // 2. Durcissement de public.rls_auto_enable() sans casser le trigger événementiel ensure_rls
+  // 3. Privilèges storage.objects (REVOKED vs GRANTED_BUT_BLOCKED_BY_RLS sous supabase_storage_admin vs NOT_VERIFIABLE)
+  // 4. Concurrence distribuée multi-instances par bail PostgreSQL (FOR UPDATE / FOR UPDATE SKIP LOCKED / fencing token / expiration / non-régression deleted)
+  // 5. Endpoint opérationnel POST /api/admin/storage/reconcile-deletions (401/403 non-Super Admin, 200 Super Admin) & worker périodique
+  // =========================================================================
+  describe("MIG-06-REMOTE-ALIGNMENT-10 — Zéro fenêtre Storage, rls_auto_enable, bail PostgreSQL distribué & réconciliation opérationnelle", () => {
+    it("Sections 3, 4, 5 & 9 : vérifie sur une instance PGlite partant de l'état distant MIG-02 qu'aucune étape de migration MIG-06 n'ouvre de fenêtre d'écriture Storage à authenticated, que rls_auto_enable() est durci avec ensure_rls actif, et que GRANTED_BUT_BLOCKED_BY_RLS bloque 100 % des mutations clientes", async () => {
+      const seqDb = new PGlite();
+      try {
+        await seqDb.exec(`
+          CREATE ROLE anon NOLOGIN;
+          CREATE ROLE authenticated NOLOGIN;
+          CREATE ROLE service_role NOLOGIN BYPASSRLS;
+          CREATE ROLE supabase_storage_admin NOLOGIN;
+
+          CREATE SCHEMA IF NOT EXISTS auth;
+          CREATE TABLE IF NOT EXISTS auth.users (
+            id uuid PRIMARY KEY,
+            email text NOT NULL UNIQUE,
+            email_confirmed_at timestamptz
+          );
+          CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $fn$
+            SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+          $fn$;
+          CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $fn$
+            SELECT COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), 'anon');
+          $fn$;
+
+          GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+          GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+          GRANT SELECT ON auth.users TO anon, authenticated, service_role;
+
+          CREATE SCHEMA IF NOT EXISTS storage;
+          CREATE TABLE IF NOT EXISTS storage.buckets (
+            id text PRIMARY KEY,
+            name text NOT NULL,
+            public boolean NOT NULL DEFAULT false,
+            file_size_limit bigint,
+            allowed_mime_types text[]
+          );
+          CREATE TABLE IF NOT EXISTS storage.objects (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            bucket_id text NOT NULL REFERENCES storage.buckets(id),
+            name text NOT NULL,
+            owner uuid,
+            created_at timestamptz DEFAULT now()
+          );
+          ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+          CREATE OR REPLACE FUNCTION storage.foldername(name text) RETURNS text[] LANGUAGE sql IMMUTABLE AS $fn$
+            SELECT string_to_array(name, '/');
+          $fn$;
+          GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON storage.objects TO anon, authenticated, service_role;
+
+          -- État initial distant de public.rls_auto_enable() (SECURITY DEFINER, owner postgres, search_path=pg_catalog, exécutable par PUBLIC/anon/authenticated)
+          CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+          RETURNS event_trigger
+          LANGUAGE plpgsql
+          SECURITY DEFINER
+          SET search_path = pg_catalog
+          AS $rls_fn$
+          DECLARE
+            cmd record;
+          BEGIN
+            FOR cmd IN
+              SELECT *
+              FROM pg_event_trigger_ddl_commands()
+              WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+                AND object_type IN ('table', 'partitioned table')
+            LOOP
+              IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+                BEGIN
+                  EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+                EXCEPTION
+                  WHEN OTHERS THEN
+                    NULL;
+                END;
+              END IF;
+            END LOOP;
+          END;
+          $rls_fn$;
+
+          GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+          CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
+        `);
+
+        // 1. Applique d'abord les 3 migrations MIG-02 (état exact de Supabase distant avant MIG-06)
+        const mig02Files = MIG06_MIGRATION_FILES.slice(0, 3);
+        for (const relPath of mig02Files) {
+          await seqDb.exec(fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8"));
+        }
+
+        // Seed Super Admin, User A et Project A en contexte service_role
+        await seqDb.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await seqDb.exec(`
+          INSERT INTO auth.users (id, email, email_confirmed_at) VALUES
+            ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', '2026-11-23T00:00:00.000Z'),
+            ('${USER_A_UUID}', '${USER_A_EMAIL}', now());
+          INSERT INTO public.profiles (id, email, name, role, status) VALUES
+            ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', 'Orthogonal Super Admin', 'super_admin', 'active'),
+            ('${USER_A_UUID}', '${USER_A_EMAIL}', 'User A', 'client', 'active');
+          INSERT INTO public.projects (id, owner_id, name) VALUES
+            ('${PROJECT_A_UUID}', '${USER_A_UUID}', 'Project A');
+          INSERT INTO public.project_members (project_id, user_id, member_role) VALUES
+            ('${PROJECT_A_UUID}', '${USER_A_UUID}', 'owner');
+        `);
+
+        // Vérifie qu'avant MIG-06, rls_auto_enable() est bien exécutable par anon et authenticated (état distant observé)
+        const beforeRlsAuto = await seqDb.query<{
+          anon_exec: boolean;
+          auth_exec: boolean;
+          pub_exec: boolean;
+        }>(`
+          SELECT
+            pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_exec,
+            pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_exec,
+            (p.proacl IS NULL OR array_to_string(p.proacl, ',') ~ '(^|,)=[^/]*X') AS pub_exec
+          FROM pg_catalog.pg_proc p
+          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public' AND p.proname = 'rls_auto_enable'
+        `);
+        expect(beforeRlsAuto.rows[0]).toEqual({
+          anon_exec: true,
+          auth_exec: true,
+          pub_exec: true,
+        });
+
+        // 2. Section 3 (P0) : Applique séquentiellement CHAQUE migration MIG-06 (20261128000100 à 20261129000400)
+        //    et vérifie APRÈS CHAQUE FICHIER qu'aucune politique sur storage.objects n'accorde INSERT, UPDATE ou DELETE
+        //    à public, anon ou authenticated (ZÉRO fenêtre de sécurité temporaire !).
+        const mig06FilesOnly = MIG06_MIGRATION_FILES.slice(3);
+        expect(mig06FilesOnly).toEqual([
+          "supabase/migrations/20261128000100_mig06_supabase_complete_schema.sql",
+          "supabase/migrations/20261128000200_mig06_supabase_rls_and_storage.sql",
+          "supabase/migrations/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql",
+          "supabase/migrations/20261129000200_mig06_disable_direct_client_storage_upload.sql",
+          "supabase/migrations/20261129000300_mig06_storage_deletion_reconciliation.sql",
+          "supabase/migrations/20261129000400_mig06_distributed_deletion_lease_and_rls_auto_enable.sql",
+        ]);
+
+        for (const relPath of mig06FilesOnly) {
+          await seqDb.exec("RESET ROLE;");
+          await seqDb.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+          await seqDb.exec(fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8"));
+
+          const windowCheck = await seqDb.query<{ unsafe_count: string }>(`
+            SELECT count(*)::text AS unsafe_count
+            FROM pg_catalog.pg_policies pol
+            WHERE pol.schemaname = 'storage'
+              AND pol.tablename = 'objects'
+              AND pol.cmd IN ('INSERT', 'UPDATE', 'DELETE', 'ALL')
+              AND pol.roles && ARRAY['public', 'anon', 'authenticated']::name[]
+          `);
+          expect(
+            Number(windowCheck.rows[0].unsafe_count),
+            `Security window detected right after ${relPath}`
+          ).toBe(0);
+
+          // Dès que le bucket existe (à partir de 20261128000200), vérifie qu'un client authenticated (User A)
+          // est refusé en INSERT direct sur storage.objects à CHAQUE étape intermédiaire !
+          if (relPath >= "supabase/migrations/20261128000200") {
+            await seqDb.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+            await seqDb.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+            await seqDb.exec("SET ROLE authenticated;");
+            await expect(
+              seqDb.query(
+                `INSERT INTO storage.objects (bucket_id, name, owner)
+                 VALUES ('pdi-project-files', $1, $2)`,
+                [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_step-check.pdf`, USER_A_UUID]
+              )
+            ).rejects.toThrow(/row-level security policy|permission denied/i);
+            await seqDb.exec("RESET ROLE;");
+          }
+        }
+
+        // 3. Section 5 (P1) : Vérifie que public.rls_auto_enable() est durci (EXECUTE révoqué pour PUBLIC, anon, authenticated)
+        //    ET que l'event trigger ensure_rls fonctionne toujours lorsqu'une table est créée !
+        await seqDb.exec("RESET ROLE;");
+        await seqDb.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        const afterRlsAuto = await seqDb.query<{
+          anon_exec: boolean;
+          auth_exec: boolean;
+          pub_exec: boolean;
+          prosecdef: boolean;
+          proconfig: string[];
+          evt_enabled: string;
+        }>(`
+          SELECT
+            pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_exec,
+            pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_exec,
+            (p.proacl IS NULL OR array_to_string(p.proacl, ',') ~ '(^|,)=[^/]*X') AS pub_exec,
+            p.prosecdef,
+            p.proconfig,
+            evt.evtenabled AS evt_enabled
+          FROM pg_catalog.pg_proc p
+          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+          JOIN pg_catalog.pg_event_trigger evt ON evt.evtfoid = p.oid AND evt.evtname = 'ensure_rls'
+          WHERE n.nspname = 'public' AND p.proname = 'rls_auto_enable'
+        `);
+        expect(afterRlsAuto.rows).toHaveLength(1);
+        expect(afterRlsAuto.rows[0]).toEqual({
+          anon_exec: false,
+          auth_exec: false,
+          pub_exec: false,
+          prosecdef: true,
+          proconfig: ["search_path=pg_catalog"],
+          evt_enabled: "O",
+        });
+
+        // Preuve fonctionnelle que l'event trigger ensure_rls active toujours automatiquement RLS sur une nouvelle table public.*
+        await seqDb.exec("BEGIN; CREATE TABLE public._tmp_ensure_rls_probe (id int);");
+        try {
+          const probeRls = await seqDb.query<{ relrowsecurity: boolean }>(`
+            SELECT c.relrowsecurity
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = '_tmp_ensure_rls_probe'
+          `);
+          expect(probeRls.rows[0]?.relrowsecurity).toBe(true);
+        } finally {
+          await seqDb.exec("ROLLBACK;");
+        }
+
+        // 4. Section 9 : Exécute les 13 contrôles du diagnostic complet MIG-06-REMOTE-ALIGNMENT-10
+        const compSql = buildAlignment10ComprehensiveDiagnosticSql();
+        const compRes = await seqDb.query<{ check_id: string; verdict: string }>(compSql);
+        expect(compRes.rows).toEqual([
+          { check_id: "ALL_17_PUBLIC_TABLES_AND_FORCED_RLS", verdict: "PASS" },
+          { check_id: "EXACT_57_PUBLIC_RLS_POLICIES_SPEC_MATCH", verdict: "PASS" },
+          { check_id: "ALL_20_CORE_FUNCTIONS_EXACT_REGPROCEDURE_SIGNATURES", verdict: "PASS" },
+          { check_id: "DELETION_LEASE_4_FUNCTIONS_EXACT_SIGNATURES", verdict: "PASS" },
+          { check_id: "RLS_AUTO_ENABLE_AND_ENSURE_RLS_EVENT_TRIGGER", verdict: "PASS" },
+          { check_id: "STORAGE_BUCKET_13_EXACT_MIMES", verdict: "PASS" },
+          { check_id: "STORAGE_OBJECTS_4_NORMALIZED_HARDENED_POLICIES", verdict: "PASS" },
+          { check_id: "NO_DIRECT_CLIENT_STORAGE_MUTATION_POLICY", verdict: "PASS" },
+          { check_id: "STORAGE_OBJECTS_PRIVILEGES_AND_RLS_MUTATION_BLOCK", verdict: "PASS" },
+          { check_id: "PROJECT_FILES_COLUMNS_AND_CONSTRAINTS", verdict: "PASS" },
+          { check_id: "PROJECT_FILES_IMMUTABILITY_TRIGGER_ACTIVE", verdict: "PASS" },
+          { check_id: "SUPER_ADMIN_IMMUTABLE_INTEGRITY", verdict: "PASS" },
+          { check_id: "PROJECT_FILES_DELETION_STATE_CONSISTENCY", verdict: "PASS" },
+        ]);
+
+        // Vérifie que tous les 13 contrôles renvoient NOT_VERIFIABLE (jamais PASS) si l'accès catalogue est insuffisant
+        const compNotVerifiable = await seqDb.query<{ check_id: string; verdict: string }>(
+          buildAlignment10ComprehensiveDiagnosticSql({ simulateInsufficientCatalogAccess: true })
+        );
+        expect(compNotVerifiable.rows).toHaveLength(13);
+        for (const row of compNotVerifiable.rows) {
+          expect(row.verdict).toBe("NOT_VERIFIABLE");
+        }
+
+        // 5. Section 4 (P1) : Simule l'état exact de Supabase distant où storage.objects appartient à
+        //    `supabase_storage_admin` et où les privilèges SQL de table (INSERT, UPDATE, DELETE) restent accordés
+        //    à `authenticated` et `anon` (car REVOKE par postgres lève insufficient_privilege).
+        //    Vérifie :
+        //    a) `privilege_disposition = 'GRANTED_BUT_BLOCKED_BY_RLS'`
+        //    b) `STORAGE_OBJECTS_PRIVILEGES_AND_RLS_MUTATION_BLOCK = 'PASS'`
+        //    c) Tout INSERT, UPDATE ou DELETE direct par `authenticated` (même propriétaire User A) échoue par RLS !
+        await seqDb.exec(`
+          INSERT INTO storage.objects (bucket_id, name, owner)
+          VALUES ('pdi-project-files', '${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_existing.pdf', '${USER_A_UUID}');
+          ALTER TABLE storage.objects OWNER TO supabase_storage_admin;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE storage.objects TO anon, authenticated;
+        `);
+        try {
+          const privHosted = await seqDb.query<{
+            table_owner: string;
+            authenticated_insert: boolean;
+            authenticated_delete: boolean;
+            client_mutation_policy_count: string;
+            privilege_disposition: string;
+          }>(STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL);
+          expect(privHosted.rows[0].table_owner).toBe("supabase_storage_admin");
+          expect(privHosted.rows[0].authenticated_insert).toBe(true);
+          expect(privHosted.rows[0].authenticated_delete).toBe(true);
+          expect(Number(privHosted.rows[0].client_mutation_policy_count)).toBe(0);
+          expect(privHosted.rows[0].privilege_disposition).toBe("GRANTED_BUT_BLOCKED_BY_RLS");
+
+          const compHosted = await seqDb.query<{ check_id: string; verdict: string }>(compSql);
+          expect(
+            compHosted.rows.find((r) => r.check_id === "STORAGE_OBJECTS_PRIVILEGES_AND_RLS_MUTATION_BLOCK")?.verdict
+          ).toBe("PASS");
+
+          // Preuve réelle dans PostgreSQL : même avec GRANT INSERT, UPDATE, DELETE ON storage.objects TO authenticated,
+          // RLS bloque 100 % des INSERT, UPDATE et DELETE directs d'un utilisateur authentifié !
+          await seqDb.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+          await seqDb.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+          await seqDb.exec("SET ROLE authenticated;");
+
+          await expect(
+            seqDb.query(
+              `INSERT INTO storage.objects (bucket_id, name, owner)
+               VALUES ('pdi-project-files', $1, $2)`,
+              [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_direct-bypass.pdf`, USER_A_UUID]
+            )
+          ).rejects.toThrow(/row-level security policy/i);
+
+          const updHosted = await seqDb.query(
+            `UPDATE storage.objects SET name = $1 WHERE bucket_id = 'pdi-project-files' RETURNING name`,
+            [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_hacked.pdf`]
+          );
+          expect(updHosted.rows).toHaveLength(0);
+
+          const delHosted = await seqDb.query(
+            `DELETE FROM storage.objects WHERE bucket_id = 'pdi-project-files' RETURNING name`
+          );
+          expect(delHosted.rows).toHaveLength(0);
+
+          await seqDb.exec("RESET ROLE;");
+          const stillIntact = await seqDb.query(
+            `SELECT name FROM storage.objects WHERE bucket_id = 'pdi-project-files'`
+          );
+          expect(stillIntact.rows).toHaveLength(1);
+        } finally {
+          await seqDb.exec("RESET ROLE;");
+        }
+      } finally {
+        await seqDb.close();
+      }
+    });
+
+    it("Section 6 (P0) : garantit la concurrence distribuée multi-instances du cycle de suppression via bail atomique PostgreSQL (2 instances concurrentes, 2 workers de réconciliation SKIP LOCKED, expiration de bail, crash recovery, fencing token et irréversibilité de deleted)", async () => {
+      const leaseDb = new PGlite();
+      try {
+        await leaseDb.exec(`
+          CREATE ROLE anon NOLOGIN;
+          CREATE ROLE authenticated NOLOGIN;
+          CREATE ROLE service_role NOLOGIN BYPASSRLS;
+          CREATE SCHEMA IF NOT EXISTS auth;
+          CREATE TABLE IF NOT EXISTS auth.users (
+            id uuid PRIMARY KEY,
+            email text NOT NULL UNIQUE,
+            email_confirmed_at timestamptz
+          );
+          CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $fn$
+            SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+          $fn$;
+          CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $fn$
+            SELECT COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), 'anon');
+          $fn$;
+          GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+          GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+          GRANT SELECT ON auth.users TO anon, authenticated, service_role;
+          CREATE SCHEMA IF NOT EXISTS storage;
+          CREATE TABLE IF NOT EXISTS storage.buckets (
+            id text PRIMARY KEY,
+            name text NOT NULL,
+            public boolean NOT NULL DEFAULT false,
+            file_size_limit bigint,
+            allowed_mime_types text[]
+          );
+          CREATE TABLE IF NOT EXISTS storage.objects (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            bucket_id text NOT NULL REFERENCES storage.buckets(id),
+            name text NOT NULL,
+            owner uuid,
+            created_at timestamptz DEFAULT now()
+          );
+          ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+          GRANT USAGE ON SCHEMA storage TO authenticated, service_role;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON storage.objects TO authenticated, service_role;
+        `);
+
+        for (const relPath of MIG06_MIGRATION_FILES) {
+          await leaseDb.exec(fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8"));
+        }
+
+        await leaseDb.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await leaseDb.exec(`
+          INSERT INTO auth.users (id, email, email_confirmed_at) VALUES
+            ('${USER_A_UUID}', '${USER_A_EMAIL}', now()),
+            ('${USER_EDITOR_UUID}', '${USER_EDITOR_EMAIL}', now());
+          INSERT INTO public.profiles (id, email, name, role, status) VALUES
+            ('${USER_A_UUID}', '${USER_A_EMAIL}', 'User A', 'client', 'active'),
+            ('${USER_EDITOR_UUID}', '${USER_EDITOR_EMAIL}', 'Editor', 'client', 'active');
+          INSERT INTO public.projects (id, owner_id, name) VALUES
+            ('${PROJECT_A_UUID}', '${USER_A_UUID}', 'Project A');
+          INSERT INTO public.project_members (project_id, user_id, member_role) VALUES
+            ('${PROJECT_A_UUID}', '${USER_A_UUID}', 'owner'),
+            ('${PROJECT_A_UUID}', '${USER_EDITOR_UUID}', 'editor');
+        `);
+
+        // Crée un adaptateur Supabase Admin branché directement sur PGlite (exécutant les vrais RPC SQL !)
+        const storageObjects = new Set<string>();
+        const removeHistory: string[] = [];
+        let customRemoveImpl: ((paths: string[]) => Promise<{ data: any; error: any }>) | null = null;
+
+        function createPgBackedSupabaseClient() {
+          return {
+            async rpc(fnName: string, args: Record<string, any>) {
+              await leaseDb.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+              if (fnName === "acquire_project_file_deletion_lease") {
+                const res = await leaseDb.query<{ result: any }>(
+                  `SELECT public.acquire_project_file_deletion_lease($1::uuid, $2::uuid, $3::text, $4::integer) AS result`,
+                  [args.p_file_id, args.p_actor_user_id, args.p_lease_token, args.p_lease_duration_ms]
+                );
+                return { data: res.rows[0]?.result ?? null, error: null };
+              }
+              if (fnName === "claim_pending_project_file_deletion_batch") {
+                const res = await leaseDb.query<{ result: any }>(
+                  `SELECT public.claim_pending_project_file_deletion_batch($1::text, $2::integer, $3::integer, $4::integer) AS result`,
+                  [args.p_worker_token_prefix, args.p_batch_size, args.p_min_pending_age_ms, args.p_lease_duration_ms]
+                );
+                return { data: res.rows[0]?.result ?? [], error: null };
+              }
+              if (fnName === "complete_project_file_deletion_lease") {
+                const res = await leaseDb.query<{ result: any }>(
+                  `SELECT public.complete_project_file_deletion_lease($1::uuid, $2::text) AS result`,
+                  [args.p_file_id, args.p_lease_token]
+                );
+                return { data: res.rows[0]?.result ?? null, error: null };
+              }
+              if (fnName === "fail_project_file_deletion_lease") {
+                const res = await leaseDb.query<{ result: any }>(
+                  `SELECT public.fail_project_file_deletion_lease($1::uuid, $2::text, $3::text) AS result`,
+                  [args.p_file_id, args.p_lease_token, args.p_error_message]
+                );
+                return { data: res.rows[0]?.result ?? null, error: null };
+              }
+              throw new Error(`Unexpected RPC ${fnName}`);
+            },
+            from(table: string) {
+              if (table === "projects") {
+                return {
+                  select: () => ({
+                    eq: (_c: string, id: string) => ({
+                      maybeSingle: async () => {
+                        const r = await leaseDb.query(
+                          `SELECT id, owner_id FROM public.projects WHERE id = $1::uuid`,
+                          [id]
+                        );
+                        return { data: r.rows[0] ?? null, error: null };
+                      },
+                    }),
+                  }),
+                };
+              }
+              if (table === "project_members") {
+                return {
+                  select: () => ({
+                    eq: (_c1: string, pid: string) => ({
+                      eq: (_c2: string, uid: string) => ({
+                        maybeSingle: async () => {
+                          const r = await leaseDb.query(
+                            `SELECT member_role FROM public.project_members WHERE project_id = $1::uuid AND user_id = $2::uuid`,
+                            [pid, uid]
+                          );
+                          return { data: r.rows[0] ?? null, error: null };
+                        },
+                      }),
+                    }),
+                  }),
+                };
+              }
+              if (table === "project_files") {
+                return {
+                  select: () => ({
+                    eq: (col: string, val: string) => ({
+                      maybeSingle: async () => {
+                        const r = await leaseDb.query(
+                          `SELECT * FROM public.project_files WHERE ${col} = $1::uuid`,
+                          [val]
+                        );
+                        return { data: r.rows[0] ?? null, error: null };
+                      },
+                    }),
+                  }),
+                };
+              }
+              return { insert: async () => ({ data: null, error: null }) };
+            },
+            storage: {
+              from: () => ({
+                remove: async (paths: string[]) => {
+                  if (customRemoveImpl) {
+                    return customRemoveImpl(paths);
+                  }
+                  for (const p of paths) {
+                    removeHistory.push(p);
+                    if (!storageObjects.has(p)) {
+                      return { data: null, error: { statusCode: 404, message: "Object not found" } };
+                    }
+                    storageObjects.delete(p);
+                  }
+                  return { data: paths, error: null };
+                },
+              }),
+            },
+          } as any;
+        }
+
+        async function insertPgStorageFile(label: string): Promise<{ id: string; storage_path: string }> {
+          const storagePath = `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_${label}.pdf`;
+          const sha = crypto.createHash("sha256").update(label).digest("hex");
+          const res = await leaseDb.query<{ id: string; storage_path: string }>(
+            `INSERT INTO public.project_files (
+              project_id, owner_id, file_kind, name, mime_type, size_bytes,
+              storage_bucket, storage_path, checksum_sha256, status, deletion_state
+            ) VALUES ($1::uuid, $2::uuid, 'storage_file', $3, 'application/pdf', 1024,
+              'pdi-project-files', $4, $5, 'draft', 'active')
+            RETURNING id::text, storage_path`,
+            [PROJECT_A_UUID, USER_A_UUID, `${label}.pdf`, storagePath, sha]
+          );
+          storageObjects.add(storagePath);
+          return res.rows[0];
+        }
+
+        // Deux instances serveur indépendantes (chacune possède sa propre Map locale inFlightDeletions,
+        // prouvant que la coordination repose sur le bail transactionnel PostgreSQL !)
+        const instanceA = createSupabaseStorageService(createPgBackedSupabaseClient(), {
+          PDI_UPLOAD_TARGET: "development",
+        });
+        const instanceB = createSupabaseStorageService(createPgBackedSupabaseClient(), {
+          PDI_UPLOAD_TARGET: "development",
+        });
+
+        // 1. 2 instances concurrentes supprimant le même fichier simultanément
+        const file1 = await insertPgStorageFile("multi-instance-concurrent");
+        let storageRemoveCallCount = 0;
+        customRemoveImpl = async (paths) => {
+          storageRemoveCallCount += 1;
+          await new Promise((r) => setTimeout(r, 60));
+          for (const p of paths) storageObjects.delete(p);
+          return { data: paths, error: null };
+        };
+
+        const [resA, resB] = await Promise.all([
+          instanceA.deleteProjectFile(USER_A_UUID, file1.id, false, PROJECT_A_UUID),
+          instanceB.deleteProjectFile(USER_EDITOR_UUID, file1.id, false, PROJECT_A_UUID),
+        ]);
+
+        // Un seul appel réel à Storage.remove() grâce au bail PostgreSQL, et les 2 instances reçoivent un résultat cohérent
+        expect(storageRemoveCallCount).toBe(1);
+        expect(resA.deleted).toBe(true);
+        expect(resB.deleted).toBe(true);
+        expect([resA.alreadyDeleted, resB.alreadyDeleted].sort()).toEqual([false, true]);
+
+        const dbRow1 = await leaseDb.query<{
+          deletion_state: string;
+          deletion_lease_token: string | null;
+          deletion_lease_expires_at: string | null;
+          deletion_attempts: number;
+        }>(
+          `SELECT deletion_state, deletion_lease_token, deletion_lease_expires_at::text, deletion_attempts
+           FROM public.project_files WHERE id = $1::uuid`,
+          [file1.id]
+        );
+        expect(dbRow1.rows[0]).toEqual({
+          deletion_state: "deleted",
+          deletion_lease_token: null,
+          deletion_lease_expires_at: null,
+          deletion_attempts: 1,
+        });
+
+        // 2. Expiration de bail, crash d'une instance en cours de suppression & fencing token anti-régression
+        customRemoveImpl = null;
+        const fileCrash = await insertPgStorageFile("crash-recovery-lease");
+        const staleToken = generateFileDeletionLeaseToken("crashed-node-1");
+
+        // L'instance 1 acquiert un bail court (1000 ms) puis tombe en panne avant d'appeler Storage
+        const lease1 = await leaseDb.query<{ result: any }>(
+          `SELECT public.acquire_project_file_deletion_lease($1::uuid, $2::uuid, $3::text, 1000) AS result`,
+          [fileCrash.id, USER_A_UUID, staleToken]
+        );
+        expect(lease1.rows[0].result.outcome).toBe("acquired");
+        expect(lease1.rows[0].result.attempts).toBe(1);
+
+        // Tant que le bail de l'instance 1 n'a pas expiré, un autre appel voit `in_progress` et la réconciliation l'ignore
+        const secondAttemptWhileActive = await leaseDb.query<{ result: any }>(
+          `SELECT public.acquire_project_file_deletion_lease($1::uuid, $2::uuid, $3::text, 30000) AS result`,
+          [fileCrash.id, USER_A_UUID, generateFileDeletionLeaseToken("node-2")]
+        );
+        expect(secondAttemptWhileActive.rows[0].result.outcome).toBe("in_progress");
+
+        // Force l'expiration du bail dans PostgreSQL (simule l'écoulement de 2 secondes après le crash de node-1)
+        await leaseDb.query(
+          `UPDATE public.project_files
+           SET deletion_lease_expires_at = now() - interval '2 seconds'
+           WHERE id = $1::uuid`,
+          [fileCrash.id]
+        );
+
+        // L'instance B reprend le bail expiré et finalise la suppression (`attempts = 2`, `deletion_state = 'deleted'`)
+        const takeoverRes = await instanceB.deleteProjectFile(
+          USER_A_UUID,
+          fileCrash.id,
+          false,
+          PROJECT_A_UUID
+        );
+        expect(takeoverRes).toEqual({
+          found: true,
+          deleted: true,
+          state: "deleted",
+          alreadyDeleted: false,
+          storageOutcome: "deleted",
+          attempts: 2,
+        });
+
+        // Si l'instance 1 "zombie" se réveille en retard avec son ancien token (`staleToken`) et tente d'enregistrer un échec
+        // (`fail_project_file_deletion_lease`) ou une complétion, le fencing token la rejette (`already_deleted`)
+        // et l'état `deleted` ne régresse JAMAIS vers `deletion_pending` !
+        const lateFail = await leaseDb.query<{ result: any }>(
+          `SELECT public.fail_project_file_deletion_lease($1::uuid, $2::text, 'late timeout from crashed node-1') AS result`,
+          [fileCrash.id, staleToken]
+        );
+        expect(lateFail.rows[0].result.ok).toBe(false);
+        expect(lateFail.rows[0].result.outcome).toBe("already_deleted");
+
+        const lateComplete = await leaseDb.query<{ result: any }>(
+          `SELECT public.complete_project_file_deletion_lease($1::uuid, $2::text) AS result`,
+          [fileCrash.id, staleToken]
+        );
+        expect(lateComplete.rows[0].result.ok).toBe(true);
+        expect(lateComplete.rows[0].result.outcome).toBe("already_deleted");
+
+        // Même une requête SQL UPDATE directe exécutée par `service_role` ne peut PAS faire régresser `deleted` vers `deletion_pending` ou `active` !
+        await expect(
+          leaseDb.query(
+            `UPDATE public.project_files SET deletion_state = 'deletion_pending' WHERE id = $1::uuid`,
+            [fileCrash.id]
+          )
+        ).rejects.toThrow(/terminal deletion_state 'deleted' on project_files cannot regress/i);
+
+        await expect(
+          leaseDb.query(
+            `UPDATE public.project_files SET deletion_state = 'active' WHERE id = $1::uuid`,
+            [fileCrash.id]
+          )
+        ).rejects.toThrow(/terminal deletion_state 'deleted' on project_files cannot regress/i);
+
+        // 3. 2 workers de réconciliation concurrents (`FOR UPDATE SKIP LOCKED`)
+        const batchFiles = await Promise.all([
+          insertPgStorageFile("recon-batch-1"),
+          insertPgStorageFile("recon-batch-2"),
+          insertPgStorageFile("recon-batch-3"),
+          insertPgStorageFile("recon-batch-4"),
+        ]);
+        // Place les 4 fichiers en `deletion_pending` avec un bail expiré (prêts à être réconciliés)
+        for (const f of batchFiles) {
+          await leaseDb.query(
+            `UPDATE public.project_files
+             SET deletion_state = 'deletion_pending',
+                 deletion_requested_at = now() - interval '20 seconds',
+                 deletion_attempts = 1,
+                 deletion_lease_token = NULL,
+                 deletion_lease_expires_at = NULL
+             WHERE id = $1::uuid`,
+            [f.id]
+          );
+        }
+
+        const removedByWorkers: string[] = [];
+        customRemoveImpl = async (paths) => {
+          for (const p of paths) {
+            removedByWorkers.push(p);
+            storageObjects.delete(p);
+          }
+          return { data: paths, error: null };
+        };
+
+        // Simule 2 workers réclamant chacun un lot de 2 fichiers dans PostgreSQL via claim_pending_project_file_deletion_batch
+        const clientW1 = createPgBackedSupabaseClient();
+        const clientW2 = createPgBackedSupabaseClient();
+        const r1 = await reconcilePendingStorageDeletions(clientW1, {
+          batchSize: 2,
+          minPendingAgeMs: 1000,
+          leaseDurationMs: 30_000,
+        });
+        const r2 = await reconcilePendingStorageDeletions(clientW2, {
+          batchSize: 2,
+          minPendingAgeMs: 1000,
+          leaseDurationMs: 30_000,
+        });
+
+        expect(r1.scanned + r2.scanned).toBe(4);
+        expect(r1.finalized + r2.finalized).toBe(4);
+        expect(removedByWorkers.length).toBe(4);
+        expect(new Set(removedByWorkers).size).toBe(4); // 0 doublon de suppression Storage !
+      } finally {
+        await leaseDb.close();
+      }
+    });
+
+    it("Section 7 (P1) : vérifie l'endpoint opérationnel POST /api/admin/storage/reconcile-deletions (401 anonyme, 403 utilisateur non-Super Admin, 200 Super Admin avec validation des bornes et audit_logs) ainsi que le worker périodique", async () => {
+      const nowEpoch = Math.floor(Date.now() / 1000);
+      const makeJwt = (sub: string, email: string) =>
+        buildTestSupabaseJwt({
+          sub,
+          email,
+          aud: "authenticated",
+          role: "authenticated",
+          iss: `${TEST_SUPABASE_URL}/auth/v1`,
+          exp: nowEpoch + 3600,
+          iat: nowEpoch - 30,
+        });
+
+      const superAdminJwt = makeJwt(SUPER_ADMIN_UUID, SUPER_ADMIN_EMAIL);
+      const clientJwt = makeJwt(USER_A_UUID, USER_A_EMAIL);
+
+      const pendingRowId = "99999999-1111-4222-8333-444444444444";
+      const pendingStoragePath = `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_pending-admin-recon.pdf`;
+      const storageObjects = new Set<string>([pendingStoragePath]);
+      const auditLogs: any[] = [];
+      let fileState = "deletion_pending";
+
+      const mockSupabaseForRecon = {
+        auth: {
+          async getUser(token: string) {
+            if (token === superAdminJwt) {
+              return {
+                data: {
+                  user: {
+                    id: SUPER_ADMIN_UUID,
+                    email: SUPER_ADMIN_EMAIL,
+                    email_confirmed_at: "2026-11-23T00:00:00.000Z",
+                    user_metadata: { role: "super_admin" },
+                  },
+                },
+                error: null,
+              };
+            }
+            if (token === clientJwt) {
+              return {
+                data: {
+                  user: {
+                    id: USER_A_UUID,
+                    email: USER_A_EMAIL,
+                    email_confirmed_at: "2026-11-23T00:00:00.000Z",
+                    user_metadata: { role: "client" },
+                  },
+                },
+                error: null,
+              };
+            }
+            return { data: { user: null }, error: { message: "Invalid JWT" } };
+          },
+        },
+        async rpc(fnName: string, args: Record<string, any>) {
+          if (fnName === "claim_pending_project_file_deletion_batch") {
+            if (fileState !== "deletion_pending") {
+              return { data: [], error: null };
+            }
+            return {
+              data: [
+                {
+                  id: pendingRowId,
+                  project_id: PROJECT_A_UUID,
+                  owner_id: USER_A_UUID,
+                  file_kind: "storage_file",
+                  storage_bucket: PDI_STORAGE_BUCKET,
+                  storage_path: pendingStoragePath,
+                  deletion_state: "deletion_pending",
+                  deletion_attempts: 2,
+                  deletion_lease_token: args.p_lease_token,
+                },
+              ],
+              error: null,
+            };
+          }
+          if (fnName === "complete_project_file_deletion_lease") {
+            fileState = "deleted";
+            return { data: { ok: true, status: "deleted" }, error: null };
+          }
+          if (fnName === "fail_project_file_deletion_lease") {
+            return { data: { ok: true, status: "deletion_pending" }, error: null };
+          }
+          return { data: null, error: null };
+        },
+        from(table: string) {
+          if (table === "profiles") {
+            return {
+              select: () => ({
+                eq: (_col: string, id: string) => ({
+                  maybeSingle: async () => ({
+                    data:
+                      id === SUPER_ADMIN_UUID
+                        ? {
+                            id: SUPER_ADMIN_UUID,
+                            email: SUPER_ADMIN_EMAIL,
+                            name: "Orthogonal Super Admin",
+                            role: "super_admin",
+                            status: "active",
+                          }
+                        : {
+                            id: USER_A_UUID,
+                            email: USER_A_EMAIL,
+                            name: "User A",
+                            role: "client",
+                            status: "active",
+                          },
+                    error: null,
+                  }),
+                }),
+              }),
+            };
+          }
+          if (table === "audit_logs") {
+            return {
+              insert: async (entry: any) => {
+                auditLogs.push(entry);
+                return { data: entry, error: null };
+              },
+            };
+          }
+          return {
+            select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+            insert: async () => ({ data: null, error: null }),
+          };
+        },
+        storage: {
+          from: () => ({
+            remove: async (paths: string[]) => {
+              for (const p of paths) storageObjects.delete(p);
+              return { data: paths, error: null };
+            },
+          }),
+        },
+      } as any;
+
+      const reconGateway = {
+        verifyAccessTokenAndGetUser: async (token: string) => {
+          if (token === superAdminJwt) {
+            return {
+              id: SUPER_ADMIN_UUID,
+              email: SUPER_ADMIN_EMAIL,
+              email_confirmed_at: "2026-11-23T00:00:00.000Z",
+              user_metadata: { role: "super_admin" },
+            };
+          }
+          if (token === clientJwt) {
+            return {
+              id: USER_A_UUID,
+              email: USER_A_EMAIL,
+              email_confirmed_at: "2026-11-23T00:00:00.000Z",
+              user_metadata: { role: "client" },
+            };
+          }
+          return null;
+        },
+        findProfileByUserId: async (userId: string) => {
+          if (userId === SUPER_ADMIN_UUID) {
+            return {
+              id: SUPER_ADMIN_UUID,
+              email: SUPER_ADMIN_EMAIL,
+              name: "Orthogonal Super Admin",
+              role: "super_admin",
+              status: "active",
+            };
+          }
+          if (userId === USER_A_UUID) {
+            return {
+              id: USER_A_UUID,
+              email: USER_A_EMAIL,
+              name: "User A",
+              role: "client",
+              status: "active",
+            };
+          }
+          return null;
+        },
+        getSuperAdminOverview: async () => ({} as any),
+      };
+
+      const started = await startServer({
+        host: "127.0.0.1",
+        port: 0,
+        attachFrontend: false,
+        env: {
+          NODE_ENV: "development",
+          PDI_ENV: "development",
+          VITE_PDI_ENV: "development",
+          SUPABASE_URL: TEST_SUPABASE_URL,
+          SUPABASE_SECRET_KEY: "sb_secret_p0_test_key",
+        },
+        dependencies: {
+          supabaseAuthGateway: reconGateway as any,
+          supabaseAdminClient: mockSupabaseForRecon,
+        },
+      });
+
+      try {
+        const base = `http://127.0.0.1:${started.port}`;
+
+        // 1. Appel sans authentification -> 401
+        const unauthRes = await fetch(`${base}/api/admin/storage/reconcile-deletions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ batchSize: 10 }),
+        });
+        expect(unauthRes.status).toBe(401);
+
+        // 2. Appel par un utilisateur non-Super Admin (User A) -> 403 refusé
+        const forbiddenRes = await fetch(`${base}/api/admin/storage/reconcile-deletions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${clientJwt}`,
+          },
+          body: JSON.stringify({ batchSize: 10 }),
+        });
+        expect(forbiddenRes.status).toBe(403);
+        expect(fileState).toBe("deletion_pending");
+
+        // 3. Appel par le Super Admin avec un batchSize hors bornes (> 200) -> 400 validation error
+        const badBatchRes = await fetch(`${base}/api/admin/storage/reconcile-deletions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${superAdminJwt}`,
+          },
+          body: JSON.stringify({ batchSize: 500 }),
+        });
+        expect(badBatchRes.status).toBe(400);
+        expect((await badBatchRes.json()).code).toBe("storage/invalid-reconciliation-params");
+
+        // 4. Appel par le Super Admin avec des paramètres valides -> 200 OK, fichier réconcilié en `deleted`, audit_log enregistré
+        const okRes = await fetch(`${base}/api/admin/storage/reconcile-deletions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${superAdminJwt}`,
+          },
+          body: JSON.stringify({ batchSize: 25, minPendingAgeMs: 0, leaseDurationMs: 15_000 }),
+        });
+        expect(okRes.status).toBe(200);
+        const okJson = await okRes.json();
+        expect(okJson.ok).toBe(true);
+        expect(okJson.reconciliation).toEqual({
+          scanned: 1,
+          finalized: 1,
+          alreadyAbsent: 0,
+          stillPending: 0,
+          errors: [],
+        });
+        expect(fileState).toBe("deleted");
+        expect(storageObjects.has(pendingStoragePath)).toBe(false);
+        expect(auditLogs).toHaveLength(1);
+        expect(auditLogs[0].event_type).toBe("storage_deletions_reconciled");
+        expect(auditLogs[0].actor_user_id).toBe(SUPER_ADMIN_UUID);
+
+        // 5. Vérifie le worker périodique Hostinger KVM 2 (`startPeriodicStorageDeletionReconciliationWorker`)
+        const worker = startPeriodicStorageDeletionReconciliationWorker(mockSupabaseForRecon, {
+          intervalMs: 5_000,
+          batchSize: 10,
+        });
+        expect(worker.isRunning()).toBe(true);
+        const manualTickReport = await worker.runOnce();
+        expect(manualTickReport.scanned).toBe(0);
+        worker.stop();
+        expect(worker.isRunning()).toBe(false);
+      } finally {
+        await started.close();
+      }
+    });
+  });
 });
+
 
 

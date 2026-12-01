@@ -311,6 +311,7 @@ BEGIN
     WHERE table_schema = 'storage'
       AND table_name = 'objects'
   ) THEN
+    -- 6.1 SELECT : Lecture autorisée uniquement aux membres actifs du projet ou au Super Admin
     EXECUTE 'DROP POLICY IF EXISTS pdi_storage_select_owner_or_super_admin ON storage.objects';
     EXECUTE $pol$
       CREATE POLICY pdi_storage_select_owner_or_super_admin
@@ -318,60 +319,63 @@ BEGIN
         USING (
           bucket_id = 'pdi-project-files'
           AND (
-            split_part(name, '/', 1) = auth.uid()::text
+            (
+              split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              AND public.is_project_member((split_part(name, '/', 2))::uuid)
+            )
             OR public.is_super_admin()
           )
         )
     $pol$;
 
+    -- 6.2 INSERT : Téléversement direct client interdit dès la création (exclusivement `service_role`)
     EXECUTE 'DROP POLICY IF EXISTS pdi_storage_insert_owner_prefix_only ON storage.objects';
     EXECUTE $pol$
       CREATE POLICY pdi_storage_insert_owner_prefix_only
-        ON storage.objects FOR INSERT TO authenticated
+        ON storage.objects FOR INSERT TO service_role
         WITH CHECK (
           bucket_id = 'pdi-project-files'
-          AND split_part(name, '/', 1) = auth.uid()::text
+          AND public.is_service_role()
           AND position('..' in name) = 0
+          AND split_part(name, '/', 1) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          AND split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           AND split_part(name, '/', 3) <> ''
           AND split_part(name, '/', 4) = ''
-          AND split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          AND (public.can_edit_project(split_part(name, '/', 2)::uuid) OR public.is_super_admin())
           AND split_part(name, '/', 3) ~* '^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$'
           AND split_part(name, '/', 3) !~* '\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\.|$)'
         )
     $pol$;
 
+    -- 6.3 UPDATE : Modification directe client interdite dès la création (exclusivement `service_role`)
     EXECUTE 'DROP POLICY IF EXISTS pdi_storage_update_owner_prefix_only ON storage.objects';
     EXECUTE $pol$
       CREATE POLICY pdi_storage_update_owner_prefix_only
-        ON storage.objects FOR UPDATE TO authenticated
+        ON storage.objects FOR UPDATE TO service_role
         USING (
           bucket_id = 'pdi-project-files'
-          AND (split_part(name, '/', 1) = auth.uid()::text OR public.is_super_admin())
+          AND public.is_service_role()
         )
         WITH CHECK (
           bucket_id = 'pdi-project-files'
-          AND (split_part(name, '/', 1) = auth.uid()::text OR public.is_super_admin())
+          AND public.is_service_role()
           AND position('..' in name) = 0
+          AND split_part(name, '/', 1) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+          AND split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           AND split_part(name, '/', 3) <> ''
           AND split_part(name, '/', 4) = ''
-          AND split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          AND (public.can_edit_project(split_part(name, '/', 2)::uuid) OR public.is_super_admin())
           AND split_part(name, '/', 3) ~* '^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$'
           AND split_part(name, '/', 3) !~* '\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\.|$)'
         )
     $pol$;
 
+    -- 6.4 DELETE : Suppression directe client interdite dès la création (exclusivement `service_role`)
     EXECUTE 'DROP POLICY IF EXISTS pdi_storage_delete_owner_or_super_admin ON storage.objects';
     EXECUTE $pol$
       CREATE POLICY pdi_storage_delete_owner_or_super_admin
-        ON storage.objects FOR DELETE TO authenticated
+        ON storage.objects FOR DELETE TO service_role
         USING (
           bucket_id = 'pdi-project-files'
-          AND (
-            split_part(name, '/', 1) = auth.uid()::text
-            OR public.is_super_admin()
-          )
+          AND public.is_service_role()
         )
     $pol$;
   END IF;

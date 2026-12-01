@@ -40,6 +40,7 @@ export const MIG06_MIGRATION_FILES = [
   "supabase/migrations/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql",
   "supabase/migrations/20261129000200_mig06_disable_direct_client_storage_upload.sql",
   "supabase/migrations/20261129000300_mig06_storage_deletion_reconciliation.sql",
+  "supabase/migrations/20261129000400_mig06_distributed_deletion_lease_and_rls_auto_enable.sql",
 ] as const;
 
 export const MIG02_SUPABASE_TABLES = [
@@ -227,6 +228,8 @@ export const projectFiles = pgTable("project_files", {
   deletionRequestedBy: uuid("deletion_requested_by").references(() => supabaseProfiles.id, {
     onDelete: "set null",
   }),
+  deletionLeaseToken: text("deletion_lease_token"),
+  deletionLeaseExpiresAt: timestamp("deletion_lease_expires_at", { withTimezone: true }),
   status: text("status").notNull().default("draft"),
   dataJson: jsonb("data_json"),
   lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
