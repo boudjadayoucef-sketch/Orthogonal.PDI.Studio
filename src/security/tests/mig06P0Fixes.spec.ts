@@ -6909,24 +6909,212 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         expect(beforeMap.get("PHASE1_04_PROJECT_FILES_FILE_KIND_STORAGE_FILE_CONSTRAINT")?.verdict).toBe("FAIL");
         expect(beforeMap.get("PHASE1_09_PHASE1_RPC_FUNCTIONS_EXACT_SIGNATURES")?.verdict).toBe("FAIL");
 
-        // 3. Test anti-CREATE TABLE IF NOT EXISTS aveugle :
-        //    Si l'une des 5 tables existe déjà avec une structure incompatible (ex. colonne de mauvais type ou colonne manquante),
-        //    la migration Phase 1 DOIT échouer explicitement (ERRCODE 55000) et annuler toute la transaction.
+        // 3. MIG-06 PHASE 1/2 — FIX-01 (Section 6) : Tests de non-régression obligatoires avant application nominale :
+        //    Vérifie les scénarios 1 à 7 d'incompatibilité structurelle et démontre le ROLLBACK complet de la transaction
+        //    (les 5 tables de Phase 1 restent absentes et project_files reste à l'état MIG-02 à 23 colonnes après chaque rejet).
+        const assertPhase1RolledBackCompletely = async () => {
+          const tblCountRes = await phase1Db.query<{ cnt: number }>(`
+            SELECT count(*)::int AS cnt
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public'
+              AND c.relname IN (
+                'payment_webhook_events',
+                'app_settings',
+                'commercial_visits',
+                'notifications',
+                'interactive_diagrams'
+              )
+          `);
+          expect(tblCountRes.rows[0].cnt).toBe(0);
+
+          const pfColCountRes = await phase1Db.query<{ cnt: number }>(`
+            SELECT count(*)::int AS cnt
+            FROM pg_catalog.pg_attribute a
+            WHERE a.attrelid = to_regclass('public.project_files')
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+          `);
+          expect(pfColCountRes.rows[0].cnt).toBe(23);
+        };
+
+        // Scénario 1 : Table préexistante avec toutes les colonnes, types, NOT NULL et DEFAULT corrects, mais une PK incorrecte (PK sur (key, is_public) au lieu de (key)) -> rejetée + rollback complet
         await phase1Db.exec(`
           CREATE TABLE public.app_settings (
-            key text PRIMARY KEY,
-            value text NOT NULL
+            key text NOT NULL CHECK (key ~ '^[a-z0-9_.-]{2,96}$'),
+            value jsonb NOT NULL DEFAULT '{}'::jsonb,
+            is_public boolean NOT NULL DEFAULT false,
+            updated_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY (key, is_public)
           );
         `);
         await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
-          /MIG-06 Phase 1 structural incompatibility detected/
+          /MIG-06 Phase 1 structural incompatibility detected on Phase 1 PRIMARY KEY constraints/
         );
-        // Ferme le bloc transactionnel BEGIN avorté (et vérifie que rien de Phase 1 n'a été committé), puis nettoie la table factice incompatible
         await phase1Db.exec(`ROLLBACK;`);
         await phase1Db.exec(`DROP TABLE public.app_settings;`);
+        await assertPhase1RolledBackCompletely();
 
-        // 4. Exécute le lot SQL Phase 1
+        // Scénario 2 : Table préexistante avec colonnes et PK correctes, mais une FK incorrecte (ON DELETE CASCADE au lieu de ON DELETE SET NULL sur updated_by) -> rejetée + rollback complet
+        await phase1Db.exec(`
+          CREATE TABLE public.app_settings (
+            key text PRIMARY KEY CHECK (key ~ '^[a-z0-9_.-]{2,96}$'),
+            value jsonb NOT NULL DEFAULT '{}'::jsonb,
+            is_public boolean NOT NULL DEFAULT false,
+            updated_by uuid REFERENCES public.profiles(id) ON DELETE CASCADE,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+          );
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility detected on Phase 1 FOREIGN KEY constraints/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await phase1Db.exec(`DROP TABLE public.app_settings;`);
+        await assertPhase1RolledBackCompletely();
+
+        // Scénario 3 : Table préexistante avec colonnes, PK et FK correctes, mais contrainte CHECK manquante ou incorrecte -> rejetée + rollback complet
+        await phase1Db.exec(`
+          CREATE TABLE public.app_settings (
+            key text PRIMARY KEY CHECK (char_length(key) >= 1),
+            value jsonb NOT NULL DEFAULT '{}'::jsonb,
+            is_public boolean NOT NULL DEFAULT false,
+            updated_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+          );
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility detected on Phase 1 CHECK constraints/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await phase1Db.exec(`DROP TABLE public.app_settings;`);
+        await assertPhase1RolledBackCompletely();
+
+        // Scénario 4 : Table préexistante avec colonnes, PK, FK et CHECK corrects, mais valeur DEFAULT incorrecte (is_public DEFAULT true au lieu de false) -> rejetée + rollback complet
+        await phase1Db.exec(`
+          CREATE TABLE public.app_settings (
+            key text PRIMARY KEY CHECK (key ~ '^[a-z0-9_.-]{2,96}$'),
+            value jsonb NOT NULL DEFAULT '{}'::jsonb,
+            is_public boolean NOT NULL DEFAULT true,
+            updated_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+          );
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility detected on Phase 1 columns\/defaults/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await phase1Db.exec(`DROP TABLE public.app_settings;`);
+        await assertPhase1RolledBackCompletely();
+
+        // Scénario 5 : Table préexistante avec un index de définition incorrecte (idx_commercial_visits_created en ASC au lieu de DESC) -> rejetée sans suppression automatique + rollback complet
+        await phase1Db.exec(`
+          CREATE TABLE public.commercial_visits (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            visitor_user_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+            visitor_email text CHECK (visitor_email IS NULL OR char_length(btrim(visitor_email)) BETWEEN 3 AND 320),
+            country text CHECK (country IS NULL OR char_length(country) <= 100),
+            country_code char(2) CHECK (country_code IS NULL OR country_code ~ '^[A-Z]{2}$'),
+            city text CHECK (city IS NULL OR char_length(city) <= 100),
+            source text CHECK (source IS NULL OR char_length(source) <= 120),
+            page_path text CHECK (page_path IS NULL OR char_length(page_path) <= 255),
+            user_agent text CHECK (user_agent IS NULL OR char_length(user_agent) <= 500),
+            created_at timestamptz NOT NULL DEFAULT now()
+          );
+          CREATE INDEX idx_commercial_visits_created ON public.commercial_visits (created_at ASC);
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility detected on Phase 1 INDEX definitions/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await phase1Db.exec(`DROP TABLE public.commercial_visits;`);
+        await assertPhase1RolledBackCompletely();
+
+        // Scénario 6 : Table préexistante avec un trigger incorrect (AFTER UPDATE au lieu de BEFORE UPDATE ou fonction différente) -> détectée et rejetée sans DROP TRIGGER automatique + rollback complet
+        await phase1Db.exec(`
+          CREATE TABLE public.app_settings (
+            key text PRIMARY KEY CHECK (key ~ '^[a-z0-9_.-]{2,96}$'),
+            value jsonb NOT NULL DEFAULT '{}'::jsonb,
+            is_public boolean NOT NULL DEFAULT false,
+            updated_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+          );
+          CREATE TRIGGER trg_app_settings_set_updated_at
+            AFTER UPDATE ON public.app_settings
+            FOR EACH ROW
+            EXECUTE FUNCTION public.set_current_timestamp_updated_at();
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility detected on Phase 1 TRIGGER definitions/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await phase1Db.exec(`DROP TABLE public.app_settings;`);
+        await assertPhase1RolledBackCompletely();
+
+        // Scénario 7 : Contrainte CHECK supplémentaire et inconnue sur `project_files.file_kind` -> provoque un arrêt explicite SANS suppression de la contrainte inconnue + rollback complet
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files
+            ADD CONSTRAINT custom_unknown_file_kind_guard
+            CHECK (file_kind <> 'forbidden_custom_kind');
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /unknown or additional CHECK constraint\(s\) detected and preserved without deletion: custom_unknown_file_kind_guard/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        // Vérifie que la contrainte supplémentaire inconnue n'a PAS été supprimée
+        const unknownConStillExists = await phase1Db.query<{ cnt: number }>(`
+          SELECT count(*)::int AS cnt
+          FROM pg_catalog.pg_constraint
+          WHERE conrelid = to_regclass('public.project_files')
+            AND conname = 'custom_unknown_file_kind_guard'
+        `);
+        expect(unknownConStillExists.rows[0].cnt).toBe(1);
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files
+            DROP CONSTRAINT custom_unknown_file_kind_guard;
+        `);
+        await assertPhase1RolledBackCompletely();
+
+        // Scénario 8 : La contrainte historique attendue `project_files_file_kind_check` est remplacée proprement
+        //              SANS toucher aux autres contraintes de `project_files` (leurs OID restent strictement identiques)
+        const otherProjectFilesConstraintsBefore = await phase1Db.query<{
+          conname: string;
+          oid: number;
+        }>(`
+          SELECT conname, oid::int AS oid
+          FROM pg_catalog.pg_constraint
+          WHERE conrelid = to_regclass('public.project_files')
+            AND conname <> 'project_files_file_kind_check'
+          ORDER BY conname
+        `);
+        expect(otherProjectFilesConstraintsBefore.rows.length).toBeGreaterThanOrEqual(11);
+
+        // 4. Exécute le lot SQL Phase 1 nominal
         await phase1Db.exec(phase1Sql);
+
+        const otherProjectFilesConstraintsAfter = await phase1Db.query<{
+          conname: string;
+          oid: number;
+        }>(`
+          SELECT conname, oid::int AS oid
+          FROM pg_catalog.pg_constraint
+          WHERE conrelid = to_regclass('public.project_files')
+            AND conname NOT IN (
+              'project_files_file_kind_check',
+              'project_files_storage_bucket_check',
+              'project_files_storage_path_check',
+              'project_files_checksum_sha256_check'
+            )
+          ORDER BY conname
+        `);
+        expect(otherProjectFilesConstraintsAfter.rows).toEqual(
+          otherProjectFilesConstraintsBefore.rows
+        );
 
         // 5. Exécute les 10 contrôles du diagnostic SQL Phase 1 : tous doivent être à PASS
         const afterPhase1Diag = await phase1Db.query<{
@@ -6935,6 +7123,52 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         }>(MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL);
         expect(afterPhase1Diag.rows).toHaveLength(10);
         for (const row of afterPhase1Diag.rows) {
+          expect(row.verdict, row.check_id).toBe("PASS");
+        }
+
+        // Scénario 9 : Une colonne supplémentaire non prévue sur `project_files` provoque `FAIL` dans le diagnostic `PHASE1_03_PROJECT_FILES_PHASE1_COLUMNS`
+        //              ET est rejetée par la migration Phase 1 lors d'une réexécution
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files ADD COLUMN unexpected_extra_col text;
+        `);
+        const extraColDiag = await phase1Db.query<{
+          check_id: string;
+          verdict: string;
+        }>(MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL);
+        const extraColMap = new Map(extraColDiag.rows.map((r) => [r.check_id, r.verdict]));
+        expect(extraColMap.get("PHASE1_03_PROJECT_FILES_PHASE1_COLUMNS")).toBe("FAIL");
+
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /unexpected extra column\(s\) present: unexpected_extra_col/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files DROP COLUMN unexpected_extra_col;
+        `);
+
+        // Vérifie que `PHASE1_05_FOREIGN_KEYS_CONSTRAINTS_AND_INDEXES` vérifie les définitions réelles (et pas juste les noms/comptages) :
+        // Si un index a le bon nom mais une mauvaise définition (ex: ASC au lieu de DESC), `PHASE1_05` doit retourner `FAIL`
+        await phase1Db.exec(`
+          DROP INDEX public.idx_commercial_visits_created;
+          CREATE INDEX idx_commercial_visits_created ON public.commercial_visits (created_at ASC);
+        `);
+        const badIdxDiag = await phase1Db.query<{
+          check_id: string;
+          verdict: string;
+        }>(MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL);
+        const badIdxMap = new Map(badIdxDiag.rows.map((r) => [r.check_id, r.verdict]));
+        expect(badIdxMap.get("PHASE1_05_FOREIGN_KEYS_CONSTRAINTS_AND_INDEXES")).toBe("FAIL");
+
+        // Restaure l'index canonique DESC et vérifie que les 10 contrôles repassent à PASS
+        await phase1Db.exec(`
+          DROP INDEX public.idx_commercial_visits_created;
+          CREATE INDEX idx_commercial_visits_created ON public.commercial_visits (created_at DESC);
+        `);
+        const restoredDiag = await phase1Db.query<{
+          check_id: string;
+          verdict: string;
+        }>(MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL);
+        for (const row of restoredDiag.rows) {
           expect(row.verdict, row.check_id).toBe("PASS");
         }
 
@@ -7004,9 +7238,10 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           await phase1Db.exec("RESET ROLE;");
         }
 
-        // 10. Vérifie que l'application des migrations de Phase 2 (20261128000200 à 20261129000400)
-        //     par-dessus la Phase 1 s'enchaîne sans aucune erreur et passe les 13 contrôles finaux MIG-06
+        // 10. Scénario 10 : Vérifie qu'une Phase 1 correcte reste 100 % compatible avec les 5 migrations de Phase 2
+        //     (20261128000200 à 20261129000400) et passe les 13 contrôles finaux MIG-06
         const phase2Files = MIG06_MIGRATION_FILES.slice(4);
+        expect(phase2Files).toHaveLength(5);
         for (const relPath of phase2Files) {
           await phase1Db.exec(fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8"));
         }

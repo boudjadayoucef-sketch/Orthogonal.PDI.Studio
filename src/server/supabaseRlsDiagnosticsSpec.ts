@@ -2063,66 +2063,77 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
       LEFT JOIN pg_catalog.pg_class c
         ON c.relnamespace = n.oid AND c.relname = et.tablename AND c.relkind = 'r'
     ),
-    -- 2. Structure exacte des 5 tables créées en Phase 1 (47 colonnes exactes, 0 colonne superflue)
-    expected_phase1_columns(tablename, colname, expected_type, expected_notnull) AS (
+    -- 2. Structure exacte des 5 tables créées en Phase 1 (47 colonnes exactes, types SQL, NOT NULL, valeurs DEFAULT, 0 colonne superflue)
+    expected_phase1_columns(tablename, colname, expected_type, expected_notnull, expected_default_norm) AS (
       VALUES
-        ('payment_webhook_events', 'document_id', 'text', true),
-        ('payment_webhook_events', 'provider', 'text', true),
-        ('payment_webhook_events', 'event_id', 'text', true),
-        ('payment_webhook_events', 'event_type', 'text', true),
-        ('payment_webhook_events', 'status', 'text', true),
-        ('payment_webhook_events', 'attempt_count', 'integer', true),
-        ('payment_webhook_events', 'lease_token', 'text', false),
-        ('payment_webhook_events', 'lease_expires_at', 'timestamp with time zone', false),
-        ('payment_webhook_events', 'completed_at', 'timestamp with time zone', false),
-        ('payment_webhook_events', 'last_error_code', 'text', false),
-        ('payment_webhook_events', 'created_at', 'timestamp with time zone', true),
-        ('payment_webhook_events', 'updated_at', 'timestamp with time zone', true),
-        ('app_settings', 'key', 'text', true),
-        ('app_settings', 'value', 'jsonb', true),
-        ('app_settings', 'is_public', 'boolean', true),
-        ('app_settings', 'updated_by', 'uuid', false),
-        ('app_settings', 'created_at', 'timestamp with time zone', true),
-        ('app_settings', 'updated_at', 'timestamp with time zone', true),
-        ('commercial_visits', 'id', 'uuid', true),
-        ('commercial_visits', 'visitor_user_id', 'uuid', false),
-        ('commercial_visits', 'visitor_email', 'text', false),
-        ('commercial_visits', 'country', 'text', false),
-        ('commercial_visits', 'country_code', 'character(2)', false),
-        ('commercial_visits', 'city', 'text', false),
-        ('commercial_visits', 'source', 'text', false),
-        ('commercial_visits', 'page_path', 'text', false),
-        ('commercial_visits', 'user_agent', 'text', false),
-        ('commercial_visits', 'created_at', 'timestamp with time zone', true),
-        ('notifications', 'id', 'uuid', true),
-        ('notifications', 'recipient_user_id', 'uuid', false),
-        ('notifications', 'actor_user_id', 'uuid', false),
-        ('notifications', 'project_id', 'uuid', false),
-        ('notifications', 'title', 'text', true),
-        ('notifications', 'message', 'text', true),
-        ('notifications', 'severity', 'text', true),
-        ('notifications', 'read_at', 'timestamp with time zone', false),
-        ('notifications', 'metadata', 'jsonb', true),
-        ('notifications', 'created_at', 'timestamp with time zone', true),
-        ('interactive_diagrams', 'id', 'text', true),
-        ('interactive_diagrams', 'owner_id', 'uuid', true),
-        ('interactive_diagrams', 'project_id', 'uuid', false),
-        ('interactive_diagrams', 'title', 'text', true),
-        ('interactive_diagrams', 'category', 'text', true),
-        ('interactive_diagrams', 'is_shared', 'boolean', true),
-        ('interactive_diagrams', 'data', 'jsonb', true),
-        ('interactive_diagrams', 'created_at', 'timestamp with time zone', true),
-        ('interactive_diagrams', 'updated_at', 'timestamp with time zone', true)
+        ('payment_webhook_events', 'document_id', 'text', true, NULL),
+        ('payment_webhook_events', 'provider', 'text', true, NULL),
+        ('payment_webhook_events', 'event_id', 'text', true, NULL),
+        ('payment_webhook_events', 'event_type', 'text', true, NULL),
+        ('payment_webhook_events', 'status', 'text', true, '''processing'''),
+        ('payment_webhook_events', 'attempt_count', 'integer', true, '1'),
+        ('payment_webhook_events', 'lease_token', 'text', false, NULL),
+        ('payment_webhook_events', 'lease_expires_at', 'timestamp with time zone', false, NULL),
+        ('payment_webhook_events', 'completed_at', 'timestamp with time zone', false, NULL),
+        ('payment_webhook_events', 'last_error_code', 'text', false, NULL),
+        ('payment_webhook_events', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('payment_webhook_events', 'updated_at', 'timestamp with time zone', true, 'now'),
+        ('app_settings', 'key', 'text', true, NULL),
+        ('app_settings', 'value', 'jsonb', true, '''{}'''),
+        ('app_settings', 'is_public', 'boolean', true, 'false'),
+        ('app_settings', 'updated_by', 'uuid', false, NULL),
+        ('app_settings', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('app_settings', 'updated_at', 'timestamp with time zone', true, 'now'),
+        ('commercial_visits', 'id', 'uuid', true, 'gen_random_uuid'),
+        ('commercial_visits', 'visitor_user_id', 'uuid', false, NULL),
+        ('commercial_visits', 'visitor_email', 'text', false, NULL),
+        ('commercial_visits', 'country', 'text', false, NULL),
+        ('commercial_visits', 'country_code', 'character(2)', false, NULL),
+        ('commercial_visits', 'city', 'text', false, NULL),
+        ('commercial_visits', 'source', 'text', false, NULL),
+        ('commercial_visits', 'page_path', 'text', false, NULL),
+        ('commercial_visits', 'user_agent', 'text', false, NULL),
+        ('commercial_visits', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('notifications', 'id', 'uuid', true, 'gen_random_uuid'),
+        ('notifications', 'recipient_user_id', 'uuid', false, NULL),
+        ('notifications', 'actor_user_id', 'uuid', false, NULL),
+        ('notifications', 'project_id', 'uuid', false, NULL),
+        ('notifications', 'title', 'text', true, NULL),
+        ('notifications', 'message', 'text', true, NULL),
+        ('notifications', 'severity', 'text', true, '''info'''),
+        ('notifications', 'read_at', 'timestamp with time zone', false, NULL),
+        ('notifications', 'metadata', 'jsonb', true, '''{}'''),
+        ('notifications', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('interactive_diagrams', 'id', 'text', true, NULL),
+        ('interactive_diagrams', 'owner_id', 'uuid', true, NULL),
+        ('interactive_diagrams', 'project_id', 'uuid', false, NULL),
+        ('interactive_diagrams', 'title', 'text', true, NULL),
+        ('interactive_diagrams', 'category', 'text', true, '''general'''),
+        ('interactive_diagrams', 'is_shared', 'boolean', true, 'false'),
+        ('interactive_diagrams', 'data', 'jsonb', true, '''{}'''),
+        ('interactive_diagrams', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('interactive_diagrams', 'updated_at', 'timestamp with time zone', true, 'now')
     ),
     actual_phase1_columns AS (
       SELECT
         c.relname AS tablename,
         a.attname AS colname,
         pg_catalog.format_type(a.atttypid, a.atttypmod) AS actual_type,
-        a.attnotnull AS actual_notnull
+        a.attnotnull AS actual_notnull,
+        CASE
+          WHEN ad.adbin IS NOT NULL THEN
+            regexp_replace(
+              lower(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)),
+              '[\\s()]+|::text|::jsonb|::boolean|::integer|::uuid|::timestampwithtimezone|::timestamptz|pg_catalog\\.|public\\.',
+              '',
+              'g'
+            )
+          ELSE NULL
+        END AS actual_default_norm
       FROM pg_catalog.pg_class c
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
       JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+      LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
       WHERE n.nspname = 'public'
         AND c.relname IN (
           'payment_webhook_events',
@@ -2147,9 +2158,10 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
              OR a.colname IS NULL
              OR a.actual_type <> e.expected_type
              OR a.actual_notnull <> e.expected_notnull
+             OR a.actual_default_norm IS DISTINCT FROM e.expected_default_norm
         ) AS ok
     ),
-    -- 3. Colonnes attendues de project_files en Phase 1 (23 colonnes MIG-02 + 3 colonnes Storage Phase 1 = 26 colonnes)
+    -- 3. Colonnes attendues de project_files en Phase 1 (23 colonnes MIG-02 + 3 colonnes Storage Phase 1 = exactement 26 colonnes, 0 colonne supplémentaire)
     expected_project_files_phase1_cols(colname, expected_type, expected_notnull) AS (
       VALUES
         ('id', 'uuid', true),
@@ -2179,125 +2191,416 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
         ('storage_path', 'text', false),
         ('checksum_sha256', 'text', false)
     ),
+    actual_project_files_phase1_cols AS (
+      SELECT
+        a.attname AS colname,
+        pg_catalog.format_type(a.atttypid, a.atttypmod) AS actual_type,
+        a.attnotnull AS actual_notnull
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+      WHERE n.nspname = 'public'
+        AND c.relname = 'project_files'
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+    ),
     check_03_project_files_columns AS (
       SELECT
-        count(*) = 26
-        AND bool_and(
-          a.attname IS NOT NULL
-          AND pg_catalog.format_type(a.atttypid, a.atttypmod) = epf.expected_type
-          AND a.attnotnull = epf.expected_notnull
+        (SELECT count(*) = 26 FROM expected_project_files_phase1_cols)
+        AND (SELECT count(*) = 26 FROM actual_project_files_phase1_cols)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_project_files_phase1_cols epf
+          FULL OUTER JOIN actual_project_files_phase1_cols apf
+            ON apf.colname = epf.colname
+          WHERE epf.colname IS NULL
+             OR apf.colname IS NULL
+             OR apf.actual_type <> epf.expected_type
+             OR apf.actual_notnull <> epf.expected_notnull
         ) AS ok
-      FROM expected_project_files_phase1_cols epf
-      LEFT JOIN pg_catalog.pg_class c ON c.oid = to_regclass('public.project_files')
-      LEFT JOIN pg_catalog.pg_attribute a
-        ON a.attrelid = c.oid
-       AND a.attname = epf.colname
-       AND a.attnum > 0
-       AND NOT a.attisdropped
     ),
-    -- 4. Présence de storage_file dans la contrainte unique file_kind (exactement 5 littéraux)
+    -- 4. Présence de storage_file dans la contrainte unique project_files_file_kind_check (exactement 5 littéraux, aucune autre contrainte CHECK sur file_kind, et les 3 contraintes Storage Phase 1 exactes)
     check_04_file_kind_constraint AS (
       SELECT
-        count(*) = 1
-        AND bool_and(
-          con.conname = 'project_files_file_kind_check'
-          AND (
-            SELECT array_agg(m[1] ORDER BY m[1])
-            FROM regexp_matches(pg_catalog.pg_get_constraintdef(con.oid), '''([^'']+)''', 'g') AS m
-          ) = ARRAY['attachment', 'cad_export', 'drive_file', 'isometric', 'storage_file']::text[]
-        ) AS ok
-      FROM pg_catalog.pg_constraint con
-      JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
-      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
-      JOIN pg_catalog.pg_attribute att ON att.attrelid = rel.oid AND att.attnum = con.conkey[1]
-      WHERE nsp.nspname = 'public'
-        AND rel.relname = 'project_files'
-        AND con.contype = 'c'
-        AND cardinality(con.conkey) = 1
-        AND att.attname = 'file_kind'
-    ),
-    -- 5. Clés primaires, clés étrangères, contraintes UNIQUE/CHECK, index et triggers updated_at de Phase 1
-    expected_fks(tablename, colname, ref_table, expected_deltype) AS (
-      VALUES
-        ('app_settings', 'updated_by', 'profiles', 'n'),
-        ('commercial_visits', 'visitor_user_id', 'profiles', 'n'),
-        ('notifications', 'recipient_user_id', 'profiles', 'c'),
-        ('notifications', 'actor_user_id', 'profiles', 'n'),
-        ('notifications', 'project_id', 'projects', 'c'),
-        ('interactive_diagrams', 'owner_id', 'profiles', 'c'),
-        ('interactive_diagrams', 'project_id', 'projects', 'n')
-    ),
-    check_05_fks_constraints_indexes AS (
-      SELECT
-        -- 5a. 5 clés primaires sur les 5 nouvelles tables
         (
-          SELECT count(*) = 5
+          SELECT
+            count(*) = 1
+            AND bool_and(
+              con.conname = 'project_files_file_kind_check'
+              AND cardinality(con.conkey) = 1
+              AND (
+                SELECT array_agg(m[1] ORDER BY m[1])
+                FROM regexp_matches(pg_catalog.pg_get_constraintdef(con.oid), '''([^'']+)''', 'g') AS m
+              ) = ARRAY['attachment', 'cad_export', 'drive_file', 'isometric', 'storage_file']::text[]
+              AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()\\[\\]]+|::text', '', 'g')
+                  ~ '^checkfile_kind=anyarray''[^'']+'''
+            )
           FROM pg_catalog.pg_constraint con
           JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
           JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+          JOIN pg_catalog.pg_attribute att ON att.attrelid = rel.oid AND att.attname = 'file_kind' AND att.attnum > 0 AND NOT att.attisdropped
           WHERE nsp.nspname = 'public'
-            AND rel.relname IN (
-              'payment_webhook_events',
-              'app_settings',
-              'commercial_visits',
-              'notifications',
-              'interactive_diagrams'
+            AND rel.relname = 'project_files'
+            AND con.contype = 'c'
+            AND (
+              att.attnum = ANY(con.conkey)
+              OR pg_catalog.pg_get_constraintdef(con.oid) ~* '\\mfile_kind\\M'
             )
-            AND con.contype = 'p'
         )
-        -- 5b. Contrainte UNIQUE uq_payment_webhook_events_provider_event
         AND EXISTS (
           SELECT 1
           FROM pg_catalog.pg_constraint con
-          JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
-          JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
-          WHERE nsp.nspname = 'public'
-            AND rel.relname = 'payment_webhook_events'
-            AND con.contype = 'u'
-            AND con.conname = 'uq_payment_webhook_events_provider_event'
+          WHERE con.conrelid = to_regclass('public.project_files')
+            AND con.contype = 'c'
+            AND con.conname = 'project_files_storage_bucket_check'
+            AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
+              = regexp_replace(lower('CHECK (storage_bucket IS NULL OR char_length(btrim(storage_bucket)) >= 1 AND char_length(btrim(storage_bucket)) <= 128)'), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
         )
-        -- 5c. Les 7 clés étrangères exactes et leur règle ON DELETE ('c' = CASCADE, 'n' = SET NULL)
-        AND (
-          SELECT count(*) = 7 AND bool_and(con.oid IS NOT NULL AND con.confdeltype = efk.expected_deltype)
-          FROM expected_fks efk
-          LEFT JOIN pg_catalog.pg_class rel ON rel.oid = to_regclass('public.' || efk.tablename)
-          LEFT JOIN pg_catalog.pg_attribute att
-            ON att.attrelid = rel.oid AND att.attname = efk.colname AND att.attnum > 0
-          LEFT JOIN pg_catalog.pg_class ref_rel ON ref_rel.oid = to_regclass('public.' || efk.ref_table)
-          LEFT JOIN pg_catalog.pg_constraint con
-            ON con.conrelid = rel.oid
-           AND con.contype = 'f'
-           AND con.confrelid = ref_rel.oid
-           AND con.conkey = ARRAY[att.attnum]::smallint[]
+        AND EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_constraint con
+          WHERE con.conrelid = to_regclass('public.project_files')
+            AND con.contype = 'c'
+            AND con.conname = 'project_files_storage_path_check'
+            AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
+              = regexp_replace(lower('CHECK (storage_path IS NULL OR char_length(btrim(storage_path)) >= 1 AND char_length(btrim(storage_path)) <= 512)'), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
         )
-        -- 5d. Les 5 index Phase 1
-        AND (
-          SELECT count(*) = 5
-          FROM pg_catalog.pg_class idx
-          JOIN pg_catalog.pg_namespace nsp ON nsp.oid = idx.relnamespace
-          WHERE nsp.nspname = 'public'
-            AND idx.relkind = 'i'
-            AND idx.relname IN (
-              'idx_project_files_storage_bucket_path_unique',
-              'idx_payment_webhook_events_status_expires',
-              'idx_commercial_visits_created',
-              'idx_notifications_recipient_created',
-              'idx_interactive_diagrams_owner_updated'
-            )
+        AND EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_constraint con
+          WHERE con.conrelid = to_regclass('public.project_files')
+            AND con.contype = 'c'
+            AND con.conname = 'project_files_checksum_sha256_check'
+            AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
+              = regexp_replace(lower('CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ ''^[0-9a-fA-F]{64}$'')'), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
+        ) AS ok
+    ),
+    -- 5. Vérification complète des définitions réelles : 5 PK, 1 UNIQUE, 7 FK, 23 CHECK, 5 INDEX, 3 TRIGGERS updated_at
+    expected_pks(tablename, expected_pk_cols) AS (
+      VALUES
+        ('payment_webhook_events', ARRAY['document_id']::text[]),
+        ('app_settings', ARRAY['key']::text[]),
+        ('commercial_visits', ARRAY['id']::text[]),
+        ('notifications', ARRAY['id']::text[]),
+        ('interactive_diagrams', ARRAY['id']::text[])
+    ),
+    actual_pks AS (
+      SELECT
+        rel.relname AS tablename,
+        ARRAY(
+          SELECT att.attname::text
+          FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_catalog.pg_attribute att ON att.attrelid = rel.oid AND att.attnum = k.attnum
+          ORDER BY k.ord
+        ) AS actual_pk_cols
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+      WHERE nsp.nspname = 'public'
+        AND rel.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
         )
-        -- 5e. Les 3 triggers updated_at sur les nouvelles tables ayant updated_at
-        AND (
-          SELECT count(*) = 3
-          FROM pg_catalog.pg_trigger tg
-          JOIN pg_catalog.pg_class rel ON rel.oid = tg.tgrelid
-          JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
-          WHERE nsp.nspname = 'public'
-            AND NOT tg.tgisinternal
-            AND tg.tgname IN (
-              'trg_payment_webhook_events_set_updated_at',
-              'trg_app_settings_set_updated_at',
-              'trg_interactive_diagrams_set_updated_at'
-            )
+        AND con.contype = 'p'
+    ),
+    actual_uniques AS (
+      SELECT
+        rel.relname AS tablename,
+        con.conname,
+        ix.indisunique,
+        ARRAY(
+          SELECT att.attname::text
+          FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_catalog.pg_attribute att ON att.attrelid = rel.oid AND att.attnum = k.attnum
+          ORDER BY k.ord
+        ) AS actual_uq_cols
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+      LEFT JOIN pg_catalog.pg_index ix ON ix.indexrelid = con.conindid
+      WHERE nsp.nspname = 'public'
+        AND rel.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+        AND con.contype = 'u'
+    ),
+    expected_fks(tablename, local_cols, ref_table, ref_cols, expected_deltype) AS (
+      VALUES
+        ('app_settings', ARRAY['updated_by']::text[], 'profiles', ARRAY['id']::text[], 'n'),
+        ('commercial_visits', ARRAY['visitor_user_id']::text[], 'profiles', ARRAY['id']::text[], 'n'),
+        ('notifications', ARRAY['recipient_user_id']::text[], 'profiles', ARRAY['id']::text[], 'c'),
+        ('notifications', ARRAY['actor_user_id']::text[], 'profiles', ARRAY['id']::text[], 'n'),
+        ('notifications', ARRAY['project_id']::text[], 'projects', ARRAY['id']::text[], 'c'),
+        ('interactive_diagrams', ARRAY['owner_id']::text[], 'profiles', ARRAY['id']::text[], 'c'),
+        ('interactive_diagrams', ARRAY['project_id']::text[], 'projects', ARRAY['id']::text[], 'n')
+    ),
+    actual_fks AS (
+      SELECT
+        rel.relname AS tablename,
+        ARRAY(
+          SELECT att.attname::text
+          FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_catalog.pg_attribute att ON att.attrelid = rel.oid AND att.attnum = k.attnum
+          ORDER BY k.ord
+        ) AS local_cols,
+        ref_rel.relname AS ref_table,
+        ARRAY(
+          SELECT ratt.attname::text
+          FROM unnest(con.confkey) WITH ORDINALITY AS rk(attnum, ord)
+          JOIN pg_catalog.pg_attribute ratt ON ratt.attrelid = ref_rel.oid AND ratt.attnum = rk.attnum
+          ORDER BY rk.ord
+        ) AS ref_cols,
+        con.confdeltype::text AS actual_deltype
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+      JOIN pg_catalog.pg_class ref_rel ON ref_rel.oid = con.confrelid
+      JOIN pg_catalog.pg_namespace ref_nsp ON ref_nsp.oid = ref_rel.relnamespace
+      WHERE nsp.nspname = 'public'
+        AND ref_nsp.nspname = 'public'
+        AND rel.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+        AND con.contype = 'f'
+    ),
+    expected_checks(tablename, colname, expected_expr_raw) AS (
+      VALUES
+        ('payment_webhook_events', 'document_id', 'CHECK (char_length(btrim(document_id)) >= 8 AND char_length(btrim(document_id)) <= 160)'),
+        ('payment_webhook_events', 'provider', 'CHECK (provider = ANY (ARRAY[''paddle''::text, ''slickpay_baridimob''::text]))'),
+        ('payment_webhook_events', 'event_id', 'CHECK (char_length(btrim(event_id)) >= 1 AND char_length(btrim(event_id)) <= 160)'),
+        ('payment_webhook_events', 'event_type', 'CHECK (char_length(btrim(event_type)) >= 1 AND char_length(btrim(event_type)) <= 128)'),
+        ('payment_webhook_events', 'status', 'CHECK (status = ANY (ARRAY[''processing''::text, ''completed''::text, ''failed''::text]))'),
+        ('payment_webhook_events', 'attempt_count', 'CHECK (attempt_count >= 1)'),
+        ('payment_webhook_events', 'lease_token', 'CHECK (lease_token IS NULL OR char_length(btrim(lease_token)) >= 8 AND char_length(btrim(lease_token)) <= 128)'),
+        ('payment_webhook_events', 'last_error_code', 'CHECK (last_error_code IS NULL OR char_length(btrim(last_error_code)) >= 1 AND char_length(btrim(last_error_code)) <= 96)'),
+        ('app_settings', 'key', 'CHECK (key ~ ''^[a-z0-9_.-]{2,96}$'')'),
+        ('commercial_visits', 'visitor_email', 'CHECK (visitor_email IS NULL OR char_length(btrim(visitor_email)) >= 3 AND char_length(btrim(visitor_email)) <= 320)'),
+        ('commercial_visits', 'country', 'CHECK (country IS NULL OR char_length(country) <= 100)'),
+        ('commercial_visits', 'country_code', 'CHECK (country_code IS NULL OR country_code ~ ''^[A-Z]{2}$'')'),
+        ('commercial_visits', 'city', 'CHECK (city IS NULL OR char_length(city) <= 100)'),
+        ('commercial_visits', 'source', 'CHECK (source IS NULL OR char_length(source) <= 120)'),
+        ('commercial_visits', 'page_path', 'CHECK (page_path IS NULL OR char_length(page_path) <= 255)'),
+        ('commercial_visits', 'user_agent', 'CHECK (user_agent IS NULL OR char_length(user_agent) <= 500)'),
+        ('notifications', 'title', 'CHECK (char_length(btrim(title)) >= 1 AND char_length(btrim(title)) <= 200)'),
+        ('notifications', 'message', 'CHECK (char_length(btrim(message)) >= 1 AND char_length(btrim(message)) <= 2000)'),
+        ('notifications', 'severity', 'CHECK (severity = ANY (ARRAY[''info''::text, ''warning''::text, ''success''::text, ''critical''::text]))'),
+        ('interactive_diagrams', 'id', 'CHECK (char_length(btrim(id)) >= 1 AND char_length(btrim(id)) <= 128)'),
+        ('interactive_diagrams', 'title', 'CHECK (char_length(btrim(title)) >= 1 AND char_length(btrim(title)) <= 200)'),
+        ('interactive_diagrams', 'category', 'CHECK (char_length(btrim(category)) >= 1 AND char_length(btrim(category)) <= 80)')
+    ),
+    expected_checks_norm AS (
+      SELECT
+        tablename,
+        colname,
+        regexp_replace(lower(expected_expr_raw), '[\\s()\\[\\]]+|::text|::integer|::bpchar|::character|pg_catalog\\.', '', 'g') AS expected_norm
+      FROM expected_checks
+    ),
+    actual_checks_norm AS (
+      SELECT
+        rel.relname AS tablename,
+        CASE
+          WHEN cardinality(con.conkey) = 1 THEN att.attname::text
+          ELSE '<multi_or_table_level>'
+        END AS colname,
+        regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()\\[\\]]+|::text|::integer|::bpchar|::character|pg_catalog\\.', '', 'g') AS actual_norm
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+      LEFT JOIN pg_catalog.pg_attribute att
+        ON att.attrelid = rel.oid AND cardinality(con.conkey) = 1 AND att.attnum = con.conkey[1]
+      WHERE nsp.nspname = 'public'
+        AND rel.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+        AND con.contype = 'c'
+    ),
+    expected_indexes(indexname, tablename, expected_unique, expected_cols, expected_desc_flags, expected_pred_norm) AS (
+      VALUES
+        (
+          'idx_project_files_storage_bucket_path_unique',
+          'project_files',
+          true,
+          ARRAY['storage_bucket', 'storage_path']::text[],
+          ARRAY[false, false]::boolean[],
+          'storage_bucketisnotnullandstorage_pathisnotnull'
+        ),
+        (
+          'idx_payment_webhook_events_status_expires',
+          'payment_webhook_events',
+          false,
+          ARRAY['status', 'lease_expires_at']::text[],
+          ARRAY[false, false]::boolean[],
+          NULL
+        ),
+        (
+          'idx_commercial_visits_created',
+          'commercial_visits',
+          false,
+          ARRAY['created_at']::text[],
+          ARRAY[true]::boolean[],
+          NULL
+        ),
+        (
+          'idx_notifications_recipient_created',
+          'notifications',
+          false,
+          ARRAY['recipient_user_id', 'created_at']::text[],
+          ARRAY[false, true]::boolean[],
+          NULL
+        ),
+        (
+          'idx_interactive_diagrams_owner_updated',
+          'interactive_diagrams',
+          false,
+          ARRAY['owner_id', 'updated_at']::text[],
+          ARRAY[false, true]::boolean[],
+          NULL
+        )
+    ),
+    actual_indexes AS (
+      SELECT
+        idx_cls.relname AS indexname,
+        tbl_cls.relname AS tablename,
+        ix.indisunique AS actual_unique,
+        ARRAY(
+          SELECT att.attname::text
+          FROM unnest(ix.indkey::smallint[]) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_catalog.pg_attribute att ON att.attrelid = tbl_cls.oid AND att.attnum = k.attnum
+          WHERE k.ord <= ix.indnkeyatts
+          ORDER BY k.ord
+        ) AS actual_cols,
+        ARRAY(
+          SELECT ((ix.indoption::smallint[])[k.ord - 1] & 1) = 1
+          FROM generate_series(1, ix.indnkeyatts) AS k(ord)
+          ORDER BY k.ord
+        ) AS actual_desc_flags,
+        CASE
+          WHEN ix.indpred IS NOT NULL THEN
+            regexp_replace(lower(pg_catalog.pg_get_expr(ix.indpred, ix.indrelid)), '[\\s()]+|::text', '', 'g')
+          ELSE NULL
+        END AS actual_pred_norm
+      FROM pg_catalog.pg_index ix
+      JOIN pg_catalog.pg_class idx_cls ON idx_cls.oid = ix.indexrelid
+      JOIN pg_catalog.pg_class tbl_cls ON tbl_cls.oid = ix.indrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = idx_cls.relnamespace
+      WHERE nsp.nspname = 'public'
+        AND idx_cls.relname IN (
+          'idx_project_files_storage_bucket_path_unique',
+          'idx_payment_webhook_events_status_expires',
+          'idx_commercial_visits_created',
+          'idx_notifications_recipient_created',
+          'idx_interactive_diagrams_owner_updated'
+        )
+    ),
+    expected_triggers(tgname, tablename) AS (
+      VALUES
+        ('trg_payment_webhook_events_set_updated_at', 'payment_webhook_events'),
+        ('trg_app_settings_set_updated_at', 'app_settings'),
+        ('trg_interactive_diagrams_set_updated_at', 'interactive_diagrams')
+    ),
+    actual_triggers AS (
+      SELECT
+        tg.tgname,
+        rel.relname AS tablename,
+        tg.tgfoid,
+        tg.tgtype,
+        tg.tgenabled::text AS tgenabled
+      FROM pg_catalog.pg_trigger tg
+      JOIN pg_catalog.pg_class rel ON rel.oid = tg.tgrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+      WHERE nsp.nspname = 'public'
+        AND NOT tg.tgisinternal
+        AND rel.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+    ),
+    check_05_fks_constraints_indexes AS (
+      SELECT
+        -- 5a. 5 clés primaires exactes et leurs colonnes exactes
+        (SELECT count(*) = 5 FROM actual_pks)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_pks e
+          FULL OUTER JOIN actual_pks a ON a.tablename = e.tablename
+          WHERE e.tablename IS NULL
+             OR a.tablename IS NULL
+             OR a.actual_pk_cols IS DISTINCT FROM e.expected_pk_cols
+        )
+        -- 5b. Contrainte UNIQUE uq_payment_webhook_events_provider_event sur (provider, event_id)
+        AND (SELECT count(*) = 1 FROM actual_uniques)
+        AND EXISTS (
+          SELECT 1
+          FROM actual_uniques u
+          WHERE u.tablename = 'payment_webhook_events'
+            AND u.conname = 'uq_payment_webhook_events_provider_event'
+            AND u.indisunique IS TRUE
+            AND u.actual_uq_cols = ARRAY['provider', 'event_id']::text[]
+        )
+        -- 5c. Les 7 clés étrangères exactes (colonnes locales, tables/colonnes cibles et règle ON DELETE)
+        AND (SELECT count(*) = 7 FROM actual_fks)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_fks e
+          FULL OUTER JOIN actual_fks a
+            ON a.tablename = e.tablename AND a.local_cols = e.local_cols
+          WHERE e.tablename IS NULL
+             OR a.tablename IS NULL
+             OR a.ref_table IS DISTINCT FROM e.ref_table
+             OR a.ref_cols IS DISTINCT FROM e.ref_cols
+             OR a.actual_deltype IS DISTINCT FROM e.expected_deltype
+        )
+        -- 5d. Les 22 contraintes CHECK exactes sur les 5 nouvelles tables (8 + 1 + 7 + 3 + 3)
+        AND (SELECT count(*) = 22 FROM actual_checks_norm)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_checks_norm e
+          FULL OUTER JOIN actual_checks_norm a
+            ON a.tablename = e.tablename AND a.colname = e.colname AND a.actual_norm = e.expected_norm
+          WHERE e.expected_norm IS NULL OR a.actual_norm IS NULL
+        )
+        -- 5e. Les 5 index Phase 1 exacts (colonnes, ordre ASC/DESC, unicité, prédicat)
+        AND (SELECT count(*) = 5 FROM actual_indexes)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_indexes e
+          LEFT JOIN actual_indexes a ON a.indexname = e.indexname AND a.tablename = e.tablename
+          WHERE a.indexname IS NULL
+             OR a.actual_unique IS DISTINCT FROM e.expected_unique
+             OR a.actual_cols IS DISTINCT FROM e.expected_cols
+             OR a.actual_desc_flags IS DISTINCT FROM e.expected_desc_flags
+             OR a.actual_pred_norm IS DISTINCT FROM e.expected_pred_norm
+        )
+        -- 5f. Les 3 triggers updated_at exacts (table, fonction set_current_timestamp_updated_at, BEFORE UPDATE FOR EACH ROW)
+        AND (SELECT count(*) = 3 FROM actual_triggers)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_triggers e
+          FULL OUTER JOIN actual_triggers a
+            ON a.tgname = e.tgname AND a.tablename = e.tablename
+          WHERE e.tgname IS NULL
+             OR a.tgname IS NULL
+             OR a.tgfoid IS DISTINCT FROM to_regprocedure('public.set_current_timestamp_updated_at()')
+             OR a.tgtype <> 19
+             OR a.tgenabled <> 'O'
         ) AS ok
     ),
     -- 6. RLS ENABLE et FORCE sur les 5 nouvelles tables
