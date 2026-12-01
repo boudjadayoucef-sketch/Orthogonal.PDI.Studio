@@ -382,6 +382,97 @@ export const feedback = pgTable("feedback", {
 });
 
 // =============================================================================
+// 6. TABLES MIG-06 — PHASE 1 (COMPLÉTION DU SCHÉMA SUPABASE)
+// =============================================================================
+
+// 6.1 public.payment_webhook_events
+export const paymentWebhookEvents = pgTable(
+  "payment_webhook_events",
+  {
+    documentId: text("document_id").primaryKey(),
+    provider: text("provider").notNull(),
+    eventId: text("event_id").notNull(),
+    eventType: text("event_type").notNull(),
+    status: text("status").notNull().default("processing"),
+    attemptCount: integer("attempt_count").notNull().default(1),
+    leaseToken: text("lease_token"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    lastErrorCode: text("last_error_code"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("uq_payment_webhook_events_provider_event").on(table.provider, table.eventId),
+  ]
+);
+
+// 6.2 public.app_settings
+export const appSettings = pgTable("app_settings", {
+  key: text("key").primaryKey(),
+  value: jsonb("value").notNull().default({}),
+  isPublic: boolean("is_public").notNull().default(false),
+  updatedBy: uuid("updated_by").references(() => supabaseProfiles.id, {
+    onDelete: "set null",
+  }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 6.3 public.commercial_visits
+export const commercialVisits = pgTable("commercial_visits", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  visitorUserId: uuid("visitor_user_id").references(() => supabaseProfiles.id, {
+    onDelete: "set null",
+  }),
+  visitorEmail: text("visitor_email"),
+  country: text("country"),
+  countryCode: char("country_code", { length: 2 }),
+  city: text("city"),
+  source: text("source"),
+  pagePath: text("page_path"),
+  userAgent: text("user_agent"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 6.4 public.notifications
+export const notifications = pgTable("notifications", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  recipientUserId: uuid("recipient_user_id").references(() => supabaseProfiles.id, {
+    onDelete: "cascade",
+  }),
+  actorUserId: uuid("actor_user_id").references(() => supabaseProfiles.id, {
+    onDelete: "set null",
+  }),
+  projectId: uuid("project_id").references(() => supabaseProjects.id, {
+    onDelete: "cascade",
+  }),
+  title: text("title").notNull(),
+  message: text("message").notNull(),
+  severity: text("severity").notNull().default("info"),
+  readAt: timestamp("read_at", { withTimezone: true }),
+  metadata: jsonb("metadata").notNull().default({}),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// 6.5 public.interactive_diagrams
+export const interactiveDiagrams = pgTable("interactive_diagrams", {
+  id: text("id").primaryKey(),
+  ownerId: uuid("owner_id")
+    .notNull()
+    .references(() => supabaseProfiles.id, { onDelete: "cascade" }),
+  projectId: uuid("project_id").references(() => supabaseProjects.id, {
+    onDelete: "set null",
+  }),
+  title: text("title").notNull(),
+  category: text("category").notNull().default("general"),
+  isShared: boolean("is_shared").notNull().default(false),
+  data: jsonb("data").notNull().default({}),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+// =============================================================================
 // RELATIONS DRIZZLE
 // =============================================================================
 

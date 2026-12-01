@@ -1,31 +1,185 @@
 -- =============================================================================
--- ORTHOGONAL PD&I STUDIO — MIG-06 (01/02)
--- Migration SQL versionnée : Complétion du schéma PostgreSQL Supabase-only
+-- ORTHOGONAL PD&I STUDIO — MIG-06 — PHASE 1/2
+-- Migration SQL versionnée : Alignement du schéma, extension Storage de
+-- `public.project_files`, création des 5 tables absentes et RPC transactionnelles
+-- de paiement / webhook / licence.
 --
--- Objectif :
---   Remplacer définitivement les dernières collections Firestore (`payment_webhook_events`,
---   `settings`, `commercial_visits`, `notifications`, `plans` / diagrammes) et fournir
---   les fonctions PostgreSQL transactionnelles atomiques pour :
---     - l'idempotence durable des webhooks Paddle / SlickPay avec lease fencing (`FOR UPDATE`),
---     - l'association atomique commande <-> transaction paiement (`public.payments`),
---     - l'activation atomique de clés de licence (`public.license_keys`),
---     - le suivi des fichiers privés Supabase Storage dans `public.project_files`.
+-- Périmètre exclusif de la Phase 1 :
+--   A. Création et vérification structurelle stricte des 5 tables absentes :
+--      1. `public.payment_webhook_events` (idempotence durable des webhooks)
+--      2. `public.app_settings` (configuration applicative & restrictions géo)
+--      3. `public.commercial_visits` (suivi des visites commerciales)
+--      4. `public.notifications` (notifications projet & supervision)
+--      5. `public.interactive_diagrams` (plans & schémas interactifs)
+--   B. Extension contrôlée de `public.project_files` :
+--      - `storage_bucket`, `storage_path`, `checksum_sha256`
+--      - contrainte `project_files_file_kind_check` incluant `'storage_file'`
+--      - index unique partiel `idx_project_files_storage_bucket_path_unique`
+--      (Les colonnes de cycle de suppression et de bail distribué appartiennent
+--       exclusivement à la Phase 2 et ne sont pas créées ici.)
+--   C. Sécurité initiale deny-by-default sur les 5 nouvelles tables :
+--      - `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY`
+--      - `REVOKE ALL` pour `PUBLIC`, `anon` et `authenticated`
+--      - `GRANT ALL` uniquement pour `service_role`
+--      (Aucune politique RLS métier ni politique Storage n'est créée en Phase 1.)
+--   D. Les 5 fonctions RPC transactionnelles de Phase 1 (`service_role` uniquement) :
+--      - `public.acquire_webhook_event_lease(text, text, text, text, text, integer)`
+--      - `public.associate_paddle_order_atomic(text, text, text, text, text, uuid, text, text, text, jsonb)`
+--      - `public.complete_webhook_event_lease(text, text)`
+--      - `public.fail_webhook_event_lease(text, text, text)`
+--      - `public.activate_license_key_atomic(uuid, text, text)`
 --
 -- Garanties :
---   - Non destructif (`IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`).
---   - Reproductible sur PostgreSQL 15+ / Supabase / PGlite.
---   - Zéro secret API, zéro mot de passe, zéro donnée bancaire brute stockés en base.
+--   - Transaction unique (`BEGIN` ... `COMMIT`) sans état intermédiaire partiel.
+--   - Aucun `CREATE TABLE IF NOT EXISTS` masquant une divergence de structure :
+--     si une table existe déjà avec une structure incompatible, la transaction
+--     est immédiatement interrompue par une erreur explicite (`ERRCODE = '55000'`).
+--   - Aucune modification des politiques RLS des 12 tables MIG-02, de
+--     `public.rls_auto_enable()`, de `storage.objects` ou du bucket Storage.
 -- =============================================================================
 
--- -----------------------------------------------------------------------------
--- 1. EXTENSION NON DESTRUCTIVE DE `public.project_files` POUR SUPABASE STORAGE
--- -----------------------------------------------------------------------------
-ALTER TABLE public.project_files
-  ADD COLUMN IF NOT EXISTS storage_bucket text CHECK (storage_bucket IS NULL OR char_length(btrim(storage_bucket)) BETWEEN 1 AND 128),
-  ADD COLUMN IF NOT EXISTS storage_path text CHECK (storage_path IS NULL OR char_length(btrim(storage_path)) BETWEEN 1 AND 512),
-  ADD COLUMN IF NOT EXISTS checksum_sha256 text CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ '^[0-9a-fA-F]{64}$');
+BEGIN;
 
--- Mise à jour idempotente et exacte de la contrainte CHECK sur `file_kind` (MIG-06-P0-FIX-02 & MIG-06-REMOTE-ALIGNMENT-06) :
+-- -----------------------------------------------------------------------------
+-- 0. PRÉ-CONTRÔLE DES PRÉREQUIS MIG-02 (SANS MODIFICATION DES 12 TABLES MIG-02)
+-- -----------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_missing_tables text[];
+BEGIN
+  SELECT array_agg(t.tablename ORDER BY t.tablename)
+  INTO v_missing_tables
+  FROM (
+    VALUES
+      ('profiles'),
+      ('user_identity_mappings'),
+      ('projects'),
+      ('project_members'),
+      ('project_files'),
+      ('license_keys'),
+      ('subscriptions'),
+      ('payments'),
+      ('connection_logs'),
+      ('subscriber_usage'),
+      ('audit_logs'),
+      ('feedback')
+  ) AS t(tablename)
+  WHERE to_regclass('public.' || t.tablename) IS NULL;
+
+  IF v_missing_tables IS NOT NULL AND cardinality(v_missing_tables) > 0 THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 prerequisite failure: missing MIG-02 core tables: %', array_to_string(v_missing_tables, ', ')
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF to_regprocedure('public.set_current_timestamp_updated_at()') IS NULL THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 prerequisite failure: missing function public.set_current_timestamp_updated_at().'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF to_regprocedure('public.is_service_role()') IS NULL THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 prerequisite failure: missing function public.is_service_role().'
+      USING ERRCODE = '55000';
+  END IF;
+END
+$$;
+
+-- -----------------------------------------------------------------------------
+-- 1. EXTENSION CONTRÔLÉE DE `public.project_files` POUR SUPABASE STORAGE
+--    (Colonnes `storage_bucket`, `storage_path`, `checksum_sha256` et ajout de
+--     `storage_file` à `project_files_file_kind_check`)
+-- -----------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_att_type text;
+  v_att_notnull boolean;
+BEGIN
+  -- 1.1 storage_bucket
+  SELECT pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull
+  INTO v_att_type, v_att_notnull
+  FROM pg_catalog.pg_attribute a
+  WHERE a.attrelid = 'public.project_files'::regclass
+    AND a.attname = 'storage_bucket'
+    AND a.attnum > 0
+    AND NOT a.attisdropped;
+
+  IF NOT FOUND THEN
+    ALTER TABLE public.project_files
+      ADD COLUMN storage_bucket text;
+  ELSIF v_att_type <> 'text' OR v_att_notnull IS TRUE THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on public.project_files.storage_bucket: expected nullable text, found type=% notnull=%', v_att_type, v_att_notnull
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_constraint con
+    WHERE con.conrelid = 'public.project_files'::regclass
+      AND con.conname = 'project_files_storage_bucket_check'
+  ) THEN
+    ALTER TABLE public.project_files
+      ADD CONSTRAINT project_files_storage_bucket_check
+      CHECK (storage_bucket IS NULL OR char_length(btrim(storage_bucket)) BETWEEN 1 AND 128);
+  END IF;
+
+  -- 1.2 storage_path
+  SELECT pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull
+  INTO v_att_type, v_att_notnull
+  FROM pg_catalog.pg_attribute a
+  WHERE a.attrelid = 'public.project_files'::regclass
+    AND a.attname = 'storage_path'
+    AND a.attnum > 0
+    AND NOT a.attisdropped;
+
+  IF NOT FOUND THEN
+    ALTER TABLE public.project_files
+      ADD COLUMN storage_path text;
+  ELSIF v_att_type <> 'text' OR v_att_notnull IS TRUE THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on public.project_files.storage_path: expected nullable text, found type=% notnull=%', v_att_type, v_att_notnull
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_constraint con
+    WHERE con.conrelid = 'public.project_files'::regclass
+      AND con.conname = 'project_files_storage_path_check'
+  ) THEN
+    ALTER TABLE public.project_files
+      ADD CONSTRAINT project_files_storage_path_check
+      CHECK (storage_path IS NULL OR char_length(btrim(storage_path)) BETWEEN 1 AND 512);
+  END IF;
+
+  -- 1.3 checksum_sha256
+  SELECT pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull
+  INTO v_att_type, v_att_notnull
+  FROM pg_catalog.pg_attribute a
+  WHERE a.attrelid = 'public.project_files'::regclass
+    AND a.attname = 'checksum_sha256'
+    AND a.attnum > 0
+    AND NOT a.attisdropped;
+
+  IF NOT FOUND THEN
+    ALTER TABLE public.project_files
+      ADD COLUMN checksum_sha256 text;
+  ELSIF v_att_type <> 'text' OR v_att_notnull IS TRUE THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on public.project_files.checksum_sha256: expected nullable text, found type=% notnull=%', v_att_type, v_att_notnull
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_constraint con
+    WHERE con.conrelid = 'public.project_files'::regclass
+      AND con.conname = 'project_files_checksum_sha256_check'
+  ) THEN
+    ALTER TABLE public.project_files
+      ADD CONSTRAINT project_files_checksum_sha256_check
+      CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ '^[0-9a-fA-F]{64}$');
+  END IF;
+END
+$$;
+
+-- Mise à jour idempotente et exacte de la contrainte CHECK sur `file_kind` :
 -- cible uniquement les contraintes CHECK mono-colonne sur `file_kind` (via `conkey`),
 -- vérifie que l'ensemble exact des littéraux autorisés est égal aux 5 valeurs
 -- {'attachment','cad_export','drive_file','isometric','storage_file'} (sans aucune valeur supplémentaire),
@@ -92,21 +246,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_project_files_storage_bucket_path_unique
 -- Remplace définitivement Firestore `payment_webhook_events`.
 -- Zéro secret webhook, zéro signature HMAC, zéro corps brut stocké.
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS public.payment_webhook_events (
-  document_id text PRIMARY KEY CHECK (char_length(btrim(document_id)) BETWEEN 8 AND 160),
-  provider text NOT NULL CHECK (provider IN ('paddle', 'slickpay_baridimob')),
-  event_id text NOT NULL CHECK (char_length(btrim(event_id)) BETWEEN 1 AND 160),
-  event_type text NOT NULL CHECK (char_length(btrim(event_type)) BETWEEN 1 AND 128),
-  status text NOT NULL DEFAULT 'processing' CHECK (status IN ('processing', 'completed', 'failed')),
-  attempt_count integer NOT NULL DEFAULT 1 CHECK (attempt_count >= 1),
-  lease_token text CHECK (lease_token IS NULL OR char_length(btrim(lease_token)) BETWEEN 8 AND 128),
-  lease_expires_at timestamptz,
-  completed_at timestamptz,
-  last_error_code text CHECK (last_error_code IS NULL OR char_length(btrim(last_error_code)) BETWEEN 1 AND 96),
-  created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT uq_payment_webhook_events_provider_event UNIQUE (provider, event_id)
-);
+DO $$
+BEGIN
+  IF to_regclass('public.payment_webhook_events') IS NULL THEN
+    CREATE TABLE public.payment_webhook_events (
+      document_id text PRIMARY KEY CHECK (char_length(btrim(document_id)) BETWEEN 8 AND 160),
+      provider text NOT NULL CHECK (provider IN ('paddle', 'slickpay_baridimob')),
+      event_id text NOT NULL CHECK (char_length(btrim(event_id)) BETWEEN 1 AND 160),
+      event_type text NOT NULL CHECK (char_length(btrim(event_type)) BETWEEN 1 AND 128),
+      status text NOT NULL DEFAULT 'processing' CHECK (status IN ('processing', 'completed', 'failed')),
+      attempt_count integer NOT NULL DEFAULT 1 CHECK (attempt_count >= 1),
+      lease_token text CHECK (lease_token IS NULL OR char_length(btrim(lease_token)) BETWEEN 8 AND 128),
+      lease_expires_at timestamptz,
+      completed_at timestamptz,
+      last_error_code text CHECK (last_error_code IS NULL OR char_length(btrim(last_error_code)) BETWEEN 1 AND 96),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      CONSTRAINT uq_payment_webhook_events_provider_event UNIQUE (provider, event_id)
+    );
+  END IF;
+END
+$$;
 
 CREATE INDEX IF NOT EXISTS idx_payment_webhook_events_status_expires
   ON public.payment_webhook_events (status, lease_expires_at);
@@ -121,14 +281,20 @@ CREATE TRIGGER trg_payment_webhook_events_set_updated_at
 -- 3. `public.app_settings` (CONFIGURATION APPLICATIVE & RESTRICTIONS GÉO)
 -- Remplace Firestore `settings/country_restrictions` et `settings/payment_gateway`.
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS public.app_settings (
-  key text PRIMARY KEY CHECK (key ~ '^[a-z0-9_.-]{2,96}$'),
-  value jsonb NOT NULL DEFAULT '{}'::jsonb,
-  is_public boolean NOT NULL DEFAULT false,
-  updated_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now()
-);
+DO $$
+BEGIN
+  IF to_regclass('public.app_settings') IS NULL THEN
+    CREATE TABLE public.app_settings (
+      key text PRIMARY KEY CHECK (key ~ '^[a-z0-9_.-]{2,96}$'),
+      value jsonb NOT NULL DEFAULT '{}'::jsonb,
+      is_public boolean NOT NULL DEFAULT false,
+      updated_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  END IF;
+END
+$$;
 
 DROP TRIGGER IF EXISTS trg_app_settings_set_updated_at ON public.app_settings;
 CREATE TRIGGER trg_app_settings_set_updated_at
@@ -140,18 +306,24 @@ CREATE TRIGGER trg_app_settings_set_updated_at
 -- 4. `public.commercial_visits` (SUIVI DES VISITES COMMERCIALES)
 -- Remplace Firestore `commercial_visits`.
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS public.commercial_visits (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  visitor_user_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
-  visitor_email text CHECK (visitor_email IS NULL OR char_length(btrim(visitor_email)) BETWEEN 3 AND 320),
-  country text CHECK (country IS NULL OR char_length(country) <= 100),
-  country_code char(2) CHECK (country_code IS NULL OR country_code ~ '^[A-Z]{2}$'),
-  city text CHECK (city IS NULL OR char_length(city) <= 100),
-  source text CHECK (source IS NULL OR char_length(source) <= 120),
-  page_path text CHECK (page_path IS NULL OR char_length(page_path) <= 255),
-  user_agent text CHECK (user_agent IS NULL OR char_length(user_agent) <= 500),
-  created_at timestamptz NOT NULL DEFAULT now()
-);
+DO $$
+BEGIN
+  IF to_regclass('public.commercial_visits') IS NULL THEN
+    CREATE TABLE public.commercial_visits (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      visitor_user_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+      visitor_email text CHECK (visitor_email IS NULL OR char_length(btrim(visitor_email)) BETWEEN 3 AND 320),
+      country text CHECK (country IS NULL OR char_length(country) <= 100),
+      country_code char(2) CHECK (country_code IS NULL OR country_code ~ '^[A-Z]{2}$'),
+      city text CHECK (city IS NULL OR char_length(city) <= 100),
+      source text CHECK (source IS NULL OR char_length(source) <= 120),
+      page_path text CHECK (page_path IS NULL OR char_length(page_path) <= 255),
+      user_agent text CHECK (user_agent IS NULL OR char_length(user_agent) <= 500),
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  END IF;
+END
+$$;
 
 CREATE INDEX IF NOT EXISTS idx_commercial_visits_created
   ON public.commercial_visits (created_at DESC);
@@ -160,18 +332,24 @@ CREATE INDEX IF NOT EXISTS idx_commercial_visits_created
 -- 5. `public.notifications` (NOTIFICATIONS PROJET & SUPERVISION)
 -- Remplace Firestore `notifications`.
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS public.notifications (
-  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  recipient_user_id uuid REFERENCES public.profiles(id) ON DELETE CASCADE,
-  actor_user_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
-  project_id uuid REFERENCES public.projects(id) ON DELETE CASCADE,
-  title text NOT NULL CHECK (char_length(btrim(title)) BETWEEN 1 AND 200),
-  message text NOT NULL CHECK (char_length(btrim(message)) BETWEEN 1 AND 2000),
-  severity text NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'warning', 'success', 'critical')),
-  read_at timestamptz,
-  metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
-  created_at timestamptz NOT NULL DEFAULT now()
-);
+DO $$
+BEGIN
+  IF to_regclass('public.notifications') IS NULL THEN
+    CREATE TABLE public.notifications (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      recipient_user_id uuid REFERENCES public.profiles(id) ON DELETE CASCADE,
+      actor_user_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+      project_id uuid REFERENCES public.projects(id) ON DELETE CASCADE,
+      title text NOT NULL CHECK (char_length(btrim(title)) BETWEEN 1 AND 200),
+      message text NOT NULL CHECK (char_length(btrim(message)) BETWEEN 1 AND 2000),
+      severity text NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'warning', 'success', 'critical')),
+      read_at timestamptz,
+      metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+  END IF;
+END
+$$;
 
 CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created
   ON public.notifications (recipient_user_id, created_at DESC);
@@ -180,17 +358,23 @@ CREATE INDEX IF NOT EXISTS idx_notifications_recipient_created
 -- 6. `public.interactive_diagrams` (PLANS & SCHÉMAS INTERACTIFS)
 -- Remplace Firestore `plans` utilisé par `InteractiveDiagrams.tsx`.
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS public.interactive_diagrams (
-  id text PRIMARY KEY CHECK (char_length(btrim(id)) BETWEEN 1 AND 128),
-  owner_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-  project_id uuid REFERENCES public.projects(id) ON DELETE SET NULL,
-  title text NOT NULL CHECK (char_length(btrim(title)) BETWEEN 1 AND 200),
-  category text NOT NULL DEFAULT 'general' CHECK (char_length(btrim(category)) BETWEEN 1 AND 80),
-  is_shared boolean NOT NULL DEFAULT false,
-  data jsonb NOT NULL DEFAULT '{}'::jsonb,
-  created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now()
-);
+DO $$
+BEGIN
+  IF to_regclass('public.interactive_diagrams') IS NULL THEN
+    CREATE TABLE public.interactive_diagrams (
+      id text PRIMARY KEY CHECK (char_length(btrim(id)) BETWEEN 1 AND 128),
+      owner_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
+      project_id uuid REFERENCES public.projects(id) ON DELETE SET NULL,
+      title text NOT NULL CHECK (char_length(btrim(title)) BETWEEN 1 AND 200),
+      category text NOT NULL DEFAULT 'general' CHECK (char_length(btrim(category)) BETWEEN 1 AND 80),
+      is_shared boolean NOT NULL DEFAULT false,
+      data jsonb NOT NULL DEFAULT '{}'::jsonb,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  END IF;
+END
+$$;
 
 CREATE INDEX IF NOT EXISTS idx_interactive_diagrams_owner_updated
   ON public.interactive_diagrams (owner_id, updated_at DESC);
@@ -201,11 +385,201 @@ CREATE TRIGGER trg_interactive_diagrams_set_updated_at
   FOR EACH ROW
   EXECUTE FUNCTION public.set_current_timestamp_updated_at();
 
+-- -----------------------------------------------------------------------------
+-- 6.5 VÉRIFICATION STRUCTURELLE EXPLICITE DES 5 TABLES PHASE 1
+--     Empêche toute table préexistante incompatible d'être silencieusement
+--     ignorée lors d'une exécution ou réexécution.
+-- -----------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_mismatch text;
+BEGIN
+  -- 1. Vérification des 47 colonnes attendues (nom, type SQL exact, NOT NULL)
+  WITH expected_cols(tablename, colname, expected_type, expected_notnull) AS (
+    VALUES
+      -- payment_webhook_events (12 colonnes)
+      ('payment_webhook_events', 'document_id', 'text', true),
+      ('payment_webhook_events', 'provider', 'text', true),
+      ('payment_webhook_events', 'event_id', 'text', true),
+      ('payment_webhook_events', 'event_type', 'text', true),
+      ('payment_webhook_events', 'status', 'text', true),
+      ('payment_webhook_events', 'attempt_count', 'integer', true),
+      ('payment_webhook_events', 'lease_token', 'text', false),
+      ('payment_webhook_events', 'lease_expires_at', 'timestamp with time zone', false),
+      ('payment_webhook_events', 'completed_at', 'timestamp with time zone', false),
+      ('payment_webhook_events', 'last_error_code', 'text', false),
+      ('payment_webhook_events', 'created_at', 'timestamp with time zone', true),
+      ('payment_webhook_events', 'updated_at', 'timestamp with time zone', true),
+      -- app_settings (6 colonnes)
+      ('app_settings', 'key', 'text', true),
+      ('app_settings', 'value', 'jsonb', true),
+      ('app_settings', 'is_public', 'boolean', true),
+      ('app_settings', 'updated_by', 'uuid', false),
+      ('app_settings', 'created_at', 'timestamp with time zone', true),
+      ('app_settings', 'updated_at', 'timestamp with time zone', true),
+      -- commercial_visits (10 colonnes)
+      ('commercial_visits', 'id', 'uuid', true),
+      ('commercial_visits', 'visitor_user_id', 'uuid', false),
+      ('commercial_visits', 'visitor_email', 'text', false),
+      ('commercial_visits', 'country', 'text', false),
+      ('commercial_visits', 'country_code', 'character(2)', false),
+      ('commercial_visits', 'city', 'text', false),
+      ('commercial_visits', 'source', 'text', false),
+      ('commercial_visits', 'page_path', 'text', false),
+      ('commercial_visits', 'user_agent', 'text', false),
+      ('commercial_visits', 'created_at', 'timestamp with time zone', true),
+      -- notifications (10 colonnes)
+      ('notifications', 'id', 'uuid', true),
+      ('notifications', 'recipient_user_id', 'uuid', false),
+      ('notifications', 'actor_user_id', 'uuid', false),
+      ('notifications', 'project_id', 'uuid', false),
+      ('notifications', 'title', 'text', true),
+      ('notifications', 'message', 'text', true),
+      ('notifications', 'severity', 'text', true),
+      ('notifications', 'read_at', 'timestamp with time zone', false),
+      ('notifications', 'metadata', 'jsonb', true),
+      ('notifications', 'created_at', 'timestamp with time zone', true),
+      -- interactive_diagrams (9 colonnes)
+      ('interactive_diagrams', 'id', 'text', true),
+      ('interactive_diagrams', 'owner_id', 'uuid', true),
+      ('interactive_diagrams', 'project_id', 'uuid', false),
+      ('interactive_diagrams', 'title', 'text', true),
+      ('interactive_diagrams', 'category', 'text', true),
+      ('interactive_diagrams', 'is_shared', 'boolean', true),
+      ('interactive_diagrams', 'data', 'jsonb', true),
+      ('interactive_diagrams', 'created_at', 'timestamp with time zone', true),
+      ('interactive_diagrams', 'updated_at', 'timestamp with time zone', true)
+  ),
+  actual_cols AS (
+    SELECT
+      c.relname AS tablename,
+      a.attname AS colname,
+      pg_catalog.format_type(a.atttypid, a.atttypmod) AS actual_type,
+      a.attnotnull AS actual_notnull
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+    WHERE n.nspname = 'public'
+      AND c.relname IN (
+        'payment_webhook_events',
+        'app_settings',
+        'commercial_visits',
+        'notifications',
+        'interactive_diagrams'
+      )
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+  ),
+  diffs AS (
+    SELECT
+      format(
+        'table=%s col=%s expected=(%s, notnull=%s) actual=(%s, notnull=%s)',
+        COALESCE(e.tablename, a.tablename),
+        COALESCE(e.colname, a.colname),
+        COALESCE(e.expected_type, 'ABSENT'),
+        COALESCE(e.expected_notnull::text, 'ABSENT'),
+        COALESCE(a.actual_type, 'MISSING'),
+        COALESCE(a.actual_notnull::text, 'MISSING')
+      ) AS diff_desc
+    FROM expected_cols e
+    FULL OUTER JOIN actual_cols a
+      ON a.tablename = e.tablename AND a.colname = e.colname
+    WHERE e.colname IS NULL
+       OR a.colname IS NULL
+       OR a.actual_type <> e.expected_type
+       OR a.actual_notnull <> e.expected_notnull
+  )
+  SELECT string_agg(diff_desc, '; ') INTO v_mismatch FROM diffs;
+
+  IF v_mismatch IS NOT NULL THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility detected on Phase 1 tables: %', v_mismatch
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 2. Vérification des 5 clés primaires et des 7 clés étrangères
+  IF (
+    SELECT count(*)
+    FROM pg_catalog.pg_constraint con
+    JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+    JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+    WHERE nsp.nspname = 'public'
+      AND rel.relname IN (
+        'payment_webhook_events',
+        'app_settings',
+        'commercial_visits',
+        'notifications',
+        'interactive_diagrams'
+      )
+      AND con.contype = 'p'
+  ) <> 5 THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility: missing primary key on one or more Phase 1 tables.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF (
+    SELECT count(*)
+    FROM pg_catalog.pg_constraint con
+    JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+    JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+    WHERE nsp.nspname = 'public'
+      AND rel.relname IN (
+        'payment_webhook_events',
+        'app_settings',
+        'commercial_visits',
+        'notifications',
+        'interactive_diagrams'
+      )
+      AND con.contype = 'f'
+  ) <> 7 THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility: expected exactly 7 foreign keys across the 5 Phase 1 tables.'
+      USING ERRCODE = '55000';
+  END IF;
+END
+$$;
+
+-- -----------------------------------------------------------------------------
+-- 7. SÉCURITÉ INITIALE PAR DÉFAUT DES 5 NOUVELLES TABLES (PHASE 1)
+--    - Activation et forçage de Row Level Security (`ENABLE` + `FORCE`).
+--    - Révocation de tous les privilèges directs pour `PUBLIC`, `anon`, `authenticated`.
+--    - Conservation des privilèges nécessaires à `service_role`.
+--    - Aucune politique RLS métier n'est créée en Phase 1 (exclusivité Phase 2).
+-- -----------------------------------------------------------------------------
+ALTER TABLE public.payment_webhook_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.payment_webhook_events FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE public.app_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.app_settings FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE public.commercial_visits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.commercial_visits FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.notifications FORCE ROW LEVEL SECURITY;
+
+ALTER TABLE public.interactive_diagrams ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.interactive_diagrams FORCE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE
+  public.payment_webhook_events,
+  public.app_settings,
+  public.commercial_visits,
+  public.notifications,
+  public.interactive_diagrams
+FROM PUBLIC, anon, authenticated;
+
+GRANT ALL ON TABLE
+  public.payment_webhook_events,
+  public.app_settings,
+  public.commercial_visits,
+  public.notifications,
+  public.interactive_diagrams
+TO service_role;
+
 -- =============================================================================
--- 7. FONCTIONS TRANSACTIONNELLES ATOMIQUES SERVEUR (SERVICE_ROLE UNIQUEMENT)
+-- 8. FONCTIONS TRANSACTIONNELLES ATOMIQUES SERVEUR DE PHASE 1 (`service_role`)
 -- =============================================================================
 
--- 7.1 Acquisition atomique d'un bail d'idempotence webhook (verrouillage ligne `FOR UPDATE`)
+-- 8.1 Acquisition atomique d'un bail d'idempotence webhook (verrouillage ligne `FOR UPDATE`)
 CREATE OR REPLACE FUNCTION public.acquire_webhook_event_lease(
   p_document_id text,
   p_provider text,
@@ -317,7 +691,7 @@ BEGIN
 END;
 $$;
 
--- 7.2 Association atomique commande <-> transaction Paddle avec fencing sur `lease_token`
+-- 8.2 Association atomique commande <-> transaction Paddle avec fencing sur `lease_token`
 CREATE OR REPLACE FUNCTION public.associate_paddle_order_atomic(
   p_document_id text,
   p_provider text,
@@ -485,7 +859,7 @@ BEGIN
 END;
 $$;
 
--- 7.3 Finalisation atomique d'un bail webhook (`processing -> completed`)
+-- 8.3 Finalisation atomique d'un bail webhook (`processing -> completed`)
 CREATE OR REPLACE FUNCTION public.complete_webhook_event_lease(
   p_document_id text,
   p_lease_token text
@@ -531,7 +905,7 @@ BEGIN
 END;
 $$;
 
--- 7.4 Échec contrôlé atomique d'un bail webhook (`processing -> failed`)
+-- 8.4 Échec contrôlé atomique d'un bail webhook (`processing -> failed`)
 CREATE OR REPLACE FUNCTION public.fail_webhook_event_lease(
   p_document_id text,
   p_lease_token text,
@@ -577,7 +951,7 @@ BEGIN
 END;
 $$;
 
--- 7.5 Activation atomique de clé de licence (remplace Firestore `activateAccountWithLicenseKey`)
+-- 8.5 Activation atomique de clé de licence (remplace Firestore `activateAccountWithLicenseKey`)
 CREATE OR REPLACE FUNCTION public.activate_license_key_atomic(
   p_user_id uuid,
   p_user_email text,
@@ -602,7 +976,7 @@ BEGIN
       USING ERRCODE = '42501';
   END IF;
 
-  -- CORRECTION A-02 & MIG-06-REMOTE-ALIGNMENT-05 : Défense en profondeur au niveau SQL —
+  -- Défense en profondeur au niveau SQL :
   -- 1. Aucune clé de licence ne peut être consommée tant que auth.users.email_confirmed_at est NULL.
   -- 2. L'email utilisé pour vérifier assigned_to_email provient exclusivement de auth.users.email
   --    et doit correspondre à public.profiles.email ainsi qu'à p_user_email.
@@ -738,3 +1112,5 @@ GRANT EXECUTE ON FUNCTION public.associate_paddle_order_atomic(text, text, text,
 GRANT EXECUTE ON FUNCTION public.complete_webhook_event_lease(text, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.fail_webhook_event_lease(text, text, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.activate_license_key_atomic(uuid, text, text) TO service_role;
+
+COMMIT;

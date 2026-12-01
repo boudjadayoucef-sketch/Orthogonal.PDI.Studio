@@ -58,8 +58,10 @@ import {
 } from "../../server/supabaseRepositories";
 import {
   EXPECTED_17_TABLES_RLS_SPEC,
+  MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL,
   STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL,
   buildAlignment10ComprehensiveDiagnosticSql,
+  buildMig06Phase1SchemaDiagnosticSql,
   buildStorageObjectsDetailedPrivilegesDiagnosticSql,
   buildStrictReadOnlySecurityDiagnosticSql,
 } from "../../server/supabaseRlsDiagnosticsSpec";
@@ -6770,6 +6772,257 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         expect(reportThrow.errors[1].reason).toContain("[fail_lease_rpc_failed:rpc_error]");
       }
     });
+  });
+
+  // =========================================================================
+  // MIG-06 REMOTE ALIGNMENT — PHASE 1/2 :
+  // - Alignement du schéma et création contrôlée des 5 tables absentes
+  // - Extension contrôlée de public.project_files (storage_bucket, storage_path, checksum_sha256, storage_file)
+  // - Sécurité initiale par défaut (ENABLE + FORCE RLS, REVOKE PUBLIC/anon/authenticated, GRANT service_role, 0 policy métier)
+  // - 5 RPC transactionnelles Phase 1 (service_role uniquement)
+  // - Vérification structurelle fail-closed (pas de CREATE TABLE IF NOT EXISTS aveugle)
+  // - Diagnostics SQL lecture seule (10 contrôles PHASE1_01 à PHASE1_10 : PASS / FAIL / NOT_VERIFIABLE)
+  // - Non-régression Super Admin et compatibilité complète avec la Phase 2
+  // =========================================================================
+  describe("MIG-06 REMOTE ALIGNMENT — PHASE 1/2 — Alignement du schéma, 5 tables absentes & diagnostics SQL Phase 1", () => {
+    it("vérifie sur PGlite l'application isolée de la Phase 1 après MIG-02, l'idempotence, le rejet fail-closed d'une table préexistante incompatible, les 10 diagnostics SQL Phase 1 (PASS/FAIL/NOT_VERIFIABLE) et l'enchaînement propre avec la Phase 2", async () => {
+      const phase1Db = new PGlite();
+      try {
+        await phase1Db.exec(`
+          CREATE ROLE anon NOLOGIN;
+          CREATE ROLE authenticated NOLOGIN;
+          CREATE ROLE service_role NOLOGIN BYPASSRLS;
+          CREATE ROLE supabase_storage_admin NOLOGIN;
+
+          CREATE SCHEMA IF NOT EXISTS auth;
+          CREATE TABLE IF NOT EXISTS auth.users (
+            id uuid PRIMARY KEY,
+            email text NOT NULL UNIQUE,
+            email_confirmed_at timestamptz
+          );
+          CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $fn$
+            SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+          $fn$;
+          CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $fn$
+            SELECT COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), 'anon');
+          $fn$;
+
+          GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+          GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+          GRANT SELECT ON auth.users TO anon, authenticated, service_role;
+
+          CREATE SCHEMA IF NOT EXISTS storage;
+          CREATE TABLE IF NOT EXISTS storage.buckets (
+            id text PRIMARY KEY,
+            name text NOT NULL,
+            public boolean NOT NULL DEFAULT false,
+            file_size_limit bigint,
+            allowed_mime_types text[]
+          );
+          CREATE TABLE IF NOT EXISTS storage.objects (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            bucket_id text NOT NULL REFERENCES storage.buckets(id),
+            name text NOT NULL,
+            owner uuid,
+            created_at timestamptz DEFAULT now()
+          );
+          ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+          CREATE OR REPLACE FUNCTION storage.foldername(name text) RETURNS text[] LANGUAGE sql IMMUTABLE AS $fn$
+            SELECT string_to_array(name, '/');
+          $fn$;
+          GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON storage.objects TO anon, authenticated, service_role;
+
+          CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+          RETURNS event_trigger
+          LANGUAGE plpgsql
+          SECURITY DEFINER
+          SET search_path = pg_catalog
+          AS $rls_fn$
+          DECLARE
+            cmd record;
+          BEGIN
+            FOR cmd IN
+              SELECT *
+              FROM pg_event_trigger_ddl_commands()
+              WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+                AND object_type IN ('table', 'partitioned table')
+            LOOP
+              IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+                BEGIN
+                  EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+                EXCEPTION
+                  WHEN OTHERS THEN
+                    NULL;
+                END;
+              END IF;
+            END LOOP;
+          END;
+          $rls_fn$;
+
+          GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+          CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
+        `);
+
+        // 1. Applique uniquement les 3 migrations MIG-02 (état distant connu avant Phase 1)
+        const mig02Files = MIG06_MIGRATION_FILES.slice(0, 3);
+        for (const relPath of mig02Files) {
+          await phase1Db.exec(fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8"));
+        }
+
+        // Seed du Super Admin intouchable et d'un utilisateur/projet de test
+        await phase1Db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await phase1Db.exec(`
+          INSERT INTO auth.users (id, email, email_confirmed_at) VALUES
+            ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', '2026-11-23T00:00:00.000Z'),
+            ('${USER_A_UUID}', '${USER_A_EMAIL}', now());
+          INSERT INTO public.profiles (id, email, name, role, status) VALUES
+            ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', 'Orthogonal Super Admin', 'super_admin', 'active'),
+            ('${USER_A_UUID}', '${USER_A_EMAIL}', 'User A', 'client', 'active');
+          INSERT INTO public.projects (id, owner_id, name) VALUES
+            ('${PROJECT_A_UUID}', '${USER_A_UUID}', 'Project A');
+          INSERT INTO public.project_members (project_id, user_id, member_role) VALUES
+            ('${PROJECT_A_UUID}', '${USER_A_UUID}', 'owner');
+        `);
+
+        const phase1Sql = fs.readFileSync(
+          path.join(
+            ROOT_DIR,
+            "supabase/migrations/20261128000100_mig06_supabase_complete_schema.sql"
+          ),
+          "utf8"
+        );
+
+        // 2. Avant Phase 1 : le diagnostic Phase 1 doit signaler FAIL sur les tables/colonnes/RPC absentes
+        //    mais PASS sur les 12 tables MIG-02 déjà en place et l'absence d'objets Phase 2
+        const beforePhase1Diag = await phase1Db.query<{
+          check_id: string;
+          verdict: string;
+        }>(MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL);
+        expect(beforePhase1Diag.rows).toHaveLength(10);
+        const beforeMap = new Map(beforePhase1Diag.rows.map((r) => [r.check_id, r]));
+        expect(beforeMap.get("PHASE1_07_TWELVE_MIG02_TABLES_UNMODIFIED")?.verdict).toBe("PASS");
+        expect(beforeMap.get("PHASE1_10_NO_PHASE2_OBJECTS_PREMATURE_OR_DUPLICATED")?.verdict).toBe("PASS");
+        expect(beforeMap.get("PHASE1_01_ALL_17_PUBLIC_TABLES_PRESENT")?.verdict).toBe("FAIL");
+        expect(beforeMap.get("PHASE1_02_FIVE_NEW_TABLES_EXACT_STRUCTURE")?.verdict).toBe("FAIL");
+        expect(beforeMap.get("PHASE1_03_PROJECT_FILES_PHASE1_COLUMNS")?.verdict).toBe("FAIL");
+        expect(beforeMap.get("PHASE1_04_PROJECT_FILES_FILE_KIND_STORAGE_FILE_CONSTRAINT")?.verdict).toBe("FAIL");
+        expect(beforeMap.get("PHASE1_09_PHASE1_RPC_FUNCTIONS_EXACT_SIGNATURES")?.verdict).toBe("FAIL");
+
+        // 3. Test anti-CREATE TABLE IF NOT EXISTS aveugle :
+        //    Si l'une des 5 tables existe déjà avec une structure incompatible (ex. colonne de mauvais type ou colonne manquante),
+        //    la migration Phase 1 DOIT échouer explicitement (ERRCODE 55000) et annuler toute la transaction.
+        await phase1Db.exec(`
+          CREATE TABLE public.app_settings (
+            key text PRIMARY KEY,
+            value text NOT NULL
+          );
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility detected/
+        );
+        // Ferme le bloc transactionnel BEGIN avorté (et vérifie que rien de Phase 1 n'a été committé), puis nettoie la table factice incompatible
+        await phase1Db.exec(`ROLLBACK;`);
+        await phase1Db.exec(`DROP TABLE public.app_settings;`);
+
+        // 4. Exécute le lot SQL Phase 1
+        await phase1Db.exec(phase1Sql);
+
+        // 5. Exécute les 10 contrôles du diagnostic SQL Phase 1 : tous doivent être à PASS
+        const afterPhase1Diag = await phase1Db.query<{
+          check_id: string;
+          verdict: string;
+        }>(MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL);
+        expect(afterPhase1Diag.rows).toHaveLength(10);
+        for (const row of afterPhase1Diag.rows) {
+          expect(row.verdict, row.check_id).toBe("PASS");
+        }
+
+        // 6. Vérifie que si l'accès aux catalogues est insuffisant, tous les contrôles retournent NOT_VERIFIABLE (jamais PASS)
+        const notVerifiableDiag = await phase1Db.query<{
+          check_id: string;
+          verdict: string;
+        }>(buildMig06Phase1SchemaDiagnosticSql({ simulateInsufficientCatalogAccess: true }));
+        expect(notVerifiableDiag.rows).toHaveLength(10);
+        for (const row of notVerifiableDiag.rows) {
+          expect(row.verdict).toBe("NOT_VERIFIABLE");
+        }
+
+        // 7. Vérifie l'idempotence stricte de la Phase 1 :
+        //    Une ré-exécution complète du script Phase 1 réussit sans erreur et conserve le même OID de contrainte project_files_file_kind_check
+        const fkCheckOidBefore = await phase1Db.query<{ oid: number }>(`
+          SELECT oid::int AS oid
+          FROM pg_catalog.pg_constraint
+          WHERE conrelid = to_regclass('public.project_files')
+            AND conname = 'project_files_file_kind_check'
+        `);
+        expect(fkCheckOidBefore.rows).toHaveLength(1);
+
+        await phase1Db.exec(phase1Sql);
+
+        const fkCheckOidAfter = await phase1Db.query<{ oid: number }>(`
+          SELECT oid::int AS oid
+          FROM pg_catalog.pg_constraint
+          WHERE conrelid = to_regclass('public.project_files')
+            AND conname = 'project_files_file_kind_check'
+        `);
+        expect(fkCheckOidAfter.rows[0].oid).toBe(fkCheckOidBefore.rows[0].oid);
+
+        // 8. Vérifie que le Super Admin existant est strictement préservé et intouché
+        const saProfile = await phase1Db.query<{
+          id: string;
+          email: string;
+          role: string;
+          status: string;
+        }>(`
+          SELECT id, email, role, status
+          FROM public.profiles
+          WHERE id = '${SUPER_ADMIN_UUID}'
+        `);
+        expect(saProfile.rows[0]).toEqual({
+          id: SUPER_ADMIN_UUID,
+          email: SUPER_ADMIN_EMAIL,
+          role: "super_admin",
+          status: "active",
+        });
+
+        // 9. Vérifie qu'en Phase 1 (avant Phase 2), les 5 nouvelles tables sont fermées par défaut
+        //    (ENABLE + FORCE RLS, REVOKE ALL FROM PUBLIC/anon/authenticated, 0 policy)
+        for (const roleName of ["anon", "authenticated"]) {
+          await phase1Db.exec(`SET ROLE ${roleName};`);
+          for (const tbl of [
+            "payment_webhook_events",
+            "app_settings",
+            "commercial_visits",
+            "notifications",
+            "interactive_diagrams",
+          ]) {
+            await expect(phase1Db.query(`SELECT * FROM public.${tbl}`)).rejects.toThrow(
+              /permission denied/i
+            );
+          }
+          await phase1Db.exec("RESET ROLE;");
+        }
+
+        // 10. Vérifie que l'application des migrations de Phase 2 (20261128000200 à 20261129000400)
+        //     par-dessus la Phase 1 s'enchaîne sans aucune erreur et passe les 13 contrôles finaux MIG-06
+        const phase2Files = MIG06_MIGRATION_FILES.slice(4);
+        for (const relPath of phase2Files) {
+          await phase1Db.exec(fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8"));
+        }
+
+        const afterPhase2Diag = await phase1Db.query<{
+          check_id: string;
+          verdict: string;
+        }>(buildAlignment10ComprehensiveDiagnosticSql());
+        expect(afterPhase2Diag.rows).toHaveLength(13);
+        for (const row of afterPhase2Diag.rows) {
+          expect(row.verdict, row.check_id).toBe("PASS");
+        }
+      } finally {
+        await phase1Db.close();
+      }
+    }, 30_000);
   });
 });
 

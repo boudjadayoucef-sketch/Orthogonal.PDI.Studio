@@ -1962,3 +1962,649 @@ export function buildAlignment10ComprehensiveDiagnosticSql(options?: {
   `;
 }
 
+/**
+ * ============================================================================
+ * MIG-06 REMOTE ALIGNMENT — PHASE 1/2 (Section 7)
+ * Diagnostic SQL en lecture seule des 10 contrôles obligatoires de la Phase 1 :
+ *  1. PHASE1_01_ALL_17_PUBLIC_TABLES_PRESENT
+ *  2. PHASE1_02_FIVE_NEW_TABLES_EXACT_STRUCTURE
+ *  3. PHASE1_03_PROJECT_FILES_PHASE1_COLUMNS
+ *  4. PHASE1_04_PROJECT_FILES_FILE_KIND_STORAGE_FILE_CONSTRAINT
+ *  5. PHASE1_05_FOREIGN_KEYS_CONSTRAINTS_AND_INDEXES
+ *  6. PHASE1_06_FIVE_NEW_TABLES_RLS_ENABLED_AND_FORCED
+ *  7. PHASE1_07_TWELVE_MIG02_TABLES_UNMODIFIED
+ *  8. PHASE1_08_FIVE_NEW_TABLES_INITIAL_PRIVILEGES
+ *  9. PHASE1_09_PHASE1_RPC_FUNCTIONS_EXACT_SIGNATURES
+ * 10. PHASE1_10_NO_PHASE2_OBJECTS_PREMATURE_OR_DUPLICATED
+ *
+ * Chaque contrôle retourne exclusivement `PASS`, `FAIL` ou `NOT_VERIFIABLE`.
+ * ============================================================================
+ */
+export function buildMig06Phase1SchemaDiagnosticSql(options?: {
+  simulateInsufficientCatalogAccess?: boolean;
+}): string {
+  const catalogOverride = options?.simulateInsufficientCatalogAccess ? "false" : "true";
+
+  const mig02ExpectedPolicies = EXPECTED_17_TABLES_RLS_SPEC.filter(
+    (p) =>
+      ![
+        "payment_webhook_events",
+        "app_settings",
+        "commercial_visits",
+        "notifications",
+        "interactive_diagrams",
+      ].includes(p.tablename) &&
+      p.policyname !== "profiles_select_admin_support_readonly" &&
+      p.policyname !== "feedback_select_admin_support_readonly"
+  );
+
+  const mig02PolicyValues = mig02ExpectedPolicies
+    .map(
+      (p) =>
+        `(${escapeSqlLiteral(p.tablename)}, ${escapeSqlLiteral(p.policyname)}, ${escapeSqlLiteral(
+          p.cmd
+        )}, ${escapeSqlLiteral(p.roles)}, ${escapeSqlLiteral(p.qual)}, ${escapeSqlLiteral(
+          p.withCheck
+        )})`
+    )
+    .join(",\n            ");
+
+  return `
+    WITH catalog_access AS (
+      SELECT
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_attribute', 'SELECT')
+        ) AS can_verify_tables_and_columns,
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_constraint', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_index', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_trigger', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_attribute', 'SELECT')
+        ) AS can_verify_constraints_and_indexes,
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_policies', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+        ) AS can_verify_rls_and_privileges,
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_proc', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+        ) AS can_verify_functions
+    ),
+    -- 1. Présence des 17 tables métier attendues (12 MIG-02 + 5 Phase 1)
+    expected_17_tables(tablename, phase_origin) AS (
+      VALUES
+        ('profiles', 'MIG-02'),
+        ('user_identity_mappings', 'MIG-02'),
+        ('projects', 'MIG-02'),
+        ('project_members', 'MIG-02'),
+        ('project_files', 'MIG-02'),
+        ('license_keys', 'MIG-02'),
+        ('subscriptions', 'MIG-02'),
+        ('payments', 'MIG-02'),
+        ('connection_logs', 'MIG-02'),
+        ('subscriber_usage', 'MIG-02'),
+        ('audit_logs', 'MIG-02'),
+        ('feedback', 'MIG-02'),
+        ('payment_webhook_events', 'MIG-06-PHASE-1'),
+        ('app_settings', 'MIG-06-PHASE-1'),
+        ('commercial_visits', 'MIG-06-PHASE-1'),
+        ('notifications', 'MIG-06-PHASE-1'),
+        ('interactive_diagrams', 'MIG-06-PHASE-1')
+    ),
+    check_01_all_17_tables AS (
+      SELECT
+        count(*) = 17
+        AND bool_and(c.oid IS NOT NULL) AS ok
+      FROM expected_17_tables et
+      LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = 'public'
+      LEFT JOIN pg_catalog.pg_class c
+        ON c.relnamespace = n.oid AND c.relname = et.tablename AND c.relkind = 'r'
+    ),
+    -- 2. Structure exacte des 5 tables créées en Phase 1 (47 colonnes exactes, 0 colonne superflue)
+    expected_phase1_columns(tablename, colname, expected_type, expected_notnull) AS (
+      VALUES
+        ('payment_webhook_events', 'document_id', 'text', true),
+        ('payment_webhook_events', 'provider', 'text', true),
+        ('payment_webhook_events', 'event_id', 'text', true),
+        ('payment_webhook_events', 'event_type', 'text', true),
+        ('payment_webhook_events', 'status', 'text', true),
+        ('payment_webhook_events', 'attempt_count', 'integer', true),
+        ('payment_webhook_events', 'lease_token', 'text', false),
+        ('payment_webhook_events', 'lease_expires_at', 'timestamp with time zone', false),
+        ('payment_webhook_events', 'completed_at', 'timestamp with time zone', false),
+        ('payment_webhook_events', 'last_error_code', 'text', false),
+        ('payment_webhook_events', 'created_at', 'timestamp with time zone', true),
+        ('payment_webhook_events', 'updated_at', 'timestamp with time zone', true),
+        ('app_settings', 'key', 'text', true),
+        ('app_settings', 'value', 'jsonb', true),
+        ('app_settings', 'is_public', 'boolean', true),
+        ('app_settings', 'updated_by', 'uuid', false),
+        ('app_settings', 'created_at', 'timestamp with time zone', true),
+        ('app_settings', 'updated_at', 'timestamp with time zone', true),
+        ('commercial_visits', 'id', 'uuid', true),
+        ('commercial_visits', 'visitor_user_id', 'uuid', false),
+        ('commercial_visits', 'visitor_email', 'text', false),
+        ('commercial_visits', 'country', 'text', false),
+        ('commercial_visits', 'country_code', 'character(2)', false),
+        ('commercial_visits', 'city', 'text', false),
+        ('commercial_visits', 'source', 'text', false),
+        ('commercial_visits', 'page_path', 'text', false),
+        ('commercial_visits', 'user_agent', 'text', false),
+        ('commercial_visits', 'created_at', 'timestamp with time zone', true),
+        ('notifications', 'id', 'uuid', true),
+        ('notifications', 'recipient_user_id', 'uuid', false),
+        ('notifications', 'actor_user_id', 'uuid', false),
+        ('notifications', 'project_id', 'uuid', false),
+        ('notifications', 'title', 'text', true),
+        ('notifications', 'message', 'text', true),
+        ('notifications', 'severity', 'text', true),
+        ('notifications', 'read_at', 'timestamp with time zone', false),
+        ('notifications', 'metadata', 'jsonb', true),
+        ('notifications', 'created_at', 'timestamp with time zone', true),
+        ('interactive_diagrams', 'id', 'text', true),
+        ('interactive_diagrams', 'owner_id', 'uuid', true),
+        ('interactive_diagrams', 'project_id', 'uuid', false),
+        ('interactive_diagrams', 'title', 'text', true),
+        ('interactive_diagrams', 'category', 'text', true),
+        ('interactive_diagrams', 'is_shared', 'boolean', true),
+        ('interactive_diagrams', 'data', 'jsonb', true),
+        ('interactive_diagrams', 'created_at', 'timestamp with time zone', true),
+        ('interactive_diagrams', 'updated_at', 'timestamp with time zone', true)
+    ),
+    actual_phase1_columns AS (
+      SELECT
+        c.relname AS tablename,
+        a.attname AS colname,
+        pg_catalog.format_type(a.atttypid, a.atttypmod) AS actual_type,
+        a.attnotnull AS actual_notnull
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+      WHERE n.nspname = 'public'
+        AND c.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+    ),
+    check_02_five_tables_structure AS (
+      SELECT
+        (SELECT count(*) = 47 FROM expected_phase1_columns)
+        AND (SELECT count(*) = 47 FROM actual_phase1_columns)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_phase1_columns e
+          FULL OUTER JOIN actual_phase1_columns a
+            ON a.tablename = e.tablename AND a.colname = e.colname
+          WHERE e.colname IS NULL
+             OR a.colname IS NULL
+             OR a.actual_type <> e.expected_type
+             OR a.actual_notnull <> e.expected_notnull
+        ) AS ok
+    ),
+    -- 3. Colonnes attendues de project_files en Phase 1 (23 colonnes MIG-02 + 3 colonnes Storage Phase 1 = 26 colonnes)
+    expected_project_files_phase1_cols(colname, expected_type, expected_notnull) AS (
+      VALUES
+        ('id', 'uuid', true),
+        ('project_id', 'uuid', true),
+        ('owner_id', 'uuid', true),
+        ('legacy_drive_record_id', 'integer', false),
+        ('legacy_isometric_id', 'text', false),
+        ('file_kind', 'text', true),
+        ('name', 'text', true),
+        ('mime_type', 'text', true),
+        ('size_bytes', 'bigint', false),
+        ('size_label', 'text', false),
+        ('drive_file_id', 'text', false),
+        ('web_view_link', 'text', false),
+        ('icon_link', 'text', false),
+        ('thumbnail_link', 'text', false),
+        ('is_pdi_project', 'boolean', true),
+        ('drawing_number', 'text', false),
+        ('line_pid', 'text', false),
+        ('fluid_code', 'text', false),
+        ('status', 'text', true),
+        ('data_json', 'jsonb', false),
+        ('last_synced_at', 'timestamp with time zone', false),
+        ('created_at', 'timestamp with time zone', true),
+        ('updated_at', 'timestamp with time zone', true),
+        ('storage_bucket', 'text', false),
+        ('storage_path', 'text', false),
+        ('checksum_sha256', 'text', false)
+    ),
+    check_03_project_files_columns AS (
+      SELECT
+        count(*) = 26
+        AND bool_and(
+          a.attname IS NOT NULL
+          AND pg_catalog.format_type(a.atttypid, a.atttypmod) = epf.expected_type
+          AND a.attnotnull = epf.expected_notnull
+        ) AS ok
+      FROM expected_project_files_phase1_cols epf
+      LEFT JOIN pg_catalog.pg_class c ON c.oid = to_regclass('public.project_files')
+      LEFT JOIN pg_catalog.pg_attribute a
+        ON a.attrelid = c.oid
+       AND a.attname = epf.colname
+       AND a.attnum > 0
+       AND NOT a.attisdropped
+    ),
+    -- 4. Présence de storage_file dans la contrainte unique file_kind (exactement 5 littéraux)
+    check_04_file_kind_constraint AS (
+      SELECT
+        count(*) = 1
+        AND bool_and(
+          con.conname = 'project_files_file_kind_check'
+          AND (
+            SELECT array_agg(m[1] ORDER BY m[1])
+            FROM regexp_matches(pg_catalog.pg_get_constraintdef(con.oid), '''([^'']+)''', 'g') AS m
+          ) = ARRAY['attachment', 'cad_export', 'drive_file', 'isometric', 'storage_file']::text[]
+        ) AS ok
+      FROM pg_catalog.pg_constraint con
+      JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+      JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+      JOIN pg_catalog.pg_attribute att ON att.attrelid = rel.oid AND att.attnum = con.conkey[1]
+      WHERE nsp.nspname = 'public'
+        AND rel.relname = 'project_files'
+        AND con.contype = 'c'
+        AND cardinality(con.conkey) = 1
+        AND att.attname = 'file_kind'
+    ),
+    -- 5. Clés primaires, clés étrangères, contraintes UNIQUE/CHECK, index et triggers updated_at de Phase 1
+    expected_fks(tablename, colname, ref_table, expected_deltype) AS (
+      VALUES
+        ('app_settings', 'updated_by', 'profiles', 'n'),
+        ('commercial_visits', 'visitor_user_id', 'profiles', 'n'),
+        ('notifications', 'recipient_user_id', 'profiles', 'c'),
+        ('notifications', 'actor_user_id', 'profiles', 'n'),
+        ('notifications', 'project_id', 'projects', 'c'),
+        ('interactive_diagrams', 'owner_id', 'profiles', 'c'),
+        ('interactive_diagrams', 'project_id', 'projects', 'n')
+    ),
+    check_05_fks_constraints_indexes AS (
+      SELECT
+        -- 5a. 5 clés primaires sur les 5 nouvelles tables
+        (
+          SELECT count(*) = 5
+          FROM pg_catalog.pg_constraint con
+          JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+          JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+          WHERE nsp.nspname = 'public'
+            AND rel.relname IN (
+              'payment_webhook_events',
+              'app_settings',
+              'commercial_visits',
+              'notifications',
+              'interactive_diagrams'
+            )
+            AND con.contype = 'p'
+        )
+        -- 5b. Contrainte UNIQUE uq_payment_webhook_events_provider_event
+        AND EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_constraint con
+          JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
+          JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+          WHERE nsp.nspname = 'public'
+            AND rel.relname = 'payment_webhook_events'
+            AND con.contype = 'u'
+            AND con.conname = 'uq_payment_webhook_events_provider_event'
+        )
+        -- 5c. Les 7 clés étrangères exactes et leur règle ON DELETE ('c' = CASCADE, 'n' = SET NULL)
+        AND (
+          SELECT count(*) = 7 AND bool_and(con.oid IS NOT NULL AND con.confdeltype = efk.expected_deltype)
+          FROM expected_fks efk
+          LEFT JOIN pg_catalog.pg_class rel ON rel.oid = to_regclass('public.' || efk.tablename)
+          LEFT JOIN pg_catalog.pg_attribute att
+            ON att.attrelid = rel.oid AND att.attname = efk.colname AND att.attnum > 0
+          LEFT JOIN pg_catalog.pg_class ref_rel ON ref_rel.oid = to_regclass('public.' || efk.ref_table)
+          LEFT JOIN pg_catalog.pg_constraint con
+            ON con.conrelid = rel.oid
+           AND con.contype = 'f'
+           AND con.confrelid = ref_rel.oid
+           AND con.conkey = ARRAY[att.attnum]::smallint[]
+        )
+        -- 5d. Les 5 index Phase 1
+        AND (
+          SELECT count(*) = 5
+          FROM pg_catalog.pg_class idx
+          JOIN pg_catalog.pg_namespace nsp ON nsp.oid = idx.relnamespace
+          WHERE nsp.nspname = 'public'
+            AND idx.relkind = 'i'
+            AND idx.relname IN (
+              'idx_project_files_storage_bucket_path_unique',
+              'idx_payment_webhook_events_status_expires',
+              'idx_commercial_visits_created',
+              'idx_notifications_recipient_created',
+              'idx_interactive_diagrams_owner_updated'
+            )
+        )
+        -- 5e. Les 3 triggers updated_at sur les nouvelles tables ayant updated_at
+        AND (
+          SELECT count(*) = 3
+          FROM pg_catalog.pg_trigger tg
+          JOIN pg_catalog.pg_class rel ON rel.oid = tg.tgrelid
+          JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
+          WHERE nsp.nspname = 'public'
+            AND NOT tg.tgisinternal
+            AND tg.tgname IN (
+              'trg_payment_webhook_events_set_updated_at',
+              'trg_app_settings_set_updated_at',
+              'trg_interactive_diagrams_set_updated_at'
+            )
+        ) AS ok
+    ),
+    -- 6. RLS ENABLE et FORCE sur les 5 nouvelles tables
+    check_06_five_tables_rls_forced AS (
+      SELECT
+        count(*) = 5
+        AND bool_and(c.relrowsecurity = true AND c.relforcerowsecurity = true) AS ok
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relkind = 'r'
+        AND c.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+    ),
+    -- 7. Absence de modification des 12 tables MIG-02 (RLS ENABLE+FORCE et les 38 politiques MIG-02 intactes)
+    expected_mig02_policies(tablename, policyname, expected_cmd, expected_roles, expected_qual, expected_with_check) AS (
+      VALUES
+        ${mig02PolicyValues}
+    ),
+    actual_mig02_policies AS (
+      SELECT
+        pol.tablename,
+        pol.policyname,
+        pol.permissive,
+        pol.roles::text AS roles_txt,
+        pol.cmd,
+        pol.qual AS raw_qual,
+        pol.with_check AS raw_with_check,
+        regexp_replace(lower(COALESCE(pol.qual, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g') AS norm_qual,
+        regexp_replace(lower(COALESCE(pol.with_check, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g') AS norm_check
+      FROM pg_catalog.pg_policies pol
+      WHERE pol.schemaname = 'public'
+        AND pol.tablename IN (
+          'profiles',
+          'user_identity_mappings',
+          'projects',
+          'project_members',
+          'project_files',
+          'license_keys',
+          'subscriptions',
+          'payments',
+          'connection_logs',
+          'subscriber_usage',
+          'audit_logs',
+          'feedback'
+        )
+    ),
+    check_07_mig02_tables_unmodified AS (
+      SELECT
+        (
+          SELECT count(*) = 12 AND bool_and(c.relrowsecurity = true AND c.relforcerowsecurity = true)
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relkind = 'r'
+            AND c.relname IN (
+              'profiles',
+              'user_identity_mappings',
+              'projects',
+              'project_members',
+              'project_files',
+              'license_keys',
+              'subscriptions',
+              'payments',
+              'connection_logs',
+              'subscriber_usage',
+              'audit_logs',
+              'feedback'
+            )
+        )
+        AND (SELECT count(*) = 38 FROM actual_mig02_policies)
+        AND (
+          SELECT count(*) = 38
+            AND bool_and(
+              ap.policyname IS NOT NULL
+              AND ap.permissive = 'PERMISSIVE'
+              AND ap.cmd = ep.expected_cmd
+              AND ap.roles_txt = ep.expected_roles
+              AND (
+                (ep.expected_qual IS NULL AND ap.raw_qual IS NULL)
+                OR (
+                  ep.expected_qual IS NOT NULL
+                  AND ap.norm_qual = regexp_replace(lower(ep.expected_qual), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                )
+              )
+              AND (
+                (ep.expected_with_check IS NULL AND ap.raw_with_check IS NULL)
+                OR (
+                  ep.expected_with_check IS NOT NULL
+                  AND ap.norm_check = regexp_replace(lower(ep.expected_with_check), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                )
+              )
+            )
+          FROM expected_mig02_policies ep
+          LEFT JOIN actual_mig02_policies ap
+            ON ap.tablename = ep.tablename AND ap.policyname = ep.policyname
+        ) AS ok
+    ),
+    -- 8. Droits initiaux des 5 nouvelles tables (REVOKE ALL pour PUBLIC, anon, authenticated ; GRANT ALL pour service_role ; 0 politique métier en Phase 1)
+    check_08_five_tables_initial_privileges AS (
+      SELECT
+        count(*) = 5
+        AND bool_and(
+          (c.relacl IS NULL OR array_to_string(c.relacl, ',') !~ '(^|,)=[^/]*[arwdDxt]')
+          AND NOT has_table_privilege('anon', c.oid, 'SELECT')
+          AND NOT has_table_privilege('anon', c.oid, 'INSERT')
+          AND NOT has_table_privilege('anon', c.oid, 'UPDATE')
+          AND NOT has_table_privilege('anon', c.oid, 'DELETE')
+          AND NOT has_table_privilege('anon', c.oid, 'TRUNCATE')
+          AND NOT has_table_privilege('anon', c.oid, 'REFERENCES')
+          AND NOT has_table_privilege('anon', c.oid, 'TRIGGER')
+          AND NOT has_table_privilege('authenticated', c.oid, 'SELECT')
+          AND NOT has_table_privilege('authenticated', c.oid, 'INSERT')
+          AND NOT has_table_privilege('authenticated', c.oid, 'UPDATE')
+          AND NOT has_table_privilege('authenticated', c.oid, 'DELETE')
+          AND NOT has_table_privilege('authenticated', c.oid, 'TRUNCATE')
+          AND NOT has_table_privilege('authenticated', c.oid, 'REFERENCES')
+          AND NOT has_table_privilege('authenticated', c.oid, 'TRIGGER')
+          AND has_table_privilege('service_role', c.oid, 'SELECT')
+          AND has_table_privilege('service_role', c.oid, 'INSERT')
+          AND has_table_privilege('service_role', c.oid, 'UPDATE')
+          AND has_table_privilege('service_role', c.oid, 'DELETE')
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_policies pol
+          WHERE pol.schemaname = 'public'
+            AND pol.tablename IN (
+              'payment_webhook_events',
+              'app_settings',
+              'commercial_visits',
+              'notifications',
+              'interactive_diagrams'
+            )
+        ) AS ok
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relkind = 'r'
+        AND c.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+    ),
+    -- 9. Fonctions de Phase 1 et signatures exactes (5 RPC SECURITY DEFINER service_role uniquement, sans surcharge ni doublon)
+    expected_phase1_functions(regproc_sig, proname) AS (
+      VALUES
+        ('public.acquire_webhook_event_lease(text,text,text,text,text,integer)', 'acquire_webhook_event_lease'),
+        ('public.associate_paddle_order_atomic(text,text,text,text,text,uuid,text,text,text,jsonb)', 'associate_paddle_order_atomic'),
+        ('public.complete_webhook_event_lease(text,text)', 'complete_webhook_event_lease'),
+        ('public.fail_webhook_event_lease(text,text,text)', 'fail_webhook_event_lease'),
+        ('public.activate_license_key_atomic(uuid,text,text)', 'activate_license_key_atomic')
+    ),
+    check_09_phase1_functions AS (
+      SELECT
+        count(*) = 5
+        AND bool_and(
+          p.oid IS NOT NULL
+          AND n.nspname = 'public'
+          AND pg_catalog.format_type(p.prorettype, NULL) = 'jsonb'
+          AND pg_catalog.pg_get_userbyid(p.proowner) IN ('postgres', 'supabase_admin')
+          AND (
+            SELECT count(*)
+            FROM pg_catalog.pg_proc p2
+            WHERE p2.pronamespace = n.oid AND p2.proname = ef.proname
+          ) = 1
+          AND p.prosecdef = true
+          AND p.proconfig = ARRAY['search_path=pg_catalog, public, auth']::text[]
+          AND NOT (p.proacl IS NULL OR array_to_string(p.proacl, ',') ~ '(^|,)=[^/]*X')
+          AND NOT pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE')
+          AND NOT pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE')
+          AND pg_catalog.has_function_privilege('service_role', p.oid, 'EXECUTE')
+        ) AS ok
+      FROM expected_phase1_functions ef
+      LEFT JOIN pg_catalog.pg_proc p ON p.oid = to_regprocedure(ef.regproc_sig)
+      LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    ),
+    -- 10. Absence de duplication ou création prématurée des objets prévus pour la Phase 2
+    check_10_no_phase2_objects_premature AS (
+      SELECT
+        -- 10a. Aucune des 4 RPC de bail de suppression distribuée de Phase 2 n'existe en Phase 1
+        to_regprocedure('public.acquire_project_file_deletion_lease(uuid,uuid,text,integer)') IS NULL
+        AND to_regprocedure('public.claim_pending_project_file_deletion_batch(text,integer,integer,integer)') IS NULL
+        AND to_regprocedure('public.complete_project_file_deletion_lease(uuid,text)') IS NULL
+        AND to_regprocedure('public.fail_project_file_deletion_lease(uuid,text,text)') IS NULL
+        -- 10b. Aucune fonction RLS/trigger de Phase 2 n'existe en Phase 1
+        AND to_regprocedure('public.is_admin_or_super_admin()') IS NULL
+        AND to_regprocedure('public.guard_interactive_diagram_sharing()') IS NULL
+        -- 10c. Aucune colonne de suppression / bail de Phase 2 sur project_files n'est créée en Phase 1
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_attribute a
+          WHERE a.attrelid = to_regclass('public.project_files')
+            AND a.attnum > 0
+            AND NOT a.attisdropped
+            AND a.attname IN (
+              'deletion_state',
+              'deletion_requested_at',
+              'deletion_completed_at',
+              'deletion_attempts',
+              'deletion_last_error',
+              'deletion_requested_by',
+              'deletion_lease_token',
+              'deletion_lease_expires_at'
+            )
+        )
+        -- 10d. Aucune politique sur storage.objects n'est créée en Phase 1
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_policies pol
+          WHERE pol.schemaname = 'storage' AND pol.tablename = 'objects'
+        ) AS ok
+    )
+    SELECT 'PHASE1_01_ALL_17_PUBLIC_TABLES_PRESENT' AS check_id,
+      CASE
+        WHEN NOT (SELECT can_verify_tables_and_columns FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END AS verdict
+    FROM check_01_all_17_tables
+    UNION ALL
+    SELECT 'PHASE1_02_FIVE_NEW_TABLES_EXACT_STRUCTURE',
+      CASE
+        WHEN NOT (SELECT can_verify_tables_and_columns FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END
+    FROM check_02_five_tables_structure
+    UNION ALL
+    SELECT 'PHASE1_03_PROJECT_FILES_PHASE1_COLUMNS',
+      CASE
+        WHEN NOT (SELECT can_verify_tables_and_columns FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END
+    FROM check_03_project_files_columns
+    UNION ALL
+    SELECT 'PHASE1_04_PROJECT_FILES_FILE_KIND_STORAGE_FILE_CONSTRAINT',
+      CASE
+        WHEN NOT (SELECT can_verify_constraints_and_indexes FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END
+    FROM check_04_file_kind_constraint
+    UNION ALL
+    SELECT 'PHASE1_05_FOREIGN_KEYS_CONSTRAINTS_AND_INDEXES',
+      CASE
+        WHEN NOT (SELECT can_verify_constraints_and_indexes FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END
+    FROM check_05_fks_constraints_indexes
+    UNION ALL
+    SELECT 'PHASE1_06_FIVE_NEW_TABLES_RLS_ENABLED_AND_FORCED',
+      CASE
+        WHEN NOT (SELECT can_verify_rls_and_privileges FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END
+    FROM check_06_five_tables_rls_forced
+    UNION ALL
+    SELECT 'PHASE1_07_TWELVE_MIG02_TABLES_UNMODIFIED',
+      CASE
+        WHEN NOT (SELECT can_verify_rls_and_privileges FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END
+    FROM check_07_mig02_tables_unmodified
+    UNION ALL
+    SELECT 'PHASE1_08_FIVE_NEW_TABLES_INITIAL_PRIVILEGES',
+      CASE
+        WHEN NOT (SELECT can_verify_rls_and_privileges FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END
+    FROM check_08_five_tables_initial_privileges
+    UNION ALL
+    SELECT 'PHASE1_09_PHASE1_RPC_FUNCTIONS_EXACT_SIGNATURES',
+      CASE
+        WHEN NOT (SELECT can_verify_functions FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END
+    FROM check_09_phase1_functions
+    UNION ALL
+    SELECT 'PHASE1_10_NO_PHASE2_OBJECTS_PREMATURE_OR_DUPLICATED',
+      CASE
+        WHEN NOT (
+          (SELECT can_verify_tables_and_columns FROM catalog_access)
+          AND (SELECT can_verify_rls_and_privileges FROM catalog_access)
+          AND (SELECT can_verify_functions FROM catalog_access)
+        ) THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END
+    FROM check_10_no_phase2_objects_premature;
+  `;
+}
+
+export const MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL = buildMig06Phase1SchemaDiagnosticSql();
+
+
