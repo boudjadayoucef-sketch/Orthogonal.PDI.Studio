@@ -2219,7 +2219,7 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
              OR apf.actual_notnull <> epf.expected_notnull
         ) AS ok
     ),
-    -- 4. Présence de storage_file dans la contrainte unique project_files_file_kind_check (exactement 5 littéraux, aucune autre contrainte CHECK sur file_kind, et les 3 contraintes Storage Phase 1 exactes)
+    -- 4. Présence de storage_file dans la contrainte unique project_files_file_kind_check (expression complète normalisée strictement égale à l'expression Phase 1 à 5 valeurs, convalidated = true, aucune autre contrainte CHECK sur file_kind, et les 3 contraintes Storage Phase 1 exactes et validées)
     check_04_file_kind_constraint AS (
       SELECT
         (
@@ -2227,13 +2227,10 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
             count(*) = 1
             AND bool_and(
               con.conname = 'project_files_file_kind_check'
+              AND con.convalidated = true
               AND cardinality(con.conkey) = 1
-              AND (
-                SELECT array_agg(m[1] ORDER BY m[1])
-                FROM regexp_matches(pg_catalog.pg_get_constraintdef(con.oid), '''([^'']+)''', 'g') AS m
-              ) = ARRAY['attachment', 'cad_export', 'drive_file', 'isometric', 'storage_file']::text[]
-              AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()\\[\\]]+|::text', '', 'g')
-                  ~ '^checkfile_kind=anyarray''[^'']+'''
+              AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()\\[\\]]+|::text|pg_catalog\\.', '', 'g')
+                  = 'checkfile_kind=anyarray''drive_file'',''storage_file'',''isometric'',''cad_export'',''attachment'''
             )
           FROM pg_catalog.pg_constraint con
           JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
@@ -2253,6 +2250,7 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
           WHERE con.conrelid = to_regclass('public.project_files')
             AND con.contype = 'c'
             AND con.conname = 'project_files_storage_bucket_check'
+            AND con.convalidated = true
             AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
               = regexp_replace(lower('CHECK (storage_bucket IS NULL OR char_length(btrim(storage_bucket)) >= 1 AND char_length(btrim(storage_bucket)) <= 128)'), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
         )
@@ -2262,6 +2260,7 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
           WHERE con.conrelid = to_regclass('public.project_files')
             AND con.contype = 'c'
             AND con.conname = 'project_files_storage_path_check'
+            AND con.convalidated = true
             AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
               = regexp_replace(lower('CHECK (storage_path IS NULL OR char_length(btrim(storage_path)) >= 1 AND char_length(btrim(storage_path)) <= 512)'), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
         )
@@ -2271,11 +2270,12 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
           WHERE con.conrelid = to_regclass('public.project_files')
             AND con.contype = 'c'
             AND con.conname = 'project_files_checksum_sha256_check'
+            AND con.convalidated = true
             AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
               = regexp_replace(lower('CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ ''^[0-9a-fA-F]{64}$'')'), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
         ) AS ok
     ),
-    -- 5. Vérification complète des définitions réelles : 5 PK, 1 UNIQUE, 7 FK, 23 CHECK, 5 INDEX, 3 TRIGGERS updated_at
+    -- 5. Vérification complète des définitions réelles : 5 PK, 1 UNIQUE, 7 FK, 22 CHECK, 5 INDEX, 3 TRIGGERS updated_at
     expected_pks(tablename, expected_pk_cols) AS (
       VALUES
         ('payment_webhook_events', ARRAY['document_id']::text[]),
@@ -2357,7 +2357,8 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
           JOIN pg_catalog.pg_attribute ratt ON ratt.attrelid = ref_rel.oid AND ratt.attnum = rk.attnum
           ORDER BY rk.ord
         ) AS ref_cols,
-        con.confdeltype::text AS actual_deltype
+        con.confdeltype::text AS actual_deltype,
+        con.convalidated AS actual_convalidated
       FROM pg_catalog.pg_constraint con
       JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
       JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
@@ -2413,7 +2414,8 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
           WHEN cardinality(con.conkey) = 1 THEN att.attname::text
           ELSE '<multi_or_table_level>'
         END AS colname,
-        regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()\\[\\]]+|::text|::integer|::bpchar|::character|pg_catalog\\.', '', 'g') AS actual_norm
+        regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()\\[\\]]+|::text|::integer|::bpchar|::character|pg_catalog\\.', '', 'g') AS actual_norm,
+        con.convalidated AS actual_convalidated
       FROM pg_catalog.pg_constraint con
       JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
       JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
@@ -2555,7 +2557,7 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
             AND u.indisunique IS TRUE
             AND u.actual_uq_cols = ARRAY['provider', 'event_id']::text[]
         )
-        -- 5c. Les 7 clés étrangères exactes (colonnes locales, tables/colonnes cibles et règle ON DELETE)
+        -- 5c. Les 7 clés étrangères exactes (colonnes locales, tables/colonnes cibles, règle ON DELETE et convalidated = true)
         AND (SELECT count(*) = 7 FROM actual_fks)
         AND NOT EXISTS (
           SELECT 1
@@ -2567,14 +2569,15 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
              OR a.ref_table IS DISTINCT FROM e.ref_table
              OR a.ref_cols IS DISTINCT FROM e.ref_cols
              OR a.actual_deltype IS DISTINCT FROM e.expected_deltype
+             OR a.actual_convalidated IS NOT TRUE
         )
-        -- 5d. Les 22 contraintes CHECK exactes sur les 5 nouvelles tables (8 + 1 + 7 + 3 + 3)
+        -- 5d. Les 22 contraintes CHECK exactes et validées sur les 5 nouvelles tables (8 + 1 + 7 + 3 + 3)
         AND (SELECT count(*) = 22 FROM actual_checks_norm)
         AND NOT EXISTS (
           SELECT 1
           FROM expected_checks_norm e
           FULL OUTER JOIN actual_checks_norm a
-            ON a.tablename = e.tablename AND a.colname = e.colname AND a.actual_norm = e.expected_norm
+            ON a.tablename = e.tablename AND a.colname = e.colname AND a.actual_norm = e.expected_norm AND a.actual_convalidated IS TRUE
           WHERE e.expected_norm IS NULL OR a.actual_norm IS NULL
         )
         -- 5e. Les 5 index Phase 1 exacts (colonnes, ordre ASC/DESC, unicité, prédicat)

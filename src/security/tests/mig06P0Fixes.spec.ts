@@ -7056,7 +7056,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         await phase1Db.exec(`DROP TABLE public.app_settings;`);
         await assertPhase1RolledBackCompletely();
 
-        // Scénario 7 : Contrainte CHECK supplémentaire et inconnue sur `project_files.file_kind` -> provoque un arrêt explicite SANS suppression de la contrainte inconnue + rollback complet
+        // Scénario 7 (FIX-01 / FIX-02 #7) : Contrainte CHECK supplémentaire et inconnue sur `project_files.file_kind` -> provoque un arrêt explicite SANS suppression de la contrainte inconnue + rollback complet
         await phase1Db.exec(`
           ALTER TABLE public.project_files
             ADD CONSTRAINT custom_unknown_file_kind_guard
@@ -7080,7 +7080,93 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         `);
         await assertPhase1RolledBackCompletely();
 
-        // Scénario 8 : La contrainte historique attendue `project_files_file_kind_check` est remplacée proprement
+        // FIX-02 Scénario 3 : Expression à 5 valeurs avec `OR true` -> rejetée avec rollback complet
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files DROP CONSTRAINT project_files_file_kind_check;
+          ALTER TABLE public.project_files
+            ADD CONSTRAINT project_files_file_kind_check
+            CHECK (file_kind = ANY (ARRAY['attachment','cad_export','drive_file','isometric','storage_file']) OR true);
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility on project_files_file_kind_check: unexpected constraint definition/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await assertPhase1RolledBackCompletely();
+
+        // FIX-02 Scénario 4 : Expression à 5 valeurs avec une condition supplémentaire -> rejetée avec rollback complet
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files DROP CONSTRAINT project_files_file_kind_check;
+          ALTER TABLE public.project_files
+            ADD CONSTRAINT project_files_file_kind_check
+            CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment') AND name IS NOT NULL);
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility on project_files_file_kind_check/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await assertPhase1RolledBackCompletely();
+
+        // FIX-02 Scénario 5 : Expression contenant les bonnes valeurs mais une logique inversée -> rejetée avec rollback complet
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files DROP CONSTRAINT project_files_file_kind_check;
+          ALTER TABLE public.project_files
+            ADD CONSTRAINT project_files_file_kind_check
+            CHECK (file_kind <> ALL (ARRAY['drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment']));
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility on project_files_file_kind_check: unexpected constraint definition/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await assertPhase1RolledBackCompletely();
+
+        // FIX-02 Scénario 6 : Contrainte `NOT VALID` (`convalidated = false`) -> rejetée avec rollback complet
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files DROP CONSTRAINT project_files_file_kind_check;
+          ALTER TABLE public.project_files
+            ADD CONSTRAINT project_files_file_kind_check
+            CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment')) NOT VALID;
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 structural incompatibility on project_files_file_kind_check: constraint is NOT VALID \(convalidated=false\)/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await assertPhase1RolledBackCompletely();
+
+        // Restaure l'expression historique MIG-02 exacte à 4 valeurs avant de tester les précontrôles de colonnes MIG-02
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files DROP CONSTRAINT project_files_file_kind_check;
+          ALTER TABLE public.project_files
+            ADD CONSTRAINT project_files_file_kind_check
+            CHECK (file_kind IN ('drive_file', 'isometric', 'cad_export', 'attachment'));
+        `);
+
+        // FIX-02 Scénario 8 : Colonne MIG-02 manquante sur `project_files` -> rejetée avant modification avec rollback complet
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files RENAME COLUMN fluid_code TO fluid_code_temporarily_renamed;
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 pre-check failure on public\.project_files before modification: .*col=fluid_code expected=\(type=text, notnull=false\) actual=\(type=MISSING, notnull=MISSING\)/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files RENAME COLUMN fluid_code_temporarily_renamed TO fluid_code;
+        `);
+        await assertPhase1RolledBackCompletely();
+
+        // FIX-02 Scénario 9 : Mauvais type ou nullabilité sur une colonne MIG-02 de `project_files` -> rejetée avant modification avec rollback complet
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files ALTER COLUMN name DROP NOT NULL;
+        `);
+        await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
+          /MIG-06 Phase 1 pre-check failure on public\.project_files before modification: col=name expected=\(type=text, notnull=true\) actual=\(type=text, notnull=false\)/
+        );
+        await phase1Db.exec(`ROLLBACK;`);
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files ALTER COLUMN name SET NOT NULL;
+        `);
+        await assertPhase1RolledBackCompletely();
+
+        // FIX-02 Scénario 1 & FIX-01 Scénario 8 : Expression exacte à 4 valeurs -> remplacement historique autorisé
         //              SANS toucher aux autres contraintes de `project_files` (leurs OID restent strictement identiques)
         const otherProjectFilesConstraintsBefore = await phase1Db.query<{
           conname: string;
@@ -7094,7 +7180,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         `);
         expect(otherProjectFilesConstraintsBefore.rows.length).toBeGreaterThanOrEqual(11);
 
-        // 4. Exécute le lot SQL Phase 1 nominal
+        // 4. Exécute le lot SQL Phase 1 nominal (remplace l'expression historique à 4 valeurs par l'expression Phase 1 à 5 valeurs)
         await phase1Db.exec(phase1Sql);
 
         const otherProjectFilesConstraintsAfter = await phase1Db.query<{
@@ -7126,8 +7212,39 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           expect(row.verdict, row.check_id).toBe("PASS");
         }
 
-        // Scénario 9 : Une colonne supplémentaire non prévue sur `project_files` provoque `FAIL` dans le diagnostic `PHASE1_03_PROJECT_FILES_PHASE1_COLUMNS`
-        //              ET est rejetée par la migration Phase 1 lors d'une réexécution
+        // Vérifie que le diagnostic `PHASE1_04_PROJECT_FILES_FILE_KIND_STORAGE_FILE_CONSTRAINT` retourne `FAIL`
+        // pour chacune des dérives d'expression ou de validation (`OR true`, condition supplémentaire, logique inversée, `NOT VALID`)
+        for (const badConstraintSql of [
+          `CHECK (file_kind = ANY (ARRAY['attachment','cad_export','drive_file','isometric','storage_file']) OR true)`,
+          `CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment') AND name IS NOT NULL)`,
+          `CHECK (file_kind <> ALL (ARRAY['drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment']))`,
+          `CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment')) NOT VALID`,
+        ]) {
+          await phase1Db.exec(`
+            ALTER TABLE public.project_files DROP CONSTRAINT project_files_file_kind_check;
+            ALTER TABLE public.project_files ADD CONSTRAINT project_files_file_kind_check ${badConstraintSql};
+          `);
+          const badFileKindDiag = await phase1Db.query<{
+            check_id: string;
+            verdict: string;
+          }>(MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL);
+          const badFileKindMap = new Map(badFileKindDiag.rows.map((r) => [r.check_id, r.verdict]));
+          expect(
+            badFileKindMap.get("PHASE1_04_PROJECT_FILES_FILE_KIND_STORAGE_FILE_CONSTRAINT"),
+            badConstraintSql
+          ).toBe("FAIL");
+        }
+
+        // Restaure l'expression canonique Phase 1 à 5 valeurs validée
+        await phase1Db.exec(`
+          ALTER TABLE public.project_files DROP CONSTRAINT project_files_file_kind_check;
+          ALTER TABLE public.project_files
+            ADD CONSTRAINT project_files_file_kind_check
+            CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment'));
+        `);
+
+        // Scénario 9 (FIX-01) : Une colonne supplémentaire non prévue sur `project_files` provoque `FAIL` dans le diagnostic `PHASE1_03_PROJECT_FILES_PHASE1_COLUMNS`
+        //              ET est rejetée par le précontrôle Phase 1 lors d'une réexécution
         await phase1Db.exec(`
           ALTER TABLE public.project_files ADD COLUMN unexpected_extra_col text;
         `);
@@ -7139,7 +7256,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         expect(extraColMap.get("PHASE1_03_PROJECT_FILES_PHASE1_COLUMNS")).toBe("FAIL");
 
         await expect(phase1Db.exec(phase1Sql)).rejects.toThrow(
-          /unexpected extra column\(s\) present: unexpected_extra_col/
+          /MIG-06 Phase 1 pre-check failure on public\.project_files before modification: col=unexpected_extra_col expected=\(type=ABSENT, notnull=ABSENT\) actual=\(type=text, notnull=false\)/
         );
         await phase1Db.exec(`ROLLBACK;`);
         await phase1Db.exec(`

@@ -85,54 +85,91 @@ $$;
 
 -- -----------------------------------------------------------------------------
 -- 1. EXTENSION CONTRÔLÉE DE `public.project_files` POUR SUPABASE STORAGE
---    (Colonnes `storage_bucket`, `storage_path`, `checksum_sha256` et ajout de
---     `storage_file` à `project_files_file_kind_check`)
+--    (Précontrôle strict des 23 colonnes MIG-02, ajout des 3 colonnes Storage
+--     `storage_bucket`, `storage_path`, `checksum_sha256`, contrôle complet des
+--     26 colonnes Phase 1, et validation par égalité complète de l'expression
+--     `project_files_file_kind_check` avec `convalidated = true`)
 -- -----------------------------------------------------------------------------
 DO $$
 DECLARE
   v_att_type text;
   v_att_notnull boolean;
   v_check_def text;
-  v_extra_cols text;
+  v_check_valid boolean;
+  v_col_mismatch text;
 BEGIN
-  -- 1.0 Vérification stricte de l'absence de toute colonne imprévue sur public.project_files
-  SELECT string_agg(a.attname, ', ' ORDER BY a.attname)
-  INTO v_extra_cols
-  FROM pg_catalog.pg_attribute a
-  WHERE a.attrelid = 'public.project_files'::regclass
-    AND a.attnum > 0
-    AND NOT a.attisdropped
-    AND a.attname NOT IN (
-      'id',
-      'project_id',
-      'owner_id',
-      'legacy_drive_record_id',
-      'legacy_isometric_id',
-      'file_kind',
-      'name',
-      'mime_type',
-      'size_bytes',
-      'size_label',
-      'drive_file_id',
-      'web_view_link',
-      'icon_link',
-      'thumbnail_link',
-      'is_pdi_project',
-      'drawing_number',
-      'line_pid',
-      'fluid_code',
-      'status',
-      'data_json',
-      'last_synced_at',
-      'created_at',
-      'updated_at',
-      'storage_bucket',
-      'storage_path',
-      'checksum_sha256'
-    );
+  -- 1.0 PRÉCONTRÔLE COMPLET DES 23 COLONNES MIG-02 AVANT TOUTE MODIFICATION DE `public.project_files`
+  --     Vérifie la présence exacte des 23 colonnes MIG-02, leur type SQL exact, leur nullabilité exacte,
+  --     rejette toute colonne MIG-02 manquante, toute divergence de type/nullabilité et toute colonne
+  --     supplémentaire (seules les 3 colonnes Storage Phase 1 peuvent déjà exister en cas de réexécution).
+  WITH expected_mig02_cols(colname, expected_type, expected_notnull, is_storage_phase1) AS (
+    VALUES
+      ('id', 'uuid', true, false),
+      ('project_id', 'uuid', true, false),
+      ('owner_id', 'uuid', true, false),
+      ('legacy_drive_record_id', 'integer', false, false),
+      ('legacy_isometric_id', 'text', false, false),
+      ('file_kind', 'text', true, false),
+      ('name', 'text', true, false),
+      ('mime_type', 'text', true, false),
+      ('size_bytes', 'bigint', false, false),
+      ('size_label', 'text', false, false),
+      ('drive_file_id', 'text', false, false),
+      ('web_view_link', 'text', false, false),
+      ('icon_link', 'text', false, false),
+      ('thumbnail_link', 'text', false, false),
+      ('is_pdi_project', 'boolean', true, false),
+      ('drawing_number', 'text', false, false),
+      ('line_pid', 'text', false, false),
+      ('fluid_code', 'text', false, false),
+      ('status', 'text', true, false),
+      ('data_json', 'jsonb', false, false),
+      ('last_synced_at', 'timestamp with time zone', false, false),
+      ('created_at', 'timestamp with time zone', true, false),
+      ('updated_at', 'timestamp with time zone', true, false),
+      ('storage_bucket', 'text', false, true),
+      ('storage_path', 'text', false, true),
+      ('checksum_sha256', 'text', false, true)
+  ),
+  actual_pf_cols AS (
+    SELECT
+      a.attname AS colname,
+      pg_catalog.format_type(a.atttypid, a.atttypmod) AS actual_type,
+      a.attnotnull AS actual_notnull
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = 'public.project_files'::regclass
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+  ),
+  precheck_diffs AS (
+    SELECT
+      format(
+        'col=%s expected=(type=%s, notnull=%s) actual=(type=%s, notnull=%s)',
+        COALESCE(e.colname, a.colname),
+        COALESCE(e.expected_type, 'ABSENT'),
+        COALESCE(e.expected_notnull::text, 'ABSENT'),
+        COALESCE(a.actual_type, 'MISSING'),
+        COALESCE(a.actual_notnull::text, 'MISSING')
+      ) AS diff_desc
+    FROM expected_mig02_cols e
+    FULL OUTER JOIN actual_pf_cols a ON a.colname = e.colname
+    WHERE
+      -- Colonne inconnue / supplémentaire non prévue dans MIG-02 + Phase 1
+      e.colname IS NULL
+      -- Colonne MIG-02 obligatoire manquante avant modification
+      OR (e.is_storage_phase1 = false AND a.colname IS NULL)
+      -- Colonne présente (MIG-02 ou Storage Phase 1 déjà créée) mais de type ou nullabilité incorrects
+      OR (
+        a.colname IS NOT NULL
+        AND (a.actual_type <> e.expected_type OR a.actual_notnull <> e.expected_notnull)
+      )
+  )
+  SELECT string_agg(diff_desc, '; ' ORDER BY diff_desc)
+  INTO v_col_mismatch
+  FROM precheck_diffs;
 
-  IF v_extra_cols IS NOT NULL THEN
-    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on public.project_files: unexpected extra column(s) present: %', v_extra_cols
+  IF v_col_mismatch IS NOT NULL THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 pre-check failure on public.project_files before modification: %', v_col_mismatch
       USING ERRCODE = '55000';
   END IF;
 
@@ -153,8 +190,8 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
-  SELECT pg_catalog.pg_get_constraintdef(con.oid)
-  INTO v_check_def
+  SELECT pg_catalog.pg_get_constraintdef(con.oid), con.convalidated
+  INTO v_check_def, v_check_valid
   FROM pg_catalog.pg_constraint con
   WHERE con.conrelid = 'public.project_files'::regclass
     AND con.conname = 'project_files_storage_bucket_check'
@@ -164,10 +201,11 @@ BEGIN
     ALTER TABLE public.project_files
       ADD CONSTRAINT project_files_storage_bucket_check
       CHECK (storage_bucket IS NULL OR char_length(btrim(storage_bucket)) BETWEEN 1 AND 128);
-  ELSIF regexp_replace(lower(v_check_def), '[\s()]+|::text|::integer|pg_catalog\.', '', 'g')
+  ELSIF v_check_valid IS NOT TRUE
+     OR regexp_replace(lower(v_check_def), '[\s()]+|::text|::integer|pg_catalog\.', '', 'g')
      <> regexp_replace(lower('CHECK (storage_bucket IS NULL OR char_length(btrim(storage_bucket)) >= 1 AND char_length(btrim(storage_bucket)) <= 128)'), '[\s()]+|::text|::integer|pg_catalog\.', '', 'g')
   THEN
-    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_storage_bucket_check: unexpected definition %', v_check_def
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_storage_bucket_check: unexpected or unvalidated definition % (convalidated=%)', v_check_def, v_check_valid
       USING ERRCODE = '55000';
   END IF;
 
@@ -188,8 +226,8 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
-  SELECT pg_catalog.pg_get_constraintdef(con.oid)
-  INTO v_check_def
+  SELECT pg_catalog.pg_get_constraintdef(con.oid), con.convalidated
+  INTO v_check_def, v_check_valid
   FROM pg_catalog.pg_constraint con
   WHERE con.conrelid = 'public.project_files'::regclass
     AND con.conname = 'project_files_storage_path_check'
@@ -199,10 +237,11 @@ BEGIN
     ALTER TABLE public.project_files
       ADD CONSTRAINT project_files_storage_path_check
       CHECK (storage_path IS NULL OR char_length(btrim(storage_path)) BETWEEN 1 AND 512);
-  ELSIF regexp_replace(lower(v_check_def), '[\s()]+|::text|::integer|pg_catalog\.', '', 'g')
+  ELSIF v_check_valid IS NOT TRUE
+     OR regexp_replace(lower(v_check_def), '[\s()]+|::text|::integer|pg_catalog\.', '', 'g')
      <> regexp_replace(lower('CHECK (storage_path IS NULL OR char_length(btrim(storage_path)) >= 1 AND char_length(btrim(storage_path)) <= 512)'), '[\s()]+|::text|::integer|pg_catalog\.', '', 'g')
   THEN
-    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_storage_path_check: unexpected definition %', v_check_def
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_storage_path_check: unexpected or unvalidated definition % (convalidated=%)', v_check_def, v_check_valid
       USING ERRCODE = '55000';
   END IF;
 
@@ -223,8 +262,8 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
-  SELECT pg_catalog.pg_get_constraintdef(con.oid)
-  INTO v_check_def
+  SELECT pg_catalog.pg_get_constraintdef(con.oid), con.convalidated
+  INTO v_check_def, v_check_valid
   FROM pg_catalog.pg_constraint con
   WHERE con.conrelid = 'public.project_files'::regclass
     AND con.conname = 'project_files_checksum_sha256_check'
@@ -234,20 +273,100 @@ BEGIN
     ALTER TABLE public.project_files
       ADD CONSTRAINT project_files_checksum_sha256_check
       CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ '^[0-9a-fA-F]{64}$');
-  ELSIF regexp_replace(lower(v_check_def), '[\s()]+|::text|::integer|pg_catalog\.', '', 'g')
+  ELSIF v_check_valid IS NOT TRUE
+     OR regexp_replace(lower(v_check_def), '[\s()]+|::text|::integer|pg_catalog\.', '', 'g')
      <> regexp_replace(lower('CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ ''^[0-9a-fA-F]{64}$'')'), '[\s()]+|::text|::integer|pg_catalog\.', '', 'g')
   THEN
-    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_checksum_sha256_check: unexpected definition %', v_check_def
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_checksum_sha256_check: unexpected or unvalidated definition % (convalidated=%)', v_check_def, v_check_valid
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 1.4 CONTRÔLE COMPLET POST-EXTENSION DES 26 COLONNES DE `public.project_files`
+  --     Vérifie dans `pg_attribute` que `public.project_files` possède exactement les 26 colonnes
+  --     attendues (23 MIG-02 + 3 Storage Phase 1), avec leur type SQL exact et leur nullabilité exacte.
+  WITH expected_phase1_pf_cols(colname, expected_type, expected_notnull) AS (
+    VALUES
+      ('id', 'uuid', true),
+      ('project_id', 'uuid', true),
+      ('owner_id', 'uuid', true),
+      ('legacy_drive_record_id', 'integer', false),
+      ('legacy_isometric_id', 'text', false),
+      ('file_kind', 'text', true),
+      ('name', 'text', true),
+      ('mime_type', 'text', true),
+      ('size_bytes', 'bigint', false),
+      ('size_label', 'text', false),
+      ('drive_file_id', 'text', false),
+      ('web_view_link', 'text', false),
+      ('icon_link', 'text', false),
+      ('thumbnail_link', 'text', false),
+      ('is_pdi_project', 'boolean', true),
+      ('drawing_number', 'text', false),
+      ('line_pid', 'text', false),
+      ('fluid_code', 'text', false),
+      ('status', 'text', true),
+      ('data_json', 'jsonb', false),
+      ('last_synced_at', 'timestamp with time zone', false),
+      ('created_at', 'timestamp with time zone', true),
+      ('updated_at', 'timestamp with time zone', true),
+      ('storage_bucket', 'text', false),
+      ('storage_path', 'text', false),
+      ('checksum_sha256', 'text', false)
+  ),
+  actual_pf_cols_post AS (
+    SELECT
+      a.attname AS colname,
+      pg_catalog.format_type(a.atttypid, a.atttypmod) AS actual_type,
+      a.attnotnull AS actual_notnull
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = 'public.project_files'::regclass
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+  ),
+  postcheck_diffs AS (
+    SELECT
+      format(
+        'col=%s expected=(type=%s, notnull=%s) actual=(type=%s, notnull=%s)',
+        COALESCE(e.colname, a.colname),
+        COALESCE(e.expected_type, 'ABSENT'),
+        COALESCE(e.expected_notnull::text, 'ABSENT'),
+        COALESCE(a.actual_type, 'MISSING'),
+        COALESCE(a.actual_notnull::text, 'MISSING')
+      ) AS diff_desc
+    FROM expected_phase1_pf_cols e
+    FULL OUTER JOIN actual_pf_cols_post a ON a.colname = e.colname
+    WHERE e.colname IS NULL
+       OR a.colname IS NULL
+       OR a.actual_type <> e.expected_type
+       OR a.actual_notnull <> e.expected_notnull
+  )
+  SELECT string_agg(diff_desc, '; ' ORDER BY diff_desc)
+  INTO v_col_mismatch
+  FROM postcheck_diffs;
+
+  IF v_col_mismatch IS NOT NULL
+     OR (
+       SELECT count(*)
+       FROM pg_catalog.pg_attribute a
+       WHERE a.attrelid = 'public.project_files'::regclass
+         AND a.attnum > 0
+         AND NOT a.attisdropped
+     ) <> 26
+  THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 post-extension verification failure on public.project_files (expected 26 exact columns): %', COALESCE(v_col_mismatch, 'column count mismatch')
       USING ERRCODE = '55000';
   END IF;
 END
 $$;
 
--- Mise à jour contrôlée et non destructive de la contrainte historique `project_files_file_kind_check` :
+-- Mise à jour contrôlée, non destructive et par égalité d'expression complète de `project_files_file_kind_check` :
 -- 1. Vérifie qu'aucune contrainte CHECK supplémentaire ou inconnue ne porte sur `file_kind`
 --    (si une autre contrainte CHECK existe sur `file_kind`, interrompt la transaction avec ERRCODE = '55000' sans rien supprimer).
--- 2. Identifie explicitement `project_files_file_kind_check` et vérifie son périmètre exact (`conkey` mono-colonne sur `file_kind`).
--- 3. Vérifie que sa définition correspond soit à la définition historique MIG-02 (4 valeurs), soit à la définition Phase 1 (5 valeurs incluant `storage_file`).
+-- 2. Identifie explicitement `project_files_file_kind_check`, vérifie `convalidated = true` et son périmètre exact (`conkey` mono-colonne sur `file_kind`).
+-- 3. Compare l'INTÉGRALITÉ de l'expression normalisée (aucun préfixe regex) avec les deux seules expressions canoniques autorisées :
+--    - expression historique MIG-02 à 4 valeurs : `checkfile_kind=anyarray'drive_file','isometric','cad_export','attachment'`
+--    - expression Phase 1 à 5 valeurs : `checkfile_kind=anyarray'drive_file','storage_file','isometric','cad_export','attachment'`
+--    Rejette impérativement tout `OR true`, condition supplémentaire, logique inversée ou contrainte `NOT VALID`.
 -- 4. Ne remplace que `project_files_file_kind_check` lorsqu'elle est encore à l'état historique MIG-02 (4 valeurs).
 DO $$
 DECLARE
@@ -255,9 +374,13 @@ DECLARE
   v_unknown_checks text;
   v_hist_oid oid;
   v_hist_conkey smallint[];
+  v_hist_valid boolean;
   v_hist_def text;
   v_hist_norm text;
-  v_literals text[];
+  v_canonical_mig02_4_norm constant text :=
+    'checkfile_kind=anyarray''drive_file'',''isometric'',''cad_export'',''attachment''';
+  v_canonical_phase1_5_norm constant text :=
+    'checkfile_kind=anyarray''drive_file'',''storage_file'',''isometric'',''cad_export'',''attachment''';
 BEGIN
   SELECT a.attnum
   INTO v_file_kind_attnum
@@ -290,8 +413,8 @@ BEGIN
   END IF;
 
   -- Identifier explicitement la contrainte historique `project_files_file_kind_check`
-  SELECT con.oid, con.conkey, pg_catalog.pg_get_constraintdef(con.oid)
-  INTO v_hist_oid, v_hist_conkey, v_hist_def
+  SELECT con.oid, con.conkey, con.convalidated, pg_catalog.pg_get_constraintdef(con.oid)
+  INTO v_hist_oid, v_hist_conkey, v_hist_valid, v_hist_def
   FROM pg_catalog.pg_constraint con
   WHERE con.conrelid = 'public.project_files'::regclass
     AND con.contype = 'c'
@@ -302,26 +425,23 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
+  IF v_hist_valid IS NOT TRUE THEN
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_file_kind_check: constraint is NOT VALID (convalidated=false) for definition %', v_hist_def
+      USING ERRCODE = '55000';
+  END IF;
+
   IF v_hist_conkey IS DISTINCT FROM ARRAY[v_file_kind_attnum]::smallint[] THEN
     RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_file_kind_check: unexpected column scope conkey=% (expected [%]) for definition %', v_hist_conkey, v_file_kind_attnum, v_hist_def
       USING ERRCODE = '55000';
   END IF;
 
-  SELECT array_agg(m[1] ORDER BY m[1])
-  INTO v_literals
-  FROM regexp_matches(v_hist_def, '''([^'']+)''', 'g') AS m;
+  v_hist_norm := regexp_replace(lower(v_hist_def), '[\s()\[\]]+|::text|pg_catalog\.', '', 'g');
 
-  v_hist_norm := regexp_replace(lower(v_hist_def), '[\s()\[\]]+|::text', '', 'g');
-
-  -- Cas 1 : Déjà alignée sur les 5 valeurs exactes de Phase 1 -> idempotent, aucun DROP
-  IF v_literals = ARRAY['attachment', 'cad_export', 'drive_file', 'isometric', 'storage_file']::text[]
-     AND v_hist_norm ~ '^checkfile_kind=anyarray''[^'']+'''
-  THEN
+  -- Cas 1 : Égalité complète avec l'expression canonique Phase 1 à 5 valeurs -> idempotent, aucun DROP
+  IF v_hist_norm = v_canonical_phase1_5_norm THEN
     NULL;
-  -- Cas 2 : Contrainte historique MIG-02 exacte (4 valeurs) -> remplacement ciblé uniquement de project_files_file_kind_check
-  ELSIF v_literals = ARRAY['attachment', 'cad_export', 'drive_file', 'isometric']::text[]
-     AND v_hist_norm ~ '^checkfile_kind=anyarray''[^'']+'''
-  THEN
+  -- Cas 2 : Égalité complète avec l'expression canonique historique MIG-02 à 4 valeurs -> remplacement ciblé uniquement de project_files_file_kind_check
+  ELSIF v_hist_norm = v_canonical_mig02_4_norm THEN
     ALTER TABLE public.project_files
       DROP CONSTRAINT project_files_file_kind_check;
 
@@ -329,7 +449,7 @@ BEGIN
       ADD CONSTRAINT project_files_file_kind_check
       CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment'));
   ELSE
-    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_file_kind_check: unexpected constraint definition %', v_hist_def
+    RAISE EXCEPTION 'MIG-06 Phase 1 structural incompatibility on project_files_file_kind_check: unexpected constraint definition % (normalized: %)', v_hist_def, v_hist_norm
       USING ERRCODE = '55000';
   END IF;
 END
@@ -744,7 +864,8 @@ BEGIN
         JOIN pg_catalog.pg_attribute ratt ON ratt.attrelid = ref_rel.oid AND ratt.attnum = rk.attnum
         ORDER BY rk.ord
       ) AS ref_cols,
-      con.confdeltype::text AS actual_deltype
+      con.confdeltype::text AS actual_deltype,
+      con.convalidated AS actual_validated
     FROM pg_catalog.pg_constraint con
     JOIN pg_catalog.pg_class rel ON rel.oid = con.conrelid
     JOIN pg_catalog.pg_namespace nsp ON nsp.oid = rel.relnamespace
@@ -764,7 +885,7 @@ BEGIN
   fk_diffs AS (
     SELECT
       format(
-        'table=%s cols=(%s) expected_ref=%s(%s)[del=%s] actual_ref=%s(%s)[del=%s]',
+        'table=%s cols=(%s) expected_ref=%s(%s)[del=%s,valid=true] actual_ref=%s(%s)[del=%s,valid=%s]',
         COALESCE(e.tablename, a.tablename),
         COALESCE(array_to_string(e.local_cols, ','), array_to_string(a.local_cols, ',')),
         COALESCE(e.ref_table, 'NONE'),
@@ -772,7 +893,8 @@ BEGIN
         COALESCE(e.expected_deltype, 'NONE'),
         COALESCE(a.ref_table, 'MISSING'),
         COALESCE(array_to_string(a.ref_cols, ','), 'MISSING'),
-        COALESCE(a.actual_deltype, 'MISSING')
+        COALESCE(a.actual_deltype, 'MISSING'),
+        COALESCE(a.actual_validated::text, 'MISSING')
       ) AS diff_desc
     FROM expected_fks e
     FULL OUTER JOIN actual_fks a
@@ -782,6 +904,7 @@ BEGIN
        OR a.ref_table IS DISTINCT FROM e.ref_table
        OR a.ref_cols IS DISTINCT FROM e.ref_cols
        OR a.actual_deltype IS DISTINCT FROM e.expected_deltype
+       OR a.actual_validated IS NOT TRUE
   )
   SELECT string_agg(diff_desc, '; ') INTO v_mismatch FROM fk_diffs;
 
@@ -790,7 +913,7 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
-  -- 6. Vérification exacte des 23 contraintes CHECK attendues sur les 5 nouvelles tables et de leurs expressions
+  -- 6. Vérification exacte des 22 contraintes CHECK attendues sur les 5 nouvelles tables, de leurs expressions et de convalidated = true
   WITH expected_checks(tablename, colname, expected_expr_raw) AS (
     VALUES
       -- payment_webhook_events (8 contraintes CHECK)
@@ -837,6 +960,7 @@ BEGIN
         ELSE '<multi_or_table_level>'
       END AS colname,
       con.conname,
+      con.convalidated,
       pg_catalog.pg_get_constraintdef(con.oid) AS actual_expr_raw,
       regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\s()\[\]]+|::text|::integer|::bpchar|::character|pg_catalog\.', '', 'g') AS actual_norm
     FROM pg_catalog.pg_constraint con
@@ -857,15 +981,16 @@ BEGIN
   check_diffs AS (
     SELECT
       format(
-        'table=%s col=%s expected_check=(%s) actual_check=(%s)',
+        'table=%s col=%s expected_check=(%s,valid=true) actual_check=(%s,valid=%s)',
         COALESCE(e.tablename, a.tablename),
         COALESCE(e.colname, a.colname),
         COALESCE(e.expected_expr_raw, 'ABSENT'),
-        COALESCE(a.actual_expr_raw, 'MISSING')
+        COALESCE(a.actual_expr_raw, 'MISSING'),
+        COALESCE(a.convalidated::text, 'MISSING')
       ) AS diff_desc
     FROM expected_checks_norm e
     FULL OUTER JOIN actual_checks_norm a
-      ON a.tablename = e.tablename AND a.colname = e.colname AND a.actual_norm = e.expected_norm
+      ON a.tablename = e.tablename AND a.colname = e.colname AND a.actual_norm = e.expected_norm AND a.convalidated IS TRUE
     WHERE e.expected_norm IS NULL OR a.actual_norm IS NULL
   )
   SELECT string_agg(diff_desc, '; ') INTO v_mismatch FROM check_diffs;
