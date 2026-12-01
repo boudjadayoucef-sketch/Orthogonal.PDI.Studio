@@ -1426,7 +1426,14 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
                 leaseDurationMs,
               },
             });
-          if (!auditRes || !auditRes.error) {
+          if (
+            auditRes !== null &&
+            auditRes !== undefined &&
+            typeof auditRes === "object" &&
+            !Array.isArray(auditRes) &&
+            "error" in auditRes &&
+            (auditRes.error === null || auditRes.error === undefined)
+          ) {
             auditRecorded = true;
           }
         } catch {

@@ -5576,10 +5576,10 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           }
           if (fnName === "complete_project_file_deletion_lease") {
             fileState = "deleted";
-            return { data: { ok: true, status: "deleted" }, error: null };
+            return { data: { ok: true, outcome: "completed" }, error: null };
           }
           if (fnName === "fail_project_file_deletion_lease") {
-            return { data: { ok: true, status: "deletion_pending" }, error: null };
+            return { data: { ok: true, outcome: "recorded_pending" }, error: null };
           }
           return { data: null, error: null };
         },
@@ -6422,7 +6422,357 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       }
     });
   });
+
+  // =========================================================================
+  // MIG-06-REMOTE-ALIGNMENT-12 — VALIDATION STRICTE DES RÉPONSES RPC
+  // (fail_project_file_deletion_lease / complete_project_file_deletion_lease)
+  // ET AUDIT FAIL-CLOSED STRICT SUR POST /api/admin/storage/reconcile-deletions
+  // =========================================================================
+  describe("MIG-06-REMOTE-ALIGNMENT-12 — Validation stricte des réponses RPC et Audit fail-closed", () => {
+    it("Section 1 : POST /api/admin/storage/reconcile-deletions refuse strictement toute réponse audit_logs.insert() null, undefined, invalide ou avec error (503 storage/reconciliation-audit-failed, auditRecorded: false) et n'autorise auditRecorded: true que sur une réponse Supabase valide avec error: null", async () => {
+      const nowEpoch = Math.floor(Date.now() / 1000);
+      const superAdminJwt = buildTestSupabaseJwt({
+        sub: SUPER_ADMIN_UUID,
+        email: SUPER_ADMIN_EMAIL,
+        aud: "authenticated",
+        role: "authenticated",
+        iss: `${TEST_SUPABASE_URL}/auth/v1`,
+        exp: nowEpoch + 3600,
+        iat: nowEpoch - 30,
+      });
+
+      type AuditMockMode =
+        | "valid_no_error"
+        | "with_error"
+        | "null_response"
+        | "undefined_response"
+        | "empty_object_without_error_key"
+        | "throw_exception";
+
+      let mode: AuditMockMode = "null_response";
+
+      const mockAdminClient = {
+        async rpc(fnName: string) {
+          if (fnName === "claim_pending_project_file_deletion_batch") {
+            return { data: [], error: null };
+          }
+          return { data: { ok: true, outcome: "completed" }, error: null };
+        },
+        from(table: string) {
+          if (table === "audit_logs") {
+            return {
+              insert: async () => {
+                if (mode === "null_response") return null;
+                if (mode === "undefined_response") return undefined;
+                if (mode === "empty_object_without_error_key") return {};
+                if (mode === "with_error") {
+                  return {
+                    data: null,
+                    error: {
+                      code: "42501",
+                      message: "permission denied for table audit_logs (sb_secret_leaked_check)",
+                    },
+                  };
+                }
+                if (mode === "throw_exception") {
+                  throw new Error("Socket closed during audit_logs insert (sb_secret_leaked_check)");
+                }
+                return { data: [{ id: "audit-1" }], error: null };
+              },
+            };
+          }
+          return {
+            select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
+            insert: async () => ({ data: null, error: null }),
+          };
+        },
+        storage: {
+          from: () => ({
+            remove: async (paths: string[]) => ({ data: paths, error: null }),
+          }),
+        },
+      } as any;
+
+      const reconGateway = {
+        verifyAccessTokenAndGetUser: async (token: string) =>
+          token === superAdminJwt
+            ? {
+                id: SUPER_ADMIN_UUID,
+                email: SUPER_ADMIN_EMAIL,
+                email_confirmed_at: "2026-11-23T00:00:00.000Z",
+                user_metadata: { role: "super_admin" },
+              }
+            : null,
+        findProfileByUserId: async (userId: string) =>
+          userId === SUPER_ADMIN_UUID
+            ? {
+                id: SUPER_ADMIN_UUID,
+                email: SUPER_ADMIN_EMAIL,
+                name: "Orthogonal Super Admin",
+                role: "super_admin",
+                status: "active",
+              }
+            : null,
+        getSuperAdminOverview: async () => ({} as any),
+      };
+
+      const started = await startServer({
+        host: "127.0.0.1",
+        port: 0,
+        attachFrontend: false,
+        env: {
+          NODE_ENV: "development",
+          PDI_ENV: "development",
+          VITE_PDI_ENV: "development",
+          SUPABASE_URL: TEST_SUPABASE_URL,
+          SUPABASE_SECRET_KEY: "sb_secret_p0_test_key",
+        },
+        dependencies: {
+          supabaseAuthGateway: reconGateway as any,
+          supabaseAdminClient: mockAdminClient,
+        },
+      });
+
+      try {
+        const base = `http://127.0.0.1:${started.port}`;
+
+        const callReconcile = async () => {
+          const res = await fetch(`${base}/api/admin/storage/reconcile-deletions`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${superAdminJwt}`,
+            },
+            body: JSON.stringify({ batchSize: 10 }),
+          });
+          const body = await res.json();
+          return { status: res.status, body };
+        };
+
+        // 1. Réponse `null` -> 503, auditRecorded: false
+        mode = "null_response";
+        {
+          const { status, body } = await callReconcile();
+          expect(status).toBe(503);
+          expect(body.ok).toBe(false);
+          expect(body.auditRecorded).toBe(false);
+          expect(body.code).toBe("storage/reconciliation-audit-failed");
+        }
+
+        // 2. Réponse `undefined` -> 503, auditRecorded: false
+        mode = "undefined_response";
+        {
+          const { status, body } = await callReconcile();
+          expect(status).toBe(503);
+          expect(body.ok).toBe(false);
+          expect(body.auditRecorded).toBe(false);
+          expect(body.code).toBe("storage/reconciliation-audit-failed");
+        }
+
+        // 3. Réponse objet invalide sans clé `error` (`{}`) -> 503, auditRecorded: false
+        mode = "empty_object_without_error_key";
+        {
+          const { status, body } = await callReconcile();
+          expect(status).toBe(503);
+          expect(body.ok).toBe(false);
+          expect(body.auditRecorded).toBe(false);
+          expect(body.code).toBe("storage/reconciliation-audit-failed");
+        }
+
+        // 4. Réponse avec `error` non nul -> 503, auditRecorded: false, zéro secret exposé
+        mode = "with_error";
+        {
+          const { status, body } = await callReconcile();
+          expect(status).toBe(503);
+          expect(body.ok).toBe(false);
+          expect(body.auditRecorded).toBe(false);
+          expect(body.code).toBe("storage/reconciliation-audit-failed");
+          expect(JSON.stringify(body)).not.toContain("sb_secret_");
+        }
+
+        // 5. Exception levée pendant l'insertion -> 503, auditRecorded: false, zéro secret exposé
+        mode = "throw_exception";
+        {
+          const { status, body } = await callReconcile();
+          expect(status).toBe(503);
+          expect(body.ok).toBe(false);
+          expect(body.auditRecorded).toBe(false);
+          expect(body.code).toBe("storage/reconciliation-audit-failed");
+          expect(JSON.stringify(body)).not.toContain("sb_secret_");
+        }
+
+        // 6. Réponse Supabase valide sans erreur (`{ data: [...], error: null }`) -> 200 OK, ok: true, auditRecorded: true
+        mode = "valid_no_error";
+        {
+          const { status, body } = await callReconcile();
+          expect(status).toBe(200);
+          expect(body.ok).toBe(true);
+          expect(body.auditRecorded).toBe(true);
+        }
+      } finally {
+        await started.close();
+      }
+    });
+
+    it("Section 2 : failClaimedRow() dans reconcilePendingStorageDeletions() vérifie strictement payload.ok === true et payload.outcome === 'recorded_pending', rejette tout payload arbitraire/incomplet/ok:false/lease_conflict/already_deleted, trace distinctement l'échec de la RPC sans masquer l'erreur Storage initiale et ne régresse jamais un état deleted", async () => {
+      const fileId = "22222222-bbbb-4333-8444-555555555555";
+      const storagePath = `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_align12-recon.pdf`;
+      const leaseToken = "recon_align12_valid_lease_token";
+
+      const runReconWithFailRpcResponse = async (
+        failRpcResult: { data?: any; error?: any } | (() => Promise<any>)
+      ) => {
+        let directUpdateCount = 0;
+        const client: any = {
+          async rpc(fnName: string, args: Record<string, any>) {
+            if (fnName === "claim_pending_project_file_deletion_batch") {
+              return {
+                data: [
+                  {
+                    id: fileId,
+                    project_id: PROJECT_A_UUID,
+                    owner_id: USER_A_UUID,
+                    file_kind: "storage_file",
+                    storage_bucket: PDI_STORAGE_BUCKET,
+                    storage_path: storagePath,
+                    deletion_state: "deletion_pending",
+                    deletion_attempts: 2,
+                    deletion_lease_token: leaseToken,
+                  },
+                ],
+                error: null,
+              };
+            }
+            if (fnName === "fail_project_file_deletion_lease") {
+              expect(args.p_file_id).toBe(fileId);
+              expect(args.p_lease_token).toBe(leaseToken);
+              if (typeof failRpcResult === "function") {
+                return await failRpcResult();
+              }
+              return failRpcResult;
+            }
+            return { data: null, error: new Error(`Unexpected RPC ${fnName}`) };
+          },
+          from() {
+            return {
+              update: () => ({
+                eq: async () => {
+                  directUpdateCount += 1;
+                  throw new Error("FORBIDDEN_DIRECT_UPDATE");
+                },
+              }),
+            };
+          },
+          storage: {
+            from: () => ({
+              // Simule une erreur Storage ambiguë (503) pour déclencher failClaimedRow()
+              remove: async () => ({
+                data: null,
+                error: { statusCode: 503, message: "Upstream Storage gateway timeout" },
+              }),
+            }),
+          },
+        };
+
+        const report = await reconcilePendingStorageDeletions(client);
+        expect(directUpdateCount).toBe(0);
+        return report;
+      };
+
+      // 1. Cas nominal positif : `{ ok: true, outcome: "recorded_pending" }` -> 1 seule erreur (l'erreur Storage initiale), aucune erreur RPC
+      {
+        const report = await runReconWithFailRpcResponse({
+          data: { ok: true, outcome: "recorded_pending", attempts: 2 },
+          error: null,
+        });
+        expect(report.scanned).toBe(1);
+        expect(report.stillPending).toBe(1);
+        expect(report.finalized).toBe(0);
+        expect(report.errors).toHaveLength(1);
+        expect(report.errors[0]).toEqual({
+          fileId,
+          reason: "[ambiguous_error] Upstream Storage gateway timeout",
+        });
+      }
+
+      // 2. Objet JSON quelconque `{}` ou `{ status: "deletion_pending" }` ou `{ ok: true }` sans `outcome: "recorded_pending"`
+      //    -> refusé, l'erreur Storage initiale ET l'échec de la RPC apparaissent tous deux distinctement dans report.errors !
+      for (const invalidPayload of [
+        {},
+        { foo: "bar" },
+        { ok: true },
+        { ok: true, outcome: "unknown_status" },
+        { ok: false, outcome: "recorded_pending" },
+      ]) {
+        const report = await runReconWithFailRpcResponse({
+          data: invalidPayload,
+          error: null,
+        });
+        expect(report.scanned).toBe(1);
+        expect(report.stillPending).toBe(1);
+        expect(report.errors).toHaveLength(2);
+        expect(report.errors[0].reason).toContain(
+          "[ambiguous_error] Upstream Storage gateway timeout"
+        );
+        expect(report.errors[1].reason).toContain("[fail_lease_rpc_failed:invalid_payload]");
+      }
+
+      // 3. `lease_conflict` (`{ ok: false, outcome: "lease_conflict", code: "DELETION_LEASE_CONFLICT" }`)
+      //    -> leaseConflicts incrémenté, erreur Storage initiale + erreur RPC distincte
+      {
+        const report = await runReconWithFailRpcResponse({
+          data: { ok: false, outcome: "lease_conflict", code: "DELETION_LEASE_CONFLICT" },
+          error: null,
+        });
+        expect(report.scanned).toBe(1);
+        expect(report.leaseConflicts).toBe(1);
+        expect(report.errors).toHaveLength(2);
+        expect(report.errors[0].reason).toContain(
+          "[ambiguous_error] Upstream Storage gateway timeout"
+        );
+        expect(report.errors[1].reason).toContain("[fail_lease_rpc_failed:lease_conflict]");
+      }
+
+      // 4. `already_deleted` (`{ ok: false, outcome: "already_deleted", code: "ALREADY_TERMINAL_DELETED" }`)
+      //    -> jamais de régression de `deleted`, finalized = 1, erreur Storage initiale + trace distincte du rejet RPC `already_deleted`
+      {
+        const report = await runReconWithFailRpcResponse({
+          data: { ok: false, outcome: "already_deleted", code: "ALREADY_TERMINAL_DELETED" },
+          error: null,
+        });
+        expect(report.scanned).toBe(1);
+        expect(report.finalized).toBe(1);
+        expect(report.stillPending).toBe(0);
+        expect(report.errors).toHaveLength(2);
+        expect(report.errors[0].reason).toContain(
+          "[ambiguous_error] Upstream Storage gateway timeout"
+        );
+        expect(report.errors[1].reason).toContain("[fail_lease_rpc_failed:already_deleted]");
+      }
+
+      // 5. Réponse RPC `data: null` ou erreur SQL ou exception levée
+      //    -> erreur Storage initiale + erreur `[fail_lease_rpc_failed:rpc_error]` distincte
+      {
+        const reportNull = await runReconWithFailRpcResponse({ data: null, error: null });
+        expect(reportNull.errors).toHaveLength(2);
+        expect(reportNull.errors[0].reason).toContain(
+          "[ambiguous_error] Upstream Storage gateway timeout"
+        );
+        expect(reportNull.errors[1].reason).toContain("[fail_lease_rpc_failed:rpc_error]");
+
+        const reportThrow = await runReconWithFailRpcResponse(async () => {
+          throw new Error("Database connection lost during fail_project_file_deletion_lease");
+        });
+        expect(reportThrow.errors).toHaveLength(2);
+        expect(reportThrow.errors[0].reason).toContain(
+          "[ambiguous_error] Upstream Storage gateway timeout"
+        );
+        expect(reportThrow.errors[1].reason).toContain("[fail_lease_rpc_failed:rpc_error]");
+      }
+    });
+  });
 });
+
 
 
 

@@ -2392,7 +2392,12 @@ export async function reconcilePendingStorageDeletions(
   const finalizeClaimedRow = async (
     fileId: string,
     leaseToken: string
-  ): Promise<{ ok: boolean; conflict?: boolean; errorMsg?: string }> => {
+  ): Promise<{
+    ok: boolean;
+    outcome: "completed" | "already_deleted" | "lease_conflict" | "rpc_error";
+    conflict?: boolean;
+    errorMsg?: string;
+  }> => {
     let rpcFin: { data?: any; error?: any };
     try {
       rpcFin = await adminClient.rpc("complete_project_file_deletion_lease", {
@@ -2402,15 +2407,24 @@ export async function reconcilePendingStorageDeletions(
     } catch (rpcErr) {
       return {
         ok: false,
+        outcome: "rpc_error",
         errorMsg: `Mandatory RPC complete_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
           rpcErr
         )}`,
       };
     }
 
-    if (rpcFin?.error || !rpcFin?.data || typeof rpcFin.data !== "object") {
+    if (
+      !rpcFin ||
+      typeof rpcFin !== "object" ||
+      rpcFin.error ||
+      !rpcFin.data ||
+      typeof rpcFin.data !== "object" ||
+      Array.isArray(rpcFin.data)
+    ) {
       return {
         ok: false,
+        outcome: "rpc_error",
         errorMsg: `Mandatory RPC complete_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
           rpcFin?.error || "invalid RPC payload"
         )}`,
@@ -2418,20 +2432,46 @@ export async function reconcilePendingStorageDeletions(
     }
 
     const payload = rpcFin.data as Record<string, any>;
-    if (payload.ok === true) {
-      return { ok: true };
+    if (
+      payload.ok === true &&
+      (payload.outcome === "completed" || payload.outcome === "already_deleted")
+    ) {
+      return { ok: true, outcome: payload.outcome };
     }
     if (payload.outcome === "lease_conflict") {
-      return { ok: false, conflict: true, errorMsg: "Deletion lease token superseded" };
+      return {
+        ok: false,
+        outcome: "lease_conflict",
+        conflict: true,
+        errorMsg: "Deletion lease token superseded",
+      };
     }
-    return { ok: false, errorMsg: String(payload.code ?? "Finalize RPC rejected") };
+    return {
+      ok: false,
+      outcome: "rpc_error",
+      errorMsg: String(
+        payload.code ??
+          `Finalize RPC rejected (ok=${String(payload.ok)}, outcome=${String(payload.outcome)})`
+      ),
+    };
   };
 
   const failClaimedRow = async (
     fileId: string,
     leaseToken: string,
     formattedError: string
-  ): Promise<{ ok: boolean; errorMsg?: string }> => {
+  ): Promise<{
+    ok: boolean;
+    outcome:
+      | "recorded_pending"
+      | "already_deleted"
+      | "lease_conflict"
+      | "not_found"
+      | "invalid_payload"
+      | "rpc_error";
+    code?: string;
+    errorMsg?: string;
+  }> => {
     let rpcFail: { data?: any; error?: any };
     try {
       rpcFail = await adminClient.rpc("fail_project_file_deletion_lease", {
@@ -2442,22 +2482,79 @@ export async function reconcilePendingStorageDeletions(
     } catch (rpcErr) {
       return {
         ok: false,
+        outcome: "rpc_error",
+        code: "FAIL_LEASE_RPC_EXCEPTION",
         errorMsg: `Mandatory RPC fail_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
           rpcErr
         )}`,
       };
     }
 
-    if (rpcFail?.error || !rpcFail?.data || typeof rpcFail.data !== "object") {
+    if (
+      !rpcFail ||
+      typeof rpcFail !== "object" ||
+      rpcFail.error ||
+      !rpcFail.data ||
+      typeof rpcFail.data !== "object" ||
+      Array.isArray(rpcFail.data)
+    ) {
       return {
         ok: false,
+        outcome: "rpc_error",
+        code: "FAIL_LEASE_RPC_ERROR",
         errorMsg: `Mandatory RPC fail_project_file_deletion_lease failed (fail-closed): ${sanitizeSupabaseAdminError(
           rpcFail?.error || "invalid RPC payload"
         )}`,
       };
     }
 
-    return { ok: true };
+    const payload = rpcFail.data as Record<string, any>;
+
+    // Seul un résultat positif explicite (`ok === true` ET `outcome === 'recorded_pending'`) est accepté comme succès
+    if (payload.ok === true && payload.outcome === "recorded_pending") {
+      return {
+        ok: true,
+        outcome: "recorded_pending",
+      };
+    }
+
+    if (payload.outcome === "already_deleted") {
+      return {
+        ok: false,
+        outcome: "already_deleted",
+        code: String(payload.code ?? "ALREADY_TERMINAL_DELETED"),
+        errorMsg:
+          "fail_project_file_deletion_lease rejected: record is already in terminal state 'deleted'.",
+      };
+    }
+
+    if (payload.outcome === "lease_conflict") {
+      return {
+        ok: false,
+        outcome: "lease_conflict",
+        code: String(payload.code ?? "DELETION_LEASE_CONFLICT"),
+        errorMsg:
+          "fail_project_file_deletion_lease rejected: deletion lease token conflict or superseded.",
+      };
+    }
+
+    if (payload.outcome === "not_found") {
+      return {
+        ok: false,
+        outcome: "not_found",
+        code: String(payload.code ?? "FILE_NOT_FOUND"),
+        errorMsg: "fail_project_file_deletion_lease rejected: target project_files row not found.",
+      };
+    }
+
+    return {
+      ok: false,
+      outcome: "invalid_payload",
+      code: String(payload.code ?? "INVALID_FAIL_LEASE_RPC_PAYLOAD"),
+      errorMsg: `fail_project_file_deletion_lease returned unexpected or incomplete payload (ok=${String(
+        payload.ok
+      )}, outcome=${String(payload.outcome)})`,
+    };
   };
 
   for (const row of pendingRows) {
@@ -2523,22 +2620,66 @@ export async function reconcilePendingStorageDeletions(
           }
         }
       } else {
-        stillPending += 1;
         const errSummary = sanitizeSupabaseAdminError(rawErr).slice(0, 480);
         const formattedErr = `[${outcome}] ${errSummary}`.slice(0, 500);
         const failRes = await failClaimedRow(fileId, leaseToken, formattedErr);
-        errors.push({
-          fileId,
-          reason: failRes.ok
-            ? `[${outcome}] ${errSummary}`
-            : `[${outcome}] ${errSummary} (fail RPC error: ${failRes.errorMsg || "unknown"})`,
-        });
+
+        if (failRes.ok) {
+          stillPending += 1;
+          errors.push({
+            fileId,
+            reason: `[${outcome}] ${errSummary}`,
+          });
+        } else {
+          if (failRes.outcome === "lease_conflict") {
+            leaseConflicts += 1;
+          } else if (failRes.outcome === "already_deleted") {
+            // Un autre worker ayant repris un bail expiré a déjà finalisé la ligne en `deleted` :
+            // l'état `deleted` ne régresse jamais, mais l'échec de la RPC d'enregistrement est tracé distinctement.
+            finalized += 1;
+          } else {
+            stillPending += 1;
+          }
+          // Entrée 1 : l'erreur Storage initiale
+          errors.push({
+            fileId,
+            reason: `[${outcome}] ${errSummary}`,
+          });
+          // Entrée 2 distincte : l'échec explicite de la RPC fail_project_file_deletion_lease
+          errors.push({
+            fileId,
+            reason: `[fail_lease_rpc_failed:${failRes.outcome}] ${
+              failRes.errorMsg || failRes.code || "fail_project_file_deletion_lease failed"
+            }`,
+          });
+        }
       }
     } catch (err) {
-      stillPending += 1;
       const errSummary = sanitizeSupabaseAdminError(err).slice(0, 480);
-      await failClaimedRow(fileId, leaseToken, `[exception] ${errSummary}`).catch(() => {});
-      errors.push({ fileId, reason: errSummary });
+      const failRes = await failClaimedRow(
+        fileId,
+        leaseToken,
+        `[exception] ${errSummary}`
+      );
+      if (failRes.ok) {
+        stillPending += 1;
+        errors.push({ fileId, reason: errSummary });
+      } else {
+        if (failRes.outcome === "lease_conflict") {
+          leaseConflicts += 1;
+        } else if (failRes.outcome === "already_deleted") {
+          finalized += 1;
+        } else {
+          stillPending += 1;
+        }
+        errors.push({ fileId, reason: errSummary });
+        errors.push({
+          fileId,
+          reason: `[fail_lease_rpc_failed:${failRes.outcome}] ${
+            failRes.errorMsg || failRes.code || "fail_project_file_deletion_lease failed"
+          }`,
+        });
+      }
     }
   }
 
@@ -3242,7 +3383,14 @@ export function createSupabaseStorageService(
           };
         }
 
-        if (rpcRes?.error || !rpcRes?.data || typeof rpcRes.data !== "object") {
+        if (
+          !rpcRes ||
+          typeof rpcRes !== "object" ||
+          rpcRes.error ||
+          !rpcRes.data ||
+          typeof rpcRes.data !== "object" ||
+          Array.isArray(rpcRes.data)
+        ) {
           return {
             ok: false,
             outcome: "db_error",
@@ -3253,13 +3401,28 @@ export function createSupabaseStorageService(
         }
 
         const payload = rpcRes.data as Record<string, any>;
-        if (payload.ok === true) {
-          return { ok: true, outcome: String(payload.outcome ?? "completed") };
+        if (
+          payload.ok === true &&
+          (payload.outcome === "completed" || payload.outcome === "already_deleted")
+        ) {
+          return { ok: true, outcome: payload.outcome };
+        }
+        if (payload.outcome === "lease_conflict") {
+          return {
+            ok: false,
+            outcome: "lease_conflict",
+            errorMsg: String(payload.code ?? "DELETION_LEASE_CONFLICT"),
+          };
         }
         return {
           ok: false,
-          outcome: String(payload.outcome ?? "lease_conflict"),
-          errorMsg: String(payload.code ?? "Deletion lease conflict during completion"),
+          outcome: "db_error",
+          errorMsg: String(
+            payload.code ??
+              `complete_project_file_deletion_lease rejected (ok=${String(
+                payload.ok
+              )}, outcome=${String(payload.outcome)})`
+          ),
         };
       };
 
@@ -3298,7 +3461,14 @@ export function createSupabaseStorageService(
           };
         }
 
-        if (rpcRes?.error || !rpcRes?.data || typeof rpcRes.data !== "object") {
+        if (
+          !rpcRes ||
+          typeof rpcRes !== "object" ||
+          rpcRes.error ||
+          !rpcRes.data ||
+          typeof rpcRes.data !== "object" ||
+          Array.isArray(rpcRes.data)
+        ) {
           return {
             ok: false,
             outcome: "db_error",
@@ -3309,6 +3479,13 @@ export function createSupabaseStorageService(
         }
 
         const payload = rpcRes.data as Record<string, any>;
+        if (payload.ok === true && payload.outcome === "recorded_pending") {
+          return {
+            ok: true,
+            outcome: "recorded_pending",
+            attempts: Number(payload.attempts ?? expectedAttempts),
+          };
+        }
         if (payload.outcome === "already_deleted") {
           return {
             ok: false,
@@ -3323,17 +3500,15 @@ export function createSupabaseStorageService(
             attempts: Number(payload.attempts ?? expectedAttempts),
           };
         }
-        if (payload.ok === true) {
-          return {
-            ok: true,
-            outcome: "recorded_pending",
-            attempts: Number(payload.attempts ?? expectedAttempts),
-          };
-        }
         return {
           ok: false,
           outcome: "db_error",
-          errorMsg: String(payload.code ?? "fail_project_file_deletion_lease rejected"),
+          errorMsg: String(
+            payload.code ??
+              `fail_project_file_deletion_lease rejected (ok=${String(
+                payload.ok
+              )}, outcome=${String(payload.outcome)})`
+          ),
         };
       };
 
