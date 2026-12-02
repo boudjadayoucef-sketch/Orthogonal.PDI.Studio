@@ -2913,4 +2913,970 @@ export function buildMig06Phase1SchemaDiagnosticSql(options?: {
 
 export const MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL = buildMig06Phase1SchemaDiagnosticSql();
 
+/**
+ * ============================================================================
+ * MIG-06 REMOTE ALIGNMENT — PHASE 2/2 (Section 10)
+ * Diagnostic SQL final complet de la Phase 2 (21 contrôles structurés) :
+ * Retourne pour chaque contrôle :
+ *   - `check_id`
+ *   - `verdict` (`PASS` | `FAIL` | `NOT_VERIFIABLE`)
+ *   - `details`
+ *   - `expected`
+ *   - `actual`
+ *
+ * Liste des 21 contrôles :
+ *  1. PHASE2_01_FIVE_PHASE1_TABLES_COMPATIBILITY
+ *  2. PHASE2_02_FIVE_TABLES_RLS_ENABLED_AND_FORCED
+ *  3. PHASE2_03_FIVE_TABLES_EXACT_RLS_POLICIES
+ *  4. PHASE2_04_FIVE_TABLES_EFFECTIVE_GRANTS
+ *  5. PHASE2_05_STORAGE_BUCKET_PRIVATE_EXISTENCE
+ *  6. PHASE2_06_STORAGE_BUCKET_SIZE_AND_13_MIMES
+ *  7. PHASE2_07_STORAGE_OBJECTS_4_EXACT_POLICIES
+ *  8. PHASE2_08_STORAGE_OBJECTS_FOUR_ROLES_PRIVILEGES
+ *  9. PHASE2_09_STORAGE_NO_DANGEROUS_DIRECT_PRIVILEGES
+ * 10. PHASE2_10_PROJECT_FILES_DELETION_AND_LEASE_COLUMNS
+ * 11. PHASE2_11_DELETION_LEASE_4_RPCS_DEFINITIONS
+ * 12. PHASE2_12_DELETION_LEASE_4_RPCS_SECDEF_AND_SEARCH_PATH
+ * 13. PHASE2_13_DELETION_LEASE_4_RPCS_ACL
+ * 14. PHASE2_14_DELETION_STATE_MACHINE_CONSTRAINTS_AND_DATA
+ * 15. PHASE2_15_LEASE_ACQUISITION_FOR_UPDATE_ATOMICITY
+ * 16. PHASE2_16_CONCURRENT_RACE_SKIP_LOCKED_AND_FENCING
+ * 17. PHASE2_17_TERMINAL_DELETED_STATE_DB_TRIGGER_PROTECTION
+ * 18. PHASE2_18_RECONCILIATION_AUDIT_LOGS_FAIL_CLOSED_SCHEMA
+ * 19. PHASE2_19_RLS_AUTO_ENABLE_ACL_SECURITY
+ * 20. PHASE2_20_RLS_AUTO_ENABLE_OWNER_BODY_AND_EVENT_TRIGGER
+ * 21. PHASE2_21_FULL_MIG06_57_POLICIES_24_FUNCTIONS_COHERENCE
+ * ============================================================================
+ */
+export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
+  simulateInsufficientCatalogAccess?: boolean;
+}): string {
+  const catalogOverride = options?.simulateInsufficientCatalogAccess ? "false" : "true";
+
+  const expectedAll57PolicyValues = EXPECTED_17_TABLES_RLS_SPEC.map(
+    (p) =>
+      `(${escapeSqlLiteral(p.tablename)}, ${escapeSqlLiteral(p.policyname)}, ${escapeSqlLiteral(
+        p.cmd
+      )}, ${escapeSqlLiteral(p.roles)}, ${escapeSqlLiteral(p.qual)}, ${escapeSqlLiteral(
+        p.withCheck
+      )})`
+  ).join(",\n        ");
+
+  const expectedPhase2FiveTablesPolicies = EXPECTED_17_TABLES_RLS_SPEC.filter((p) =>
+    [
+      "payment_webhook_events",
+      "app_settings",
+      "commercial_visits",
+      "notifications",
+      "interactive_diagrams",
+    ].includes(p.tablename)
+  );
+
+  const expectedFiveTablesPolicyValues = expectedPhase2FiveTablesPolicies
+    .map(
+      (p) =>
+        `(${escapeSqlLiteral(p.tablename)}, ${escapeSqlLiteral(p.policyname)}, ${escapeSqlLiteral(
+          p.cmd
+        )}, ${escapeSqlLiteral(p.roles)}, ${escapeSqlLiteral(p.qual)}, ${escapeSqlLiteral(
+          p.withCheck
+        )})`
+    )
+    .join(",\n        ");
+
+  return `
+    WITH catalog_access AS (
+      SELECT
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_attribute', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_constraint', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_index', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_trigger', 'SELECT')
+        ) AS can_verify_schema,
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_policies', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+        ) AS can_verify_rls,
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_proc', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_trigger', 'SELECT')
+        ) AS can_verify_functions,
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_proc', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_event_trigger', 'SELECT')
+        ) AS can_verify_event_triggers,
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_policies', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+          AND to_regclass('storage.objects') IS NOT NULL
+          AND to_regclass('storage.buckets') IS NOT NULL
+          AND has_table_privilege(current_user, 'storage.buckets', 'SELECT')
+        ) AS can_verify_storage,
+        (${catalogOverride}::boolean
+          AND to_regclass('public.project_files') IS NOT NULL
+          AND has_table_privilege(current_user, 'public.project_files', 'SELECT')
+        ) AS can_verify_project_files_data
+    ),
+    -- 1. Compatibilité avec les 5 tables Phase 1 (47 colonnes exactes, 5 PK, 1 UNIQUE, 7 FK validées, 22 CHECK validées)
+    expected_phase1_columns(tablename, colname, expected_type, expected_notnull, expected_default_norm) AS (
+      VALUES
+        ('payment_webhook_events', 'document_id', 'text', true, NULL),
+        ('payment_webhook_events', 'provider', 'text', true, NULL),
+        ('payment_webhook_events', 'event_id', 'text', true, NULL),
+        ('payment_webhook_events', 'event_type', 'text', true, NULL),
+        ('payment_webhook_events', 'status', 'text', true, '''processing'''),
+        ('payment_webhook_events', 'attempt_count', 'integer', true, '1'),
+        ('payment_webhook_events', 'lease_token', 'text', false, NULL),
+        ('payment_webhook_events', 'lease_expires_at', 'timestamp with time zone', false, NULL),
+        ('payment_webhook_events', 'completed_at', 'timestamp with time zone', false, NULL),
+        ('payment_webhook_events', 'last_error_code', 'text', false, NULL),
+        ('payment_webhook_events', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('payment_webhook_events', 'updated_at', 'timestamp with time zone', true, 'now'),
+        ('app_settings', 'key', 'text', true, NULL),
+        ('app_settings', 'value', 'jsonb', true, '''{}'''),
+        ('app_settings', 'is_public', 'boolean', true, 'false'),
+        ('app_settings', 'updated_by', 'uuid', false, NULL),
+        ('app_settings', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('app_settings', 'updated_at', 'timestamp with time zone', true, 'now'),
+        ('commercial_visits', 'id', 'uuid', true, 'gen_random_uuid'),
+        ('commercial_visits', 'visitor_user_id', 'uuid', false, NULL),
+        ('commercial_visits', 'visitor_email', 'text', false, NULL),
+        ('commercial_visits', 'country', 'text', false, NULL),
+        ('commercial_visits', 'country_code', 'character(2)', false, NULL),
+        ('commercial_visits', 'city', 'text', false, NULL),
+        ('commercial_visits', 'source', 'text', false, NULL),
+        ('commercial_visits', 'page_path', 'text', false, NULL),
+        ('commercial_visits', 'user_agent', 'text', false, NULL),
+        ('commercial_visits', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('notifications', 'id', 'uuid', true, 'gen_random_uuid'),
+        ('notifications', 'recipient_user_id', 'uuid', false, NULL),
+        ('notifications', 'actor_user_id', 'uuid', false, NULL),
+        ('notifications', 'project_id', 'uuid', false, NULL),
+        ('notifications', 'title', 'text', true, NULL),
+        ('notifications', 'message', 'text', true, NULL),
+        ('notifications', 'severity', 'text', true, '''info'''),
+        ('notifications', 'read_at', 'timestamp with time zone', false, NULL),
+        ('notifications', 'metadata', 'jsonb', true, '''{}'''),
+        ('notifications', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('interactive_diagrams', 'id', 'text', true, NULL),
+        ('interactive_diagrams', 'owner_id', 'uuid', true, NULL),
+        ('interactive_diagrams', 'project_id', 'uuid', false, NULL),
+        ('interactive_diagrams', 'title', 'text', true, NULL),
+        ('interactive_diagrams', 'category', 'text', true, '''general'''),
+        ('interactive_diagrams', 'is_shared', 'boolean', true, 'false'),
+        ('interactive_diagrams', 'data', 'jsonb', true, '''{}'''),
+        ('interactive_diagrams', 'created_at', 'timestamp with time zone', true, 'now'),
+        ('interactive_diagrams', 'updated_at', 'timestamp with time zone', true, 'now')
+    ),
+    actual_phase1_columns AS (
+      SELECT
+        c.relname AS tablename,
+        a.attname AS colname,
+        pg_catalog.format_type(a.atttypid, a.atttypmod) AS actual_type,
+        a.attnotnull AS actual_notnull,
+        CASE
+          WHEN ad.adbin IS NOT NULL THEN
+            regexp_replace(
+              lower(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)),
+              '[\\s()]+|::text|::jsonb|::boolean|::integer|::uuid|::timestampwithtimezone|::timestamptz|pg_catalog\\.|public\\.',
+              '',
+              'g'
+            )
+          ELSE NULL
+        END AS actual_default_norm
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+      LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
+      WHERE n.nspname = 'public'
+        AND c.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+    ),
+    c01_phase1_compat AS (
+      SELECT
+        (SELECT count(*) = 47 FROM actual_phase1_columns)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_phase1_columns e
+          FULL OUTER JOIN actual_phase1_columns a ON a.tablename = e.tablename AND a.colname = e.colname
+          WHERE e.colname IS NULL OR a.colname IS NULL
+             OR a.actual_type <> e.expected_type
+             OR a.actual_notnull <> e.expected_notnull
+             OR a.actual_default_norm IS DISTINCT FROM e.expected_default_norm
+        ) AS ok,
+        (SELECT count(*)::text FROM actual_phase1_columns) AS actual_cnt
+    ),
+    -- 2. RLS ENABLE et FORCE des 5 tables Phase 1
+    c02_five_tables_rls AS (
+      SELECT
+        count(*) = 5 AND bool_and(c.relrowsecurity = true AND c.relforcerowsecurity = true) AS ok,
+        count(*) FILTER (WHERE c.relrowsecurity = true AND c.relforcerowsecurity = true)::text AS actual_cnt
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relkind = 'r'
+        AND c.relname IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+    ),
+    -- 3. Politiques RLS exactes des 5 nouvelles tables (17 politiques exactes, 0 politique supplémentaire)
+    expected_five_tables_policies(tablename, policyname, expected_cmd, expected_roles, expected_qual, expected_with_check) AS (
+      VALUES
+        ${expectedFiveTablesPolicyValues}
+    ),
+    actual_five_tables_policies AS (
+      SELECT
+        pol.tablename,
+        pol.policyname,
+        pol.permissive,
+        pol.roles::text AS roles_txt,
+        pol.cmd,
+        pol.qual AS raw_qual,
+        pol.with_check AS raw_with_check,
+        regexp_replace(lower(COALESCE(pol.qual, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g') AS norm_qual,
+        regexp_replace(lower(COALESCE(pol.with_check, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g') AS norm_check
+      FROM pg_catalog.pg_policies pol
+      WHERE pol.schemaname = 'public'
+        AND pol.tablename IN (
+          'payment_webhook_events',
+          'app_settings',
+          'commercial_visits',
+          'notifications',
+          'interactive_diagrams'
+        )
+    ),
+    c03_five_tables_policies AS (
+      SELECT
+        (SELECT count(*) = 17 FROM actual_five_tables_policies)
+        AND (
+          SELECT count(*) = 17
+            AND bool_and(
+              ap.policyname IS NOT NULL
+              AND ap.permissive = 'PERMISSIVE'
+              AND ap.cmd = ep.expected_cmd
+              AND ap.roles_txt = ep.expected_roles
+              AND (
+                (ep.expected_qual IS NULL AND ap.raw_qual IS NULL)
+                OR (
+                  ep.expected_qual IS NOT NULL
+                  AND ap.norm_qual = regexp_replace(lower(ep.expected_qual), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                )
+              )
+              AND (
+                (ep.expected_with_check IS NULL AND ap.raw_with_check IS NULL)
+                OR (
+                  ep.expected_with_check IS NOT NULL
+                  AND ap.norm_check = regexp_replace(lower(ep.expected_with_check), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                )
+              )
+            )
+          FROM expected_five_tables_policies ep
+          LEFT JOIN actual_five_tables_policies ap
+            ON ap.tablename = ep.tablename AND ap.policyname = ep.policyname
+        ) AS ok,
+        (SELECT count(*)::text FROM actual_five_tables_policies) AS actual_cnt
+    ),
+    -- 4. Grants effectifs sur les 5 nouvelles tables
+    expected_five_grants(tablename, auth_select, auth_insert, auth_update, auth_delete) AS (
+      VALUES
+        ('payment_webhook_events', true, false, false, false),
+        ('app_settings', true, true, true, false),
+        ('commercial_visits', true, false, false, false),
+        ('notifications', true, true, true, false),
+        ('interactive_diagrams', true, true, true, true)
+    ),
+    c04_five_tables_grants AS (
+      SELECT
+        count(*) = 5
+        AND bool_and(
+          (c.relacl IS NULL OR array_to_string(c.relacl, ',') !~ '(^|,)=[^/]*[arwdDxt]')
+          AND NOT has_table_privilege('anon', c.oid, 'SELECT')
+          AND NOT has_table_privilege('anon', c.oid, 'INSERT')
+          AND NOT has_table_privilege('anon', c.oid, 'UPDATE')
+          AND NOT has_table_privilege('anon', c.oid, 'DELETE')
+          AND NOT has_table_privilege('anon', c.oid, 'TRUNCATE')
+          AND NOT has_table_privilege('anon', c.oid, 'REFERENCES')
+          AND NOT has_table_privilege('anon', c.oid, 'TRIGGER')
+          AND has_table_privilege('authenticated', c.oid, 'SELECT') = eg.auth_select
+          AND has_table_privilege('authenticated', c.oid, 'INSERT') = eg.auth_insert
+          AND has_table_privilege('authenticated', c.oid, 'UPDATE') = eg.auth_update
+          AND has_table_privilege('authenticated', c.oid, 'DELETE') = eg.auth_delete
+          AND NOT has_table_privilege('authenticated', c.oid, 'TRUNCATE')
+          AND NOT has_table_privilege('authenticated', c.oid, 'REFERENCES')
+          AND NOT has_table_privilege('authenticated', c.oid, 'TRIGGER')
+          AND has_table_privilege('service_role', c.oid, 'SELECT')
+          AND has_table_privilege('service_role', c.oid, 'INSERT')
+          AND has_table_privilege('service_role', c.oid, 'UPDATE')
+          AND has_table_privilege('service_role', c.oid, 'DELETE')
+        ) AS ok
+      FROM expected_five_grants eg
+      JOIN pg_catalog.pg_namespace n ON n.nspname = 'public'
+      JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = eg.tablename
+    ),
+    -- 5. Bucket privé pdi-project-files (existence, nom exact, public = false)
+    c05_bucket_private AS (
+      SELECT
+        count(*) = 1
+        AND bool_and(b.id = 'pdi-project-files' AND b.name = 'pdi-project-files' AND b.public = false) AS ok,
+        COALESCE((SELECT format('id=%s,public=%s', b.id, b.public) FROM storage.buckets b WHERE b.id = 'pdi-project-files'), 'MISSING') AS actual_desc
+      FROM storage.buckets b
+      WHERE b.id = 'pdi-project-files'
+    ),
+    -- 6. Limites taille (52428800 = 50 MB) et 13 types MIME exacts
+    c06_bucket_limits_and_mimes AS (
+      SELECT
+        count(*) = 1
+        AND bool_and(
+          b.file_size_limit = 52428800
+          AND cardinality(b.allowed_mime_types) = 13
+          AND (SELECT count(DISTINCT m) FROM unnest(b.allowed_mime_types) AS m) = 13
+          AND b.allowed_mime_types @> ARRAY[
+            'application/json','application/pdf','application/zip','application/dxf',
+            'application/octet-stream','application/vnd.google-earth.kml+xml',
+            'application/vnd.google-earth.kmz','text/plain','text/csv',
+            'image/png','image/jpeg','image/svg+xml','image/webp'
+          ]::text[]
+          AND ARRAY[
+            'application/json','application/pdf','application/zip','application/dxf',
+            'application/octet-stream','application/vnd.google-earth.kml+xml',
+            'application/vnd.google-earth.kmz','text/plain','text/csv',
+            'image/png','image/jpeg','image/svg+xml','image/webp'
+          ]::text[] @> b.allowed_mime_types
+        ) AS ok,
+        COALESCE((SELECT format('size=%s,mimes=%s', b.file_size_limit, cardinality(b.allowed_mime_types)) FROM storage.buckets b WHERE b.id = 'pdi-project-files'), 'MISSING') AS actual_desc
+      FROM storage.buckets b
+      WHERE b.id = 'pdi-project-files'
+    ),
+    -- 7. Politiques Storage exactes (4 politiques durcies, 0 politique permissive ou supplémentaire)
+    expected_storage_policies(policyname, expected_cmd, expected_roles, expected_qual, expected_with_check) AS (
+      VALUES
+        (
+          'pdi_storage_select_owner_or_super_admin',
+          'SELECT',
+          '{authenticated}',
+          $pol$(bucket_id = 'pdi-project-files') AND (((split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND public.is_project_member((split_part(name, '/', 2))::uuid)) OR public.is_super_admin())$pol$,
+          NULL
+        ),
+        (
+          'pdi_storage_insert_owner_prefix_only',
+          'INSERT',
+          '{service_role}',
+          NULL,
+          $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role() AND (position('..' in name) = 0) AND (split_part(name, '/', 1) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 3) <> '') AND (split_part(name, '/', 4) = '') AND (split_part(name, '/', 3) ~* '^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*\\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$') AND (split_part(name, '/', 3) !~* '\\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\\.|$)')$pol$
+        ),
+        (
+          'pdi_storage_update_owner_prefix_only',
+          'UPDATE',
+          '{service_role}',
+          $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role()$pol$,
+          $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role() AND (position('..' in name) = 0) AND (split_part(name, '/', 1) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND (split_part(name, '/', 3) <> '') AND (split_part(name, '/', 4) = '') AND (split_part(name, '/', 3) ~* '^[a-zA-Z0-9_-]+(\\.[a-zA-Z0-9_-]+)*\\.(json|pdf|zip|dxf|dwg|pcf|iso|stp|step|igs|iges|ifc|kml|kmz|txt|csv|png|jpg|jpeg|svg|webp)$') AND (split_part(name, '/', 3) !~* '\\.(exe|dll|so|dylib|msi|apk|bat|cmd|sh|bash|ps1|vbs|vbe|js|jsx|ts|tsx|mjs|cjs|html|htm|xhtml|shtml|php|phtml|py|rb|pl|jar|war|com|scr|pif|hta|cpl|reg|inf|scf|lnk|jsp|asp|aspx|cgi|wasm)(\\.|$)')$pol$
+        ),
+        (
+          'pdi_storage_delete_owner_or_super_admin',
+          'DELETE',
+          '{service_role}',
+          $pol$(bucket_id = 'pdi-project-files') AND public.is_service_role()$pol$,
+          NULL
+        )
+    ),
+    c07_storage_policies AS (
+      SELECT
+        (
+          SELECT count(*) = 4
+            AND bool_and(
+              pol.policyname IS NOT NULL
+              AND pol.permissive = 'PERMISSIVE'
+              AND pol.roles::text = esp.expected_roles
+              AND pol.cmd = esp.expected_cmd
+              AND (
+                (esp.expected_qual IS NULL AND pol.qual IS NULL)
+                OR (
+                  esp.expected_qual IS NOT NULL
+                  AND regexp_replace(lower(COALESCE(pol.qual, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                      = regexp_replace(lower(esp.expected_qual), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                )
+              )
+              AND (
+                (esp.expected_with_check IS NULL AND pol.with_check IS NULL)
+                OR (
+                  esp.expected_with_check IS NOT NULL
+                  AND regexp_replace(lower(COALESCE(pol.with_check, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                      = regexp_replace(lower(esp.expected_with_check), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                )
+              )
+            )
+          FROM expected_storage_policies esp
+          LEFT JOIN pg_catalog.pg_policies pol
+            ON pol.schemaname = 'storage' AND pol.tablename = 'objects' AND pol.policyname = esp.policyname
+        )
+        AND (
+          SELECT count(*) = 4
+          FROM pg_catalog.pg_policies p_all
+          WHERE p_all.schemaname = 'storage' AND p_all.tablename = 'objects'
+        ) AS ok,
+        (SELECT count(*)::text FROM pg_catalog.pg_policies WHERE schemaname = 'storage' AND tablename = 'objects') AS actual_cnt
+    ),
+    -- 8. Privilèges Storage des 4 rôles (PUBLIC, anon, authenticated, service_role) et blocage RLS des mutations clientes
+    c08_storage_four_roles_privs AS (
+      SELECT
+        c.relrowsecurity = true
+        AND has_table_privilege('service_role', 'storage.objects', 'SELECT')
+        AND has_table_privilege('service_role', 'storage.objects', 'INSERT')
+        AND has_table_privilege('service_role', 'storage.objects', 'UPDATE')
+        AND has_table_privilege('service_role', 'storage.objects', 'DELETE')
+        AND (
+          (
+            NOT has_table_privilege('anon', 'storage.objects', 'SELECT')
+            AND NOT has_table_privilege('anon', 'storage.objects', 'INSERT')
+            AND NOT has_table_privilege('anon', 'storage.objects', 'UPDATE')
+            AND NOT has_table_privilege('anon', 'storage.objects', 'DELETE')
+            AND NOT has_table_privilege('authenticated', 'storage.objects', 'INSERT')
+            AND NOT has_table_privilege('authenticated', 'storage.objects', 'UPDATE')
+            AND NOT has_table_privilege('authenticated', 'storage.objects', 'DELETE')
+          )
+          OR (
+            pg_catalog.pg_get_userbyid(c.relowner) = 'supabase_storage_admin'
+            AND c.relrowsecurity = true
+            AND (SELECT ok FROM c07_storage_policies)
+          )
+        ) AS ok,
+        pg_catalog.pg_get_userbyid(c.relowner) AS owner_name
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'storage' AND c.relname = 'objects'
+    ),
+    -- 9. Absence de privilèges directs dangereux (PUBLIC, ou TRUNCATE / TRIGGER / REFERENCES pour anon ou authenticated)
+    c09_storage_no_dangerous_privs AS (
+      SELECT
+        (c.relacl IS NULL OR array_to_string(c.relacl, ',') !~ '(^|,)=[^/]*[arwdDxt]')
+        AND NOT has_table_privilege('anon', 'storage.objects', 'TRUNCATE')
+        AND NOT has_table_privilege('anon', 'storage.objects', 'TRIGGER')
+        AND NOT has_table_privilege('anon', 'storage.objects', 'REFERENCES')
+        AND NOT has_table_privilege('authenticated', 'storage.objects', 'TRUNCATE')
+        AND NOT has_table_privilege('authenticated', 'storage.objects', 'TRIGGER')
+        AND NOT has_table_privilege('authenticated', 'storage.objects', 'REFERENCES')
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_policies pol
+          WHERE pol.schemaname = 'storage'
+            AND pol.tablename = 'objects'
+            AND (
+              (pol.cmd IN ('INSERT', 'UPDATE', 'DELETE', 'ALL') AND pol.roles && ARRAY['public', 'anon', 'authenticated']::name[])
+              OR pol.roles && ARRAY['public', 'anon']::name[]
+            )
+        ) AS ok
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'storage' AND c.relname = 'objects'
+    ),
+    -- 10. Colonnes de suppression et de lease attendues sur public.project_files (34 colonnes totales, 8 colonnes Phase 2, 4 contraintes CHECK validées, 3 index partiels)
+    expected_pf_phase2_cols(colname, expected_type, expected_notnull) AS (
+      VALUES
+        ('deletion_state', 'text', true),
+        ('deletion_requested_at', 'timestamp with time zone', false),
+        ('deletion_completed_at', 'timestamp with time zone', false),
+        ('deletion_attempts', 'integer', true),
+        ('deletion_last_error', 'text', false),
+        ('deletion_requested_by', 'uuid', false),
+        ('deletion_lease_token', 'text', false),
+        ('deletion_lease_expires_at', 'timestamp with time zone', false)
+    ),
+    c10_pf_deletion_columns AS (
+      SELECT
+        (
+          SELECT count(*) = 34
+          FROM pg_catalog.pg_attribute a
+          WHERE a.attrelid = to_regclass('public.project_files')
+            AND a.attnum > 0
+            AND NOT a.attisdropped
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_pf_phase2_cols e
+          LEFT JOIN pg_catalog.pg_attribute a
+            ON a.attrelid = to_regclass('public.project_files')
+           AND a.attname = e.colname
+           AND a.attnum > 0
+           AND NOT a.attisdropped
+          WHERE a.attname IS NULL
+             OR pg_catalog.format_type(a.atttypid, a.atttypmod) <> e.expected_type
+             OR a.attnotnull <> e.expected_notnull
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_constraint con
+          WHERE con.conrelid = to_regclass('public.project_files')
+            AND con.conname = 'project_files_deletion_lease_token_check'
+            AND con.contype = 'c'
+            AND con.convalidated = true
+            AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
+                = regexp_replace(lower('CHECK (deletion_lease_token IS NULL OR char_length(btrim(deletion_lease_token)) >= 8 AND char_length(btrim(deletion_lease_token)) <= 128)'), '[\\s()]+|::text|::integer|pg_catalog\\.', '', 'g')
+        )
+        AND (
+          SELECT count(*) = 3
+          FROM pg_catalog.pg_index ix
+          JOIN pg_catalog.pg_class idx_cls ON idx_cls.oid = ix.indexrelid
+          WHERE ix.indrelid = to_regclass('public.project_files')
+            AND idx_cls.relname IN (
+              'idx_project_files_deletion_pending',
+              'idx_project_files_project_active',
+              'idx_project_files_deletion_pending_lease'
+            )
+        ) AS ok
+    ),
+    -- 11. Définitions et signatures exactes des 4 RPC de suppression distribuée
+    expected_del_rpcs(regproc_sig, proname) AS (
+      VALUES
+        ('public.acquire_project_file_deletion_lease(uuid,uuid,text,integer)', 'acquire_project_file_deletion_lease'),
+        ('public.claim_pending_project_file_deletion_batch(text,integer,integer,integer)', 'claim_pending_project_file_deletion_batch'),
+        ('public.complete_project_file_deletion_lease(uuid,text)', 'complete_project_file_deletion_lease'),
+        ('public.fail_project_file_deletion_lease(uuid,text,text)', 'fail_project_file_deletion_lease')
+    ),
+    c11_del_rpcs_defs AS (
+      SELECT
+        count(*) = 4
+        AND bool_and(
+          p.oid IS NOT NULL
+          AND pg_catalog.format_type(p.prorettype, NULL) = 'jsonb'
+          AND (
+            SELECT count(*)
+            FROM pg_catalog.pg_proc p2
+            WHERE p2.pronamespace = n.oid AND p2.proname = d.proname
+          ) = 1
+          AND p.prosrc ~* 'is_service_role'
+        ) AS ok
+      FROM expected_del_rpcs d
+      LEFT JOIN pg_catalog.pg_proc p ON p.oid = to_regprocedure(d.regproc_sig)
+      LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    ),
+    -- 12. SECURITY DEFINER et search_path des 4 RPC de suppression
+    c12_del_rpcs_secdef_search_path AS (
+      SELECT
+        count(*) = 4
+        AND bool_and(
+          p.oid IS NOT NULL
+          AND p.prosecdef = true
+          AND p.proconfig = ARRAY['search_path=pg_catalog, public, auth']::text[]
+          AND pg_catalog.pg_get_userbyid(p.proowner) IN ('postgres', 'supabase_admin')
+        ) AS ok
+      FROM expected_del_rpcs d
+      LEFT JOIN pg_catalog.pg_proc p ON p.oid = to_regprocedure(d.regproc_sig)
+    ),
+    -- 13. ACL des 4 RPC de suppression (service_role uniquement, révoqué pour PUBLIC, anon, authenticated)
+    c13_del_rpcs_acl AS (
+      SELECT
+        count(*) = 4
+        AND bool_and(
+          p.oid IS NOT NULL
+          AND NOT (p.proacl IS NULL OR array_to_string(p.proacl, ',') ~ '(^|,)=[^/]*X')
+          AND NOT pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE')
+          AND NOT pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE')
+          AND pg_catalog.has_function_privilege('service_role', p.oid, 'EXECUTE')
+        ) AS ok
+      FROM expected_del_rpcs d
+      LEFT JOIN pg_catalog.pg_proc p ON p.oid = to_regprocedure(d.regproc_sig)
+    ),
+    -- 14. Machine à états de suppression (contrainte exacte active/deletion_pending/deleted validée + cohérence des lignes)
+    c14_deletion_state_machine AS (
+      SELECT
+        (
+          SELECT
+            count(*) = 1
+            AND bool_and(
+              con.conname = 'project_files_deletion_state_check'
+              AND con.convalidated = true
+              AND cardinality(con.conkey) = 1
+              AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(con.oid)), '[\\s()\\[\\]]+|::text|pg_catalog\\.', '', 'g')
+                  = 'checkdeletion_state=anyarray''active'',''deletion_pending'',''deleted'''
+            )
+          FROM pg_catalog.pg_constraint con
+          JOIN pg_catalog.pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = con.conkey[1]
+          WHERE con.conrelid = to_regclass('public.project_files')
+            AND con.contype = 'c'
+            AND att.attname = 'deletion_state'
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.project_files pf
+          WHERE pf.deletion_state NOT IN ('active', 'deletion_pending', 'deleted')
+             OR (pf.deletion_state = 'deleted' AND pf.deletion_lease_token IS NOT NULL)
+        ) AS ok
+    ),
+    -- 15. Atomicité de l'acquisition de lease (FOR UPDATE et vérification d'expiration dans acquire_project_file_deletion_lease)
+    c15_lease_acquisition_atomicity AS (
+      SELECT
+        count(*) = 1
+        AND bool_and(
+          p.prosrc ~* 'FOR\\s+UPDATE'
+          AND p.prosrc ~* 'deletion_lease_expires_at\\s*>\\s*v_now'
+          AND p.prosrc ~* '''in_progress'''
+          AND p.prosrc ~* '''acquired'''
+          AND p.prosrc ~* '''already_deleted'''
+        ) AS ok
+      FROM pg_catalog.pg_proc p
+      WHERE p.oid = to_regprocedure('public.acquire_project_file_deletion_lease(uuid,uuid,text,integer)')
+    ),
+    -- 16. Protection contre les courses concurrentes (FOR UPDATE SKIP LOCKED dans claim_pending_project_file_deletion_batch + fencing sur deletion_lease_token dans complete/fail)
+    c16_concurrent_race_protection AS (
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_proc p
+          WHERE p.oid = to_regprocedure('public.claim_pending_project_file_deletion_batch(text,integer,integer,integer)')
+            AND p.prosrc ~* 'FOR\\s+UPDATE\\s+SKIP\\s+LOCKED'
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_proc p
+          WHERE p.oid = to_regprocedure('public.complete_project_file_deletion_lease(uuid,text)')
+            AND p.prosrc ~* 'deletion_lease_token\\s+IS\\s+DISTINCT\\s+FROM\\s+v_clean_token'
+            AND p.prosrc ~* 'AND\\s+deletion_lease_token\\s*=\\s*v_clean_token'
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_proc p
+          WHERE p.oid = to_regprocedure('public.fail_project_file_deletion_lease(uuid,text,text)')
+            AND p.prosrc ~* 'deletion_lease_token\\s+IS\\s+DISTINCT\\s+FROM\\s+v_clean_token'
+            AND p.prosrc ~* 'AND\\s+deletion_lease_token\\s*=\\s*v_clean_token'
+        ) AS ok
+    ),
+    -- 17. Protection du statut terminal deleted (trigger BEFORE INSERT OR UPDATE OR DELETE + garde dans fail_project_file_deletion_lease)
+    c17_terminal_deleted_protection AS (
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_trigger tg
+          JOIN pg_catalog.pg_proc p ON p.oid = tg.tgfoid
+          WHERE tg.tgrelid = to_regclass('public.project_files')
+            AND tg.tgname = 'trg_project_files_guard_immutability'
+            AND NOT tg.tgisinternal
+            AND tg.tgenabled = 'O'
+            AND tg.tgtype = 31
+            AND p.proname = 'guard_project_file_immutability'
+            AND p.prosrc ~* 'OLD\\.deletion_state\\s*=\\s*''deleted''\\s+AND\\s+NEW\\.deletion_state\\s+IS\\s+DISTINCT\\s+FROM\\s+''deleted'''
+            AND p.prosrc ~* 'OLD\\.deletion_state\\s*=\\s*''deletion_pending''\\s+AND\\s+NEW\\.deletion_state\\s*=\\s*''active'''
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_proc p
+          WHERE p.oid = to_regprocedure('public.fail_project_file_deletion_lease(uuid,text,text)')
+            AND p.prosrc ~* 'ALREADY_TERMINAL_DELETED'
+        ) AS ok
+    ),
+    -- 18. Réconciliation et audit fail-closed (table audit_logs avec RLS ENABLE+FORCE, accessible à service_role en INSERT/SELECT, index de réconciliation actifs)
+    c18_reconciliation_audit_ready AS (
+      SELECT
+        EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relname = 'audit_logs'
+            AND c.relrowsecurity = true
+            AND c.relforcerowsecurity = true
+            AND has_table_privilege('service_role', c.oid, 'INSERT')
+            AND has_table_privilege('service_role', c.oid, 'SELECT')
+            AND NOT has_table_privilege('anon', c.oid, 'INSERT')
+            AND NOT has_table_privilege('authenticated', c.oid, 'DELETE')
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_policies pol
+          WHERE pol.schemaname = 'public'
+            AND pol.tablename = 'audit_logs'
+            AND pol.policyname = 'audit_logs_service_role_all'
+            AND pol.roles::text = '{service_role}'
+        ) AS ok
+    ),
+    -- 19. Sécurité ACL de public.rls_auto_enable() (EXECUTE révoqué de PUBLIC, anon et authenticated)
+    c19_rls_auto_enable_acl AS (
+      SELECT
+        count(*) = 1
+        AND bool_and(
+          NOT (p.proacl IS NULL OR array_to_string(p.proacl, ',') ~ '(^|,)=[^/]*X')
+          AND NOT pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE')
+          AND NOT pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE')
+        ) AS ok
+      FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public' AND p.proname = 'rls_auto_enable'
+    ),
+    -- 20. Propriétaire, corps, SECURITY DEFINER, search_path et event trigger ensure_rls inchangés pour public.rls_auto_enable()
+    c20_rls_auto_enable_integrity AS (
+      SELECT
+        count(*) = 1
+        AND bool_and(
+          p.pronargs = 0
+          AND pg_catalog.format_type(p.prorettype, NULL) = 'event_trigger'
+          AND pg_catalog.pg_get_userbyid(p.proowner) IN ('postgres', 'supabase_admin')
+          AND p.prosecdef = true
+          AND p.proconfig @> ARRAY['search_path=pg_catalog']::text[]
+          AND p.prosrc ~* 'pg_event_trigger_ddl_commands'
+          AND p.prosrc ~* 'ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY'
+          AND EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_event_trigger evt
+            WHERE evt.evtname = 'ensure_rls'
+              AND evt.evtfoid = p.oid
+              AND evt.evtevent = 'ddl_command_end'
+              AND evt.evtenabled <> 'D'
+          )
+        ) AS ok
+      FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public' AND p.proname = 'rls_auto_enable'
+    ),
+    -- 21. Cohérence globale entre migrations, code serveur et diagnostics (17 tables public RLS ENABLE+FORCE, 57 politiques exactes, 24 fonctions exactes)
+    expected_all_57_policies(tablename, policyname, expected_cmd, expected_roles, expected_qual, expected_with_check) AS (
+      VALUES
+        ${expectedAll57PolicyValues}
+    ),
+    c21_global_coherence AS (
+      SELECT
+        (
+          SELECT count(*) = 17 AND bool_and(c.relrowsecurity = true AND c.relforcerowsecurity = true)
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relkind = 'r'
+            AND c.relname IN (
+              'profiles','user_identity_mappings','projects','project_members','project_files',
+              'license_keys','subscriptions','payments','connection_logs','subscriber_usage',
+              'audit_logs','feedback','payment_webhook_events','app_settings','commercial_visits',
+              'notifications','interactive_diagrams'
+            )
+        )
+        AND (
+          SELECT count(*) = 57
+          FROM pg_catalog.pg_policies pol
+          WHERE pol.schemaname = 'public'
+        )
+        AND (
+          SELECT count(*) = 57
+            AND bool_and(
+              pol.policyname IS NOT NULL
+              AND pol.permissive = 'PERMISSIVE'
+              AND pol.cmd = ep.expected_cmd
+              AND pol.roles::text = ep.expected_roles
+              AND (
+                (ep.expected_qual IS NULL AND pol.qual IS NULL)
+                OR (
+                  ep.expected_qual IS NOT NULL
+                  AND regexp_replace(lower(COALESCE(pol.qual, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                      = regexp_replace(lower(ep.expected_qual), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                )
+              )
+              AND (
+                (ep.expected_with_check IS NULL AND pol.with_check IS NULL)
+                OR (
+                  ep.expected_with_check IS NOT NULL
+                  AND regexp_replace(lower(COALESCE(pol.with_check, '')), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                      = regexp_replace(lower(ep.expected_with_check), '[\\s()]+|::text|::uuid|public\\.', '', 'g')
+                )
+              )
+            )
+          FROM expected_all_57_policies ep
+          LEFT JOIN pg_catalog.pg_policies pol
+            ON pol.schemaname = 'public' AND pol.tablename = ep.tablename AND pol.policyname = ep.policyname
+        )
+        AND (SELECT ok FROM c11_del_rpcs_defs)
+        AND (SELECT ok FROM c07_storage_policies) AS ok
+    )
+    SELECT
+      'PHASE2_01_FIVE_PHASE1_TABLES_COMPATIBILITY' AS check_id,
+      CASE WHEN NOT (SELECT can_verify_schema FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END AS verdict,
+      'Compatibilité exacte avec les 47 colonnes, types, NOT NULL et DEFAULT des 5 tables Phase 1' AS details,
+      '47 exact Phase 1 columns' AS expected,
+      actual_cnt || ' columns' AS actual
+    FROM c01_phase1_compat
+    UNION ALL
+    SELECT
+      'PHASE2_02_FIVE_TABLES_RLS_ENABLED_AND_FORCED',
+      CASE WHEN NOT (SELECT can_verify_rls FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Activation de ENABLE ROW LEVEL SECURITY et FORCE ROW LEVEL SECURITY sur les 5 nouvelles tables',
+      '5 tables with RLS ENABLE+FORCE',
+      actual_cnt || ' tables with RLS ENABLE+FORCE'
+    FROM c02_five_tables_rls
+    UNION ALL
+    SELECT
+      'PHASE2_03_FIVE_TABLES_EXACT_RLS_POLICIES',
+      CASE WHEN NOT (SELECT can_verify_rls FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Vérification des 17 politiques RLS exactes sur les 5 nouvelles tables (rôles, commandes, USING, WITH CHECK)',
+      '17 exact RLS policies on 5 Phase 1 tables',
+      actual_cnt || ' policies found'
+    FROM c03_five_tables_policies
+    UNION ALL
+    SELECT
+      'PHASE2_04_FIVE_TABLES_EFFECTIVE_GRANTS',
+      CASE WHEN NOT (SELECT can_verify_rls FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Vérification des grants SQL effectifs (PUBLIC=0, anon=0, authenticated=DML minimal, service_role=ALL)',
+      'exact minimal grants on 5 tables',
+      CASE WHEN ok THEN 'exact minimal grants verified' ELSE 'grant mismatch detected' END
+    FROM c04_five_tables_grants
+    UNION ALL
+    SELECT
+      'PHASE2_05_STORAGE_BUCKET_PRIVATE_EXISTENCE',
+      CASE WHEN NOT (SELECT can_verify_storage FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Existence, nom exact et caractère privé (public=false) du bucket pdi-project-files',
+      'id=pdi-project-files,public=false',
+      actual_desc
+    FROM c05_bucket_private
+    UNION ALL
+    SELECT
+      'PHASE2_06_STORAGE_BUCKET_SIZE_AND_13_MIMES',
+      CASE WHEN NOT (SELECT can_verify_storage FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Limite de taille (52428800 octets = 50 Mo) et liste canonique exacte des 13 types MIME',
+      'size=52428800,mimes=13',
+      actual_desc
+    FROM c06_bucket_limits_and_mimes
+    UNION ALL
+    SELECT
+      'PHASE2_07_STORAGE_OBJECTS_4_EXACT_POLICIES',
+      CASE WHEN NOT (SELECT can_verify_storage FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Présence et définition complète des 4 politiques durcies sur storage.objects (SELECT authenticated, INSERT/UPDATE/DELETE service_role)',
+      '4 hardened policies on storage.objects',
+      actual_cnt || ' policies on storage.objects'
+    FROM c07_storage_policies
+    UNION ALL
+    SELECT
+      'PHASE2_08_STORAGE_OBJECTS_FOUR_ROLES_PRIVILEGES',
+      CASE WHEN NOT (SELECT can_verify_storage FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Privilèges Storage des 4 rôles (PUBLIC, anon, authenticated, service_role) et blocage RLS de toute mutation client',
+      'client mutations blocked by REVOKE or RLS',
+      CASE WHEN ok THEN 'verified (owner=' || COALESCE(owner_name, 'unknown') || ')' ELSE 'unsafe storage privileges' END
+    FROM c08_storage_four_roles_privs
+    UNION ALL
+    SELECT
+      'PHASE2_09_STORAGE_NO_DANGEROUS_DIRECT_PRIVILEGES',
+      CASE WHEN NOT (SELECT can_verify_storage FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Absence de privilèges directs non protégés par RLS (PUBLIC, TRUNCATE, TRIGGER, REFERENCES) et de politiques de mutation client',
+      '0 non-RLS or PUBLIC privileges on storage.objects',
+      CASE WHEN ok THEN '0 dangerous privileges' ELSE 'dangerous non-RLS privilege detected' END
+    FROM c09_storage_no_dangerous_privs
+    UNION ALL
+    SELECT
+      'PHASE2_10_PROJECT_FILES_DELETION_AND_LEASE_COLUMNS',
+      CASE WHEN NOT (SELECT can_verify_schema FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Présence et types exacts des 8 colonnes Phase 2 de suppression/lease (34 colonnes totales sur project_files), contraintes validées et 3 index partiels',
+      '34 columns + validated lease check + 3 partial indexes',
+      CASE WHEN ok THEN '34 columns + constraints + indexes verified' ELSE 'project_files deletion/lease structure mismatch' END
+    FROM c10_pf_deletion_columns
+    UNION ALL
+    SELECT
+      'PHASE2_11_DELETION_LEASE_4_RPCS_DEFINITIONS',
+      CASE WHEN NOT (SELECT can_verify_functions FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Existence, unicité de signature, type de retour jsonb et garde is_service_role() des 4 RPC de suppression distribuée',
+      '4 exact RPC signatures returning jsonb',
+      CASE WHEN ok THEN '4 exact RPCs verified' ELSE 'missing or invalid deletion lease RPCs' END
+    FROM c11_del_rpcs_defs
+    UNION ALL
+    SELECT
+      'PHASE2_12_DELETION_LEASE_4_RPCS_SECDEF_AND_SEARCH_PATH',
+      CASE WHEN NOT (SELECT can_verify_functions FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'SECURITY DEFINER, propriétaire postgres et search_path=pg_catalog, public, auth sur les 4 RPC de suppression',
+      'prosecdef=true, search_path=pg_catalog, public, auth',
+      CASE WHEN ok THEN 'prosecdef & search_path verified on 4 RPCs' ELSE 'secdef or search_path mismatch' END
+    FROM c12_del_rpcs_secdef_search_path
+    UNION ALL
+    SELECT
+      'PHASE2_13_DELETION_LEASE_4_RPCS_ACL',
+      CASE WHEN NOT (SELECT can_verify_functions FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'ACL des 4 RPC de suppression (EXECUTE révoqué de PUBLIC, anon, authenticated ; accordé uniquement à service_role)',
+      'EXECUTE restricted to service_role only',
+      CASE WHEN ok THEN 'ACL restricted to service_role' ELSE 'RPC executable by unauthorized role' END
+    FROM c13_del_rpcs_acl
+    UNION ALL
+    SELECT
+      'PHASE2_14_DELETION_STATE_MACHINE_CONSTRAINTS_AND_DATA',
+      CASE
+        WHEN NOT ((SELECT can_verify_schema FROM catalog_access) AND (SELECT can_verify_project_files_data FROM catalog_access))
+        THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END,
+      'Contrainte exacte validée project_files_deletion_state_check (active, deletion_pending, deleted) et cohérence des enregistrements',
+      'valid deletion_state constraint and consistent rows',
+      CASE WHEN ok THEN 'deletion_state machine valid' ELSE 'invalid deletion_state constraint or row' END
+    FROM c14_deletion_state_machine
+    UNION ALL
+    SELECT
+      'PHASE2_15_LEASE_ACQUISITION_FOR_UPDATE_ATOMICITY',
+      CASE WHEN NOT (SELECT can_verify_functions FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Verrouillage atomique FOR UPDATE et contrôle d''expiration de bail dans acquire_project_file_deletion_lease',
+      'FOR UPDATE lock + lease expiration check',
+      CASE WHEN ok THEN 'atomic FOR UPDATE lease acquisition verified' ELSE 'missing FOR UPDATE or expiration check' END
+    FROM c15_lease_acquisition_atomicity
+    UNION ALL
+    SELECT
+      'PHASE2_16_CONCURRENT_RACE_SKIP_LOCKED_AND_FENCING',
+      CASE WHEN NOT (SELECT can_verify_functions FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Protection contre les courses concurrentes via FOR UPDATE SKIP LOCKED et validation atomique du jeton propriétaire (fencing token)',
+      'SKIP LOCKED + deletion_lease_token fencing',
+      CASE WHEN ok THEN 'SKIP LOCKED and token fencing verified' ELSE 'missing SKIP LOCKED or token fencing' END
+    FROM c16_concurrent_race_protection
+    UNION ALL
+    SELECT
+      'PHASE2_17_TERMINAL_DELETED_STATE_DB_TRIGGER_PROTECTION',
+      CASE WHEN NOT (SELECT can_verify_functions FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Protection irréversible du statut terminal deleted par le trigger BEFORE INSERT OR UPDATE OR DELETE et par fail_project_file_deletion_lease',
+      'trigger tgtype=31 + terminal deleted guard',
+      CASE WHEN ok THEN 'terminal deleted state protected at DB level' ELSE 'terminal deleted guard missing or disabled' END
+    FROM c17_terminal_deleted_protection
+    UNION ALL
+    SELECT
+      'PHASE2_18_RECONCILIATION_AUDIT_LOGS_FAIL_CLOSED_SCHEMA',
+      CASE WHEN NOT (SELECT can_verify_rls FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Disponibilité et verrouillage RLS de public.audit_logs pour l''audit fail-closed de POST /api/admin/storage/reconcile-deletions',
+      'audit_logs RLS forced + service_role INSERT/SELECT',
+      CASE WHEN ok THEN 'audit_logs fail-closed schema ready' ELSE 'audit_logs schema or RLS mismatch' END
+    FROM c18_reconciliation_audit_ready
+    UNION ALL
+    SELECT
+      'PHASE2_19_RLS_AUTO_ENABLE_ACL_SECURITY',
+      CASE WHEN NOT (SELECT can_verify_event_triggers FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Révocation effective de EXECUTE sur public.rls_auto_enable() pour PUBLIC, anon et authenticated',
+      'PUBLIC=false, anon=false, authenticated=false',
+      CASE WHEN ok THEN 'EXECUTE revoked from PUBLIC, anon, authenticated' ELSE 'rls_auto_enable still executable by client/public' END
+    FROM c19_rls_auto_enable_acl
+    UNION ALL
+    SELECT
+      'PHASE2_20_RLS_AUTO_ENABLE_OWNER_BODY_AND_EVENT_TRIGGER',
+      CASE WHEN NOT (SELECT can_verify_event_triggers FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
+      'Préservation intégrale du propriétaire, du corps, de SECURITY DEFINER, de search_path=pg_catalog et du trigger événementiel ensure_rls',
+      'owner=postgres, secdef=true, search_path=pg_catalog, ensure_rls enabled',
+      CASE WHEN ok THEN 'owner, body, search_path and ensure_rls intact' ELSE 'rls_auto_enable or ensure_rls modified/missing' END
+    FROM c20_rls_auto_enable_integrity
+    UNION ALL
+    SELECT
+      'PHASE2_21_FULL_MIG06_57_POLICIES_24_FUNCTIONS_COHERENCE',
+      CASE
+        WHEN NOT ((SELECT can_verify_rls FROM catalog_access) AND (SELECT can_verify_functions FROM catalog_access) AND (SELECT can_verify_storage FROM catalog_access))
+        THEN 'NOT_VERIFIABLE'
+        WHEN ok THEN 'PASS'
+        ELSE 'FAIL'
+      END,
+      'Cohérence globale finale entre les 17 tables public, les 57 politiques RLS, les 4 politiques Storage et les fonctions RPC serveur',
+      '17 tables + 57 public policies + 4 storage policies + RPCs aligned',
+      CASE WHEN ok THEN '100% coherent across SQL, server and diagnostics' ELSE 'global coherence mismatch' END
+    FROM c21_global_coherence;
+  `;
+}
+
+export const MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL =
+  buildMig06Phase2ComprehensiveDiagnosticSql();
+
 

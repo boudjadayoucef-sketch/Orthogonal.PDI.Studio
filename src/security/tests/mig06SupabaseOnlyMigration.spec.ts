@@ -231,6 +231,34 @@ describe("MIG-06 — 2. PostgreSQL réel local (PGlite) : Migrations SQL, RLS st
 
       GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
       GRANT USAGE ON SCHEMA storage TO authenticated, service_role;
+
+      CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+      RETURNS event_trigger
+      LANGUAGE plpgsql
+      SECURITY DEFINER
+      SET search_path = pg_catalog
+      AS $rls$
+      DECLARE
+        cmd record;
+      BEGIN
+        FOR cmd IN
+          SELECT *
+          FROM pg_event_trigger_ddl_commands()
+          WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+            AND object_type IN ('table', 'partitioned table')
+        LOOP
+          IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+            BEGIN
+              EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+            EXCEPTION
+              WHEN OTHERS THEN NULL;
+            END;
+          END IF;
+        END LOOP;
+      END;
+      $rls$;
+      GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+      CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
     `);
 
     // Exécution réelle des 5 fichiers de migration SQL dans l'ordre exact

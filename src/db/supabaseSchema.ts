@@ -33,14 +33,24 @@ export const MIG02_MIGRATION_FILES = [
   "supabase/migrations/20261123000300_mig02_fix01_security_definer_service_role_guard.sql",
 ] as const;
 
-export const MIG06_MIGRATION_FILES = [
-  ...MIG02_MIGRATION_FILES,
-  "supabase/migrations/20261128000100_mig06_supabase_complete_schema.sql",
+export const MIG06_PHASE1_MIGRATION_FILE =
+  "supabase/migrations/20261128000100_mig06_supabase_complete_schema.sql" as const;
+
+export const MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE =
+  "supabase/migrations/20261130000100_mig06_phase2_remote_alignment_final.sql" as const;
+
+export const MIG06_HISTORICAL_PHASE2_MIGRATION_FILES = [
   "supabase/migrations/20261128000200_mig06_supabase_rls_and_storage.sql",
   "supabase/migrations/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql",
   "supabase/migrations/20261129000200_mig06_disable_direct_client_storage_upload.sql",
   "supabase/migrations/20261129000300_mig06_storage_deletion_reconciliation.sql",
   "supabase/migrations/20261129000400_mig06_distributed_deletion_lease_and_rls_auto_enable.sql",
+] as const;
+
+export const MIG06_MIGRATION_FILES = [
+  ...MIG02_MIGRATION_FILES,
+  MIG06_PHASE1_MIGRATION_FILE,
+  MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE,
 ] as const;
 
 export const MIG02_SUPABASE_TABLES = [

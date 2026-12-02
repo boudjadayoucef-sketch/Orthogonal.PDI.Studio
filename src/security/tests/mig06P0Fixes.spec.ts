@@ -27,7 +27,12 @@ import { PGlite } from "@electric-sql/pglite";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { startServer } from "../../../server";
 import PdiAuthPage from "../../pdi/auth/PdiAuthPage";
-import { MIG06_MIGRATION_FILES } from "../../db/supabaseSchema";
+import {
+  MIG06_HISTORICAL_PHASE2_MIGRATION_FILES,
+  MIG06_MIGRATION_FILES,
+  MIG06_PHASE1_MIGRATION_FILE,
+  MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE,
+} from "../../db/supabaseSchema";
 import {
   PDI_ALLOWED_STORAGE_EXTENSIONS,
   PDI_ALLOWED_STORAGE_MIME_TYPES,
@@ -59,9 +64,11 @@ import {
 import {
   EXPECTED_17_TABLES_RLS_SPEC,
   MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL,
+  MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL,
   STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL,
   buildAlignment10ComprehensiveDiagnosticSql,
   buildMig06Phase1SchemaDiagnosticSql,
+  buildMig06Phase2ComprehensiveDiagnosticSql,
   buildStorageObjectsDetailedPrivilegesDiagnosticSql,
   buildStrictReadOnlySecurityDiagnosticSql,
 } from "../../server/supabaseRlsDiagnosticsSpec";
@@ -4944,17 +4951,13 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           pub_exec: true,
         });
 
-        // 2. Section 3 (P0) : Applique séquentiellement CHAQUE migration MIG-06 (20261128000100 à 20261129000400)
+        // 2. Section 3 (P0) : Applique séquentiellement CHAQUE migration MIG-06 (Phase 1 puis Phase 2 consolidée)
         //    et vérifie APRÈS CHAQUE FICHIER qu'aucune politique sur storage.objects n'accorde INSERT, UPDATE ou DELETE
         //    à public, anon ou authenticated (ZÉRO fenêtre de sécurité temporaire !).
         const mig06FilesOnly = MIG06_MIGRATION_FILES.slice(3);
         expect(mig06FilesOnly).toEqual([
-          "supabase/migrations/20261128000100_mig06_supabase_complete_schema.sql",
-          "supabase/migrations/20261128000200_mig06_supabase_rls_and_storage.sql",
-          "supabase/migrations/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql",
-          "supabase/migrations/20261129000200_mig06_disable_direct_client_storage_upload.sql",
-          "supabase/migrations/20261129000300_mig06_storage_deletion_reconciliation.sql",
-          "supabase/migrations/20261129000400_mig06_distributed_deletion_lease_and_rls_auto_enable.sql",
+          MIG06_PHASE1_MIGRATION_FILE,
+          MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE,
         ]);
 
         for (const relPath of mig06FilesOnly) {
@@ -5178,6 +5181,33 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
           GRANT USAGE ON SCHEMA storage TO authenticated, service_role;
           GRANT SELECT, INSERT, UPDATE, DELETE ON storage.objects TO authenticated, service_role;
+          CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+          RETURNS event_trigger
+          LANGUAGE plpgsql
+          SECURITY DEFINER
+          SET search_path = pg_catalog
+          AS $rls$
+          DECLARE
+            cmd record;
+          BEGIN
+            FOR cmd IN
+              SELECT *
+              FROM pg_event_trigger_ddl_commands()
+              WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+                AND object_type IN ('table', 'partitioned table')
+            LOOP
+              IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+                BEGIN
+                  EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+                EXCEPTION
+                  WHEN OTHERS THEN NULL;
+                END;
+              END IF;
+            END LOOP;
+          END;
+          $rls$;
+          GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+          CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
         `);
 
         for (const relPath of MIG06_MIGRATION_FILES) {
@@ -6124,6 +6154,33 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
           GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
           GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE storage.objects TO anon, authenticated, service_role;
+          CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+          RETURNS event_trigger
+          LANGUAGE plpgsql
+          SECURITY DEFINER
+          SET search_path = pg_catalog
+          AS $rls$
+          DECLARE
+            cmd record;
+          BEGIN
+            FOR cmd IN
+              SELECT *
+              FROM pg_event_trigger_ddl_commands()
+              WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+                AND object_type IN ('table', 'partitioned table')
+            LOOP
+              IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+                BEGIN
+                  EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+                EXCEPTION
+                  WHEN OTHERS THEN NULL;
+                END;
+              END IF;
+            END LOOP;
+          END;
+          $rls$;
+          GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+          CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
         `);
 
         for (const relPath of MIG06_MIGRATION_FILES) {
@@ -7355,10 +7412,10 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           await phase1Db.exec("RESET ROLE;");
         }
 
-        // 10. Scénario 10 : Vérifie qu'une Phase 1 correcte reste 100 % compatible avec les 5 migrations de Phase 2
-        //     (20261128000200 à 20261129000400) et passe les 13 contrôles finaux MIG-06
+        // 10. Scénario 10 : Vérifie qu'une Phase 1 correcte est 100 % compatible avec la migration consolidée de Phase 2
+        //     (20261130000100_mig06_phase2_remote_alignment_final.sql) et passe les 13 contrôles MIG-06 ainsi que les 21 contrôles Phase 2
         const phase2Files = MIG06_MIGRATION_FILES.slice(4);
-        expect(phase2Files).toHaveLength(5);
+        expect(phase2Files).toEqual([MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE]);
         for (const relPath of phase2Files) {
           await phase1Db.exec(fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8"));
         }
@@ -7371,12 +7428,506 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         for (const row of afterPhase2Diag.rows) {
           expect(row.verdict, row.check_id).toBe("PASS");
         }
+
+        const afterPhase2StructuredDiag = await phase1Db.query<{
+          check_id: string;
+          verdict: string;
+          details: string;
+          expected: string;
+          actual: string;
+        }>(buildMig06Phase2ComprehensiveDiagnosticSql());
+        expect(afterPhase2StructuredDiag.rows).toHaveLength(21);
+        for (const row of afterPhase2StructuredDiag.rows) {
+          expect(row.verdict, `${row.check_id}: ${row.details} (actual=${row.actual})`).toBe("PASS");
+        }
       } finally {
         await phase1Db.close();
       }
     }, 30_000);
   });
+
+  // ============================================================================
+  // MIG-06 REMOTE ALIGNMENT — PHASE 2/2 : CONSOLIDATION TRANSACTIONNELLE FINALE
+  // ============================================================================
+  describe("MIG-06 REMOTE ALIGNMENT — PHASE 2/2 — Consolidation transactionnelle finale (Catégories A à F)", () => {
+    const phase1Path = path.join(ROOT_DIR, MIG06_PHASE1_MIGRATION_FILE);
+    const phase2Path = path.join(ROOT_DIR, MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE);
+    const phase1Sql = fs.readFileSync(phase1Path, "utf8");
+    const phase2Sql = fs.readFileSync(phase2Path, "utf8");
+
+    async function createBootstrappedPhase1Pglite(): Promise<PGlite> {
+      const db = new PGlite();
+      await db.exec(`
+        CREATE ROLE anon NOLOGIN;
+        CREATE ROLE authenticated NOLOGIN;
+        CREATE ROLE service_role NOLOGIN BYPASSRLS;
+        CREATE ROLE supabase_storage_admin NOLOGIN;
+
+        CREATE SCHEMA IF NOT EXISTS auth;
+        CREATE TABLE IF NOT EXISTS auth.users (
+          id uuid PRIMARY KEY,
+          email text UNIQUE NOT NULL,
+          email_confirmed_at timestamptz
+        );
+        CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $fn$
+          SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+        $fn$;
+        CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $fn$
+          SELECT COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), 'anon');
+        $fn$;
+
+        GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+        GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+        GRANT SELECT ON auth.users TO anon, authenticated, service_role;
+
+        CREATE SCHEMA IF NOT EXISTS storage;
+        CREATE TABLE IF NOT EXISTS storage.buckets (
+          id text PRIMARY KEY,
+          name text NOT NULL,
+          public boolean NOT NULL DEFAULT false,
+          file_size_limit bigint,
+          allowed_mime_types text[]
+        );
+        CREATE TABLE IF NOT EXISTS storage.objects (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          bucket_id text NOT NULL REFERENCES storage.buckets(id) ON DELETE CASCADE,
+          name text NOT NULL,
+          owner uuid,
+          created_at timestamptz NOT NULL DEFAULT timezone('utc', now()),
+          updated_at timestamptz NOT NULL DEFAULT timezone('utc', now())
+        );
+        ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+        CREATE OR REPLACE FUNCTION storage.foldername(name text) RETURNS text[] LANGUAGE sql IMMUTABLE AS $fn$
+          SELECT string_to_array(name, '/');
+        $fn$;
+        GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE storage.objects TO anon, authenticated, service_role;
+
+        CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+        RETURNS event_trigger
+        LANGUAGE plpgsql
+        SECURITY DEFINER
+        SET search_path = pg_catalog
+        AS $rls$
+        DECLARE
+          cmd record;
+        BEGIN
+          FOR cmd IN
+            SELECT *
+            FROM pg_event_trigger_ddl_commands()
+            WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+              AND object_type IN ('table', 'partitioned table')
+          LOOP
+            IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+              BEGIN
+                EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+              EXCEPTION
+                WHEN OTHERS THEN NULL;
+              END;
+            END IF;
+          END LOOP;
+        END;
+        $rls$;
+        GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+        CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
+      `);
+
+      for (const relPath of MIG06_MIGRATION_FILES.slice(0, 4)) {
+        await db.exec(fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8"));
+      }
+
+      await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+      await db.exec(`
+        INSERT INTO auth.users (id, email, email_confirmed_at) VALUES
+          ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', '2026-11-23T00:00:00Z'),
+          ('${USER_A_UUID}', '${USER_A_EMAIL}', '2026-11-23T00:00:00Z'),
+          ('${USER_B_UUID}', '${USER_B_EMAIL}', '2026-11-23T00:00:00Z');
+        INSERT INTO public.profiles (id, email, name, role, status) VALUES
+          ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', 'Orthogonal Super Admin', 'super_admin', 'active'),
+          ('${USER_A_UUID}', '${USER_A_EMAIL}', 'User A', 'client', 'active'),
+          ('${USER_B_UUID}', '${USER_B_EMAIL}', 'User B', 'client', 'active');
+        INSERT INTO public.projects (id, owner_id, name) VALUES
+          ('${PROJECT_A_UUID}', '${USER_A_UUID}', 'Project A');
+        INSERT INTO public.project_members (project_id, user_id, member_role) VALUES
+          ('${PROJECT_A_UUID}', '${USER_A_UUID}', 'owner');
+      `);
+      return db;
+    }
+
+    it("Catégorie A (Migration) : lot SQL Phase 2 unique, transactionnel (1 seul BEGIN / 1 seul COMMIT), Phase 1 intacte, exécution nominale, idempotence, rollback atomique et rejet fail-closed des états incompatibles", async () => {
+      // 1. Vérification statique de la transaction unique et de l'absence d'état permissif intermédiaire
+      const beginMatches = phase2Sql.match(/^\s*BEGIN\s*;/gim) ?? [];
+      const commitMatches = phase2Sql.match(/^\s*COMMIT\s*;/gim) ?? [];
+      expect(beginMatches).toHaveLength(1);
+      expect(commitMatches).toHaveLength(1);
+      expect(phase2Sql).not.toMatch(/pdi_project_files_insert_owner_or_super_admin/);
+      expect(phase2Sql).not.toMatch(/pdi_project_files_update_owner_or_super_admin/);
+      expect(phase2Sql).not.toMatch(/pdi_project_files_delete_owner_or_super_admin/);
+      expect(phase1Sql).not.toMatch(/deletion_state|pdi-project-files|acquire_project_file_deletion_lease/);
+
+      // Vérifie que les 5 fichiers historiques de Phase 2 sont conservés pour la traçabilité
+      expect(MIG06_HISTORICAL_PHASE2_MIGRATION_FILES).toHaveLength(5);
+      for (const histFile of MIG06_HISTORICAL_PHASE2_MIGRATION_FILES) {
+        expect(fs.existsSync(path.join(ROOT_DIR, histFile))).toBe(true);
+      }
+
+      const db = await createBootstrappedPhase1Pglite();
+      try {
+        // 2. Rejet fail-closed + Rollback transactionnel si un prérequis Phase 1 est incompatible
+        await db.exec(`ALTER TABLE public.project_files DROP CONSTRAINT project_files_file_kind_check;`);
+        await db.exec(`
+          ALTER TABLE public.project_files
+          ADD CONSTRAINT project_files_file_kind_check
+          CHECK (file_kind = ANY (ARRAY['attachment','cad_export','drive_file','isometric','storage_file']) OR true);
+        `);
+        await expect(db.exec(phase2Sql)).rejects.toThrow(/Phase 2 prerequisite failure.*project_files_file_kind_check/i);
+        await db.exec("ROLLBACK;");
+
+        // Preuve du rollback complet : aucune colonne Phase 2 ni bucket n'a été créé
+        const afterRollbackCols = await db.query<{ cnt: string }>(`
+          SELECT count(*)::text AS cnt
+          FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'project_files'
+        `);
+        expect(Number(afterRollbackCols.rows[0].cnt)).toBe(26);
+
+        // Restaure la contrainte canonique Phase 1
+        await db.exec(`ALTER TABLE public.project_files DROP CONSTRAINT project_files_file_kind_check;`);
+        await db.exec(`
+          ALTER TABLE public.project_files
+          ADD CONSTRAINT project_files_file_kind_check
+          CHECK (file_kind IN ('drive_file', 'storage_file', 'isometric', 'cad_export', 'attachment'));
+        `);
+
+        // 3. Rejet d'une policy RLS inattendue sur l'une des 5 tables Phase 1 (sans la supprimer)
+        await db.exec(`
+          CREATE POLICY rogue_notifications_policy ON public.notifications
+          FOR SELECT TO authenticated USING (true);
+        `);
+        await expect(db.exec(phase2Sql)).rejects.toThrow(/unexpected or permissive RLS policy detected on Phase 1 tables.*notifications\.rogue_notifications_policy/i);
+        await db.exec("ROLLBACK;");
+        await db.exec(`DROP POLICY rogue_notifications_policy ON public.notifications;`);
+
+        // 4. Rejet d'une policy Storage permissive préexistante sur storage.objects (sans la supprimer)
+        await db.exec(`
+          CREATE POLICY pdi_project_files_insert_owner_or_super_admin ON storage.objects
+          FOR INSERT TO authenticated WITH CHECK (bucket_id = 'pdi-project-files');
+        `);
+        await expect(db.exec(phase2Sql)).rejects.toThrow(/unexpected or client-permissive policy detected.*pdi_project_files_insert_owner_or_super_admin/i);
+        await db.exec("ROLLBACK;");
+        await db.exec(`DROP POLICY pdi_project_files_insert_owner_or_super_admin ON storage.objects;`);
+
+        // 5. Rejet d'un grant dangereux (TRUNCATE accordé à authenticated sur storage.objects et subsistant après tentative de REVOKE)
+        await db.exec(`
+          GRANT USAGE ON SCHEMA storage TO supabase_storage_admin;
+          ALTER TABLE storage.objects OWNER TO supabase_storage_admin;
+          SET ROLE supabase_storage_admin;
+          GRANT TRUNCATE ON TABLE storage.objects TO service_role WITH GRANT OPTION;
+          SET ROLE service_role;
+          GRANT TRUNCATE ON TABLE storage.objects TO authenticated;
+          RESET ROLE;
+        `);
+        await expect(db.exec(phase2Sql)).rejects.toThrow(/dangerous non-RLS privilege \(TRUNCATE, TRIGGER, or REFERENCES\) granted to anon or authenticated on storage\.objects/i);
+        await db.exec("ROLLBACK;");
+        await db.exec(`
+          SET ROLE supabase_storage_admin;
+          REVOKE TRUNCATE ON TABLE storage.objects FROM service_role CASCADE;
+          RESET ROLE;
+          ALTER TABLE storage.objects OWNER TO postgres;
+        `);
+
+        // 6. Exécution nominale de Phase 2
+        await db.exec(phase2Sql);
+
+        // 7. Idempotence complète : réexécution de Phase 2 sur une base déjà migrée Phase 2
+        await db.exec(phase2Sql);
+
+        // 8. Rejet si une policy existante porte le bon nom mais une définition altérée lors d'une réexécution
+        await db.exec(`
+          DROP POLICY notifications_select_recipient_or_admin ON public.notifications;
+          CREATE POLICY notifications_select_recipient_or_admin ON public.notifications
+          FOR SELECT TO authenticated USING (true);
+        `);
+        await expect(db.exec(phase2Sql)).rejects.toThrow(/security incompatibility on policy notifications\.notifications_select_recipient_or_admin/i);
+        await db.exec("ROLLBACK;");
+        await db.exec(`
+          DROP POLICY notifications_select_recipient_or_admin ON public.notifications;
+          CREATE POLICY notifications_select_recipient_or_admin ON public.notifications
+          FOR SELECT TO authenticated USING (recipient_user_id = auth.uid() OR public.is_admin_or_super_admin());
+        `);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("Catégorie B, C & E (Storage, Suppression distribuée & rls_auto_enable) : verrouillage complet de storage.objects, cycle des 4 RPC de lease, irréversibilité de deleted et protection ciblée de rls_auto_enable()", async () => {
+      const db = await createBootstrappedPhase1Pglite();
+      try {
+        // Test E.4 : Rejet de Phase 2 si le corps ou le propriétaire de public.rls_auto_enable() a été altéré avant la migration
+        await db.exec(`
+          CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+          RETURNS event_trigger
+          LANGUAGE plpgsql
+          SECURITY DEFINER
+          SET search_path = pg_catalog
+          AS $rls$
+          BEGIN
+            NULL;
+          END;
+          $rls$;
+        `);
+        await expect(db.exec(phase2Sql)).rejects.toThrow(/public\.rls_auto_enable\(\).*unexpected function body/i);
+        await db.exec("ROLLBACK;");
+
+        // Restaure le corps canonique de rls_auto_enable()
+        await db.exec(`
+          CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+          RETURNS event_trigger
+          LANGUAGE plpgsql
+          SECURITY DEFINER
+          SET search_path = pg_catalog
+          AS $rls$
+          DECLARE
+            cmd record;
+          BEGIN
+            FOR cmd IN
+              SELECT *
+              FROM pg_event_trigger_ddl_commands()
+              WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+                AND object_type IN ('table', 'partitioned table')
+            LOOP
+              IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+                BEGIN
+                  EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+                EXCEPTION
+                  WHEN OTHERS THEN NULL;
+                END;
+              END IF;
+            END LOOP;
+          END;
+          $rls$;
+          GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+        `);
+
+        // Applique Phase 2
+        await db.exec(phase2Sql);
+
+        // Catégorie E : Vérifie que EXECUTE sur public.rls_auto_enable() est révoqué pour PUBLIC, anon, authenticated
+        //               et préservé pour postgres, sans altérer l'event trigger ensure_rls
+        const rlsFnCheck = await db.query<{
+          pub_exec: boolean;
+          anon_exec: boolean;
+          auth_exec: boolean;
+          pg_exec: boolean;
+          evt_enabled: string;
+        }>(`
+          SELECT
+            (p.proacl IS NULL OR array_to_string(p.proacl, ',') ~ '(^|,)=[^/]*X') AS pub_exec,
+            pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_exec,
+            pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_exec,
+            pg_catalog.has_function_privilege(p.proowner, p.oid, 'EXECUTE') AS pg_exec,
+            evt.evtenabled AS evt_enabled
+          FROM pg_catalog.pg_proc p
+          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+          JOIN pg_catalog.pg_event_trigger evt ON evt.evtfoid = p.oid AND evt.evtname = 'ensure_rls'
+          WHERE n.nspname = 'public' AND p.proname = 'rls_auto_enable'
+        `);
+        expect(rlsFnCheck.rows[0]).toEqual({
+          pub_exec: false,
+          anon_exec: false,
+          auth_exec: false,
+          pg_exec: true,
+          evt_enabled: "O",
+        });
+
+        // Catégorie B : Storage privé, refus INSERT/UPDATE/DELETE direct par authenticated et anon, lecture autorisée uniquement aux membres du projet
+        const fileId = "dddddddd-1111-4222-8333-444444444444";
+        const storagePath = `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_p2-spec.pdf`;
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.exec(`
+          INSERT INTO storage.objects (bucket_id, name, owner)
+          VALUES ('pdi-project-files', '${storagePath}', '${USER_A_UUID}');
+          INSERT INTO public.project_files (
+            id, project_id, owner_id, file_kind, name, mime_type, size_bytes,
+            storage_bucket, storage_path
+          ) VALUES (
+            '${fileId}', '${PROJECT_A_UUID}', '${USER_A_UUID}', 'storage_file', 'p2-spec.pdf',
+            'application/pdf', 2048, 'pdi-project-files', '${storagePath}'
+          );
+        `);
+
+        // Test B : anon n'a aucun accès SELECT/INSERT/UPDATE/DELETE
+        await db.query("SELECT set_config('request.jwt.claim.role', 'anon', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        await db.exec("SET ROLE anon;");
+        await expect(
+          db.query(`SELECT name FROM storage.objects WHERE bucket_id = 'pdi-project-files'`)
+        ).rejects.toThrow(/permission denied/i);
+        await db.exec("RESET ROLE;");
+
+        // Test B : authenticated membre (User A) peut lire via SELECT mais ne peut ni INSERT, ni UPDATE, ni DELETE directement
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const memberSelect = await db.query(`SELECT name FROM storage.objects WHERE bucket_id = 'pdi-project-files'`);
+        expect(memberSelect.rows).toHaveLength(1);
+        await expect(
+          db.query(
+            `INSERT INTO storage.objects (bucket_id, name, owner) VALUES ('pdi-project-files', $1, $2)`,
+            [`${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_forged.pdf`, USER_A_UUID]
+          )
+        ).rejects.toThrow(/permission denied|row-level security/i);
+        await expect(
+          db.query(`UPDATE storage.objects SET name = 'hacked' WHERE bucket_id = 'pdi-project-files'`)
+        ).rejects.toThrow(/permission denied|row-level security/i);
+        await expect(
+          db.query(`DELETE FROM storage.objects WHERE bucket_id = 'pdi-project-files'`)
+        ).rejects.toThrow(/permission denied|row-level security/i);
+        await db.exec("RESET ROLE;");
+
+        // Test B : authenticated non-membre (User B) voit 0 ligne en SELECT
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_B_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const nonMemberSelect = await db.query(`SELECT name FROM storage.objects WHERE bucket_id = 'pdi-project-files'`);
+        expect(nonMemberSelect.rows).toHaveLength(0);
+        await db.exec("RESET ROLE;");
+
+        // Catégorie C : Cycle complet des 4 RPC de lease + concurrence + expiration + état terminal deleted irréversible
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        const token1 = "11111111-aaaa-4bbb-8ccc-111111111111";
+        const token2 = "22222222-bbbb-4ccc-8ddd-222222222222";
+
+        const acq1 = await db.query<{ res: any }>(
+          `SELECT public.acquire_project_file_deletion_lease($1::uuid, $2::uuid, $3::text, 60000) AS res`,
+          [fileId, USER_A_UUID, token1]
+        );
+        expect(acq1.rows[0].res.outcome).toBe("acquired");
+        expect(acq1.rows[0].res.leaseToken).toBe(token1);
+
+        // Second worker concurrent avec token2 pendant que le bail est actif -> in_progress
+        const acq2 = await db.query<{ res: any }>(
+          `SELECT public.acquire_project_file_deletion_lease($1::uuid, $2::uuid, $3::text, 60000) AS res`,
+          [fileId, USER_A_UUID, token2]
+        );
+        expect(acq2.rows[0].res.outcome).toBe("in_progress");
+
+        // Jeton invalide refusé sur fail_project_file_deletion_lease et complete_project_file_deletion_lease
+        const badFail = await db.query<{ res: any }>(
+          `SELECT public.fail_project_file_deletion_lease($1::uuid, $2::text, 'fake error') AS res`,
+          [fileId, token2]
+        );
+        expect(badFail.rows[0].res.ok).toBe(false);
+        expect(badFail.rows[0].res.outcome).toBe("lease_conflict");
+
+        const badComp = await db.query<{ res: any }>(
+          `SELECT public.complete_project_file_deletion_lease($1::uuid, $2::text) AS res`,
+          [fileId, token2]
+        );
+        expect(badComp.rows[0].res.ok).toBe(false);
+        expect(badComp.rows[0].res.outcome).toBe("lease_conflict");
+
+        // Échec Storage enregistré avec le bon jeton token1 -> recorded_pending, bail libéré
+        const goodFail = await db.query<{ res: any }>(
+          `SELECT public.fail_project_file_deletion_lease($1::uuid, $2::text, 'storage timeout') AS res`,
+          [fileId, token1]
+        );
+        expect(goodFail.rows[0].res.ok).toBe(true);
+        expect(goodFail.rows[0].res.outcome).toBe("recorded_pending");
+
+        // Réconciliation batch via claim_pending_project_file_deletion_batch
+        const workerPrefix = "recon_worker_p2";
+        const batchClaim = await db.query<{ res: any }>(
+          `SELECT public.claim_pending_project_file_deletion_batch($1::text, 10, 0, 60000) AS res`,
+          [workerPrefix]
+        );
+        expect(batchClaim.rows[0].res).toHaveLength(1);
+        expect(batchClaim.rows[0].res[0].id).toBe(fileId);
+        const claimedLeaseToken = batchClaim.rows[0].res[0].deletion_lease_token;
+        expect(claimedLeaseToken).toContain(workerPrefix);
+
+        // Finalisation avec claimedLeaseToken -> completed
+        const goodComp = await db.query<{ res: any }>(
+          `SELECT public.complete_project_file_deletion_lease($1::uuid, $2::text) AS res`,
+          [fileId, claimedLeaseToken]
+        );
+        expect(goodComp.rows[0].res.ok).toBe(true);
+        expect(goodComp.rows[0].res.outcome).toBe("completed");
+
+        // Idempotence après deleted -> already_deleted
+        const afterDelAcq = await db.query<{ res: any }>(
+          `SELECT public.acquire_project_file_deletion_lease($1::uuid, $2::uuid, $3::text, 60000) AS res`,
+          [fileId, USER_A_UUID, token1]
+        );
+        expect(afterDelAcq.rows[0].res.outcome).toBe("already_deleted");
+
+        // Irréversibilité de l'état terminal deleted : aucun retour vers deletion_pending ou active n'est possible, même en service_role
+        await expect(
+          db.query(
+            `UPDATE public.project_files SET deletion_state = 'deletion_pending', deletion_completed_at = NULL WHERE id = $1`,
+            [fileId]
+          )
+        ).rejects.toThrow(/terminal deletion_state 'deleted' on project_files cannot regress/i);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("Catégorie F (Diagnostics Phase 2) : retourne PASS sur les 21 contrôles à l'état nominal, FAIL sur tout objet absent ou altéré, et NOT_VERIFIABLE lorsque le catalogue est inaccessible (zéro faux PASS)", async () => {
+      const db = await createBootstrappedPhase1Pglite();
+      try {
+        await db.exec(phase2Sql);
+
+        // 1. État nominal : 21 PASS
+        const nominalRes = await db.query<{
+          check_id: string;
+          verdict: string;
+          details: string;
+          expected: string;
+          actual: string;
+        }>(MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL);
+        expect(nominalRes.rows).toHaveLength(21);
+        for (const row of nominalRes.rows) {
+          expect(row.verdict, `${row.check_id}: ${row.details} (actual=${row.actual})`).toBe("PASS");
+        }
+
+        // 2. Catalogue inaccessible : 21 NOT_VERIFIABLE (aucun PASS)
+        const notVerifiableRes = await db.query<{
+          check_id: string;
+          verdict: string;
+        }>(buildMig06Phase2ComprehensiveDiagnosticSql({ simulateInsufficientCatalogAccess: true }));
+        expect(notVerifiableRes.rows).toHaveLength(21);
+        for (const row of notVerifiableRes.rows) {
+          expect(row.verdict, row.check_id).toBe("NOT_VERIFIABLE");
+        }
+
+        // 3. Altération ciblée : bucket rendu public -> PHASE2_05_STORAGE_BUCKET_PRIVATE_EXISTENCE passe à FAIL
+        await db.exec(`UPDATE storage.buckets SET public = true WHERE id = 'pdi-project-files';`);
+        const failBucketRes = await db.query<{ check_id: string; verdict: string }>(
+          MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL
+        );
+        expect(
+          failBucketRes.rows.find((r) => r.check_id === "PHASE2_05_STORAGE_BUCKET_PRIVATE_EXISTENCE")?.verdict
+        ).toBe("FAIL");
+        await db.exec(`UPDATE storage.buckets SET public = false WHERE id = 'pdi-project-files';`);
+
+        // 4. Altération ciblée : réouverture de EXECUTE sur rls_auto_enable() à authenticated -> PHASE2_19_RLS_AUTO_ENABLE_ACL_SECURITY passe à FAIL
+        await db.exec(`GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO authenticated;`);
+        const failRlsAutoRes = await db.query<{ check_id: string; verdict: string }>(
+          MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL
+        );
+        expect(
+          failRlsAutoRes.rows.find((r) => r.check_id === "PHASE2_19_RLS_AUTO_ENABLE_ACL_SECURITY")?.verdict
+        ).toBe("FAIL");
+        await db.exec(`REVOKE EXECUTE ON FUNCTION public.rls_auto_enable() FROM authenticated;`);
+      } finally {
+        await db.close();
+      }
+    });
+  });
 });
+
 
 
 
