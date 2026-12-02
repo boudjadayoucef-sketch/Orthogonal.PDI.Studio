@@ -475,7 +475,11 @@ $$;
 -- 2. PRIVILÈGES SQL MINIMAUX, POLITIQUES RLS MÉTIER DES 5 TABLES PHASE 1,
 --    POLITIQUE SUPPORT SUR `feedback` ET VUE SUPPORT SÉCURISÉE `support_profiles_view`
 --    - `public.notifications` : insertion réservée à l'autorité serveur (`service_role`),
---      aucun `GRANT INSERT` ni politique `INSERT` pour `authenticated` (anti-spam / anti-escalade).
+--      aucun `GRANT INSERT` ni politique `INSERT` pour `authenticated` (anti-spam / anti-escalade) ;
+--      aucun `GRANT UPDATE` global sur la table pour `authenticated`, seul le privilège de colonne
+--      `GRANT UPDATE (read_at) ON TABLE public.notifications TO authenticated` est accordé afin
+--      qu'un destinataire ne puisse jamais altérer `severity`, `title`, `message`, `actor_user_id`,
+--      `recipient_user_id`, `project_id`, `metadata` ou `created_at`.
 --    - `public.profiles` : aucune politique donnant un `SELECT` complet de toutes les colonnes
 --      au rôle `admin` ; lecture support restreinte aux colonnes non sensibles via
 --      `public.support_profiles_view` (`security_barrier = true`).
@@ -507,10 +511,24 @@ REVOKE ALL ON TABLE
   public.interactive_diagrams
 FROM PUBLIC, anon, authenticated;
 
+REVOKE UPDATE (
+  id,
+  recipient_user_id,
+  actor_user_id,
+  project_id,
+  title,
+  message,
+  severity,
+  read_at,
+  metadata,
+  created_at
+) ON TABLE public.notifications FROM PUBLIC, anon, authenticated;
+
 GRANT SELECT ON TABLE public.payment_webhook_events TO authenticated;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.app_settings TO authenticated;
 GRANT SELECT ON TABLE public.commercial_visits TO authenticated;
-GRANT SELECT, UPDATE ON TABLE public.notifications TO authenticated;
+GRANT SELECT ON TABLE public.notifications TO authenticated;
+GRANT UPDATE (read_at) ON TABLE public.notifications TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.interactive_diagrams TO authenticated;
 
 GRANT ALL ON TABLE
@@ -2088,13 +2106,15 @@ BEGIN
       USING ERRCODE = '55000';
   END IF;
 
-  -- 6.2 Vérification des grants effectifs sur les 5 nouvelles tables Phase 1 (notifications : INSERT = false pour authenticated)
+  -- 6.2 Vérification des grants effectifs sur les 5 nouvelles tables Phase 1
+  --     (`notifications` : INSERT = false, UPDATE table global = false pour `authenticated`,
+  --      et privilège de colonne UPDATE(read_at) = true uniquement)
   WITH expected_grants(tablename, auth_select, auth_insert, auth_update, auth_delete) AS (
     VALUES
       ('payment_webhook_events', true, false, false, false),
       ('app_settings', true, true, true, false),
       ('commercial_visits', true, false, false, false),
-      ('notifications', true, false, true, false),
+      ('notifications', true, false, false, false),
       ('interactive_diagrams', true, true, true, true)
   ),
   grant_diffs AS (
@@ -2129,6 +2149,76 @@ BEGIN
 
   IF v_grant_mismatch IS NOT NULL THEN
     RAISE EXCEPTION 'MIG-06 Phase 2 final verification failure: table privilege mismatch on Phase 1 table(s): %', v_grant_mismatch
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 6.2a Vérification stricte des privilèges de colonnes et ACL (relacl + attacl) sur public.notifications :
+  --      - aucun UPDATE global sur la table pour authenticated ou anon
+  --      - UPDATE autorisé uniquement sur la colonne read_at pour authenticated
+  --      - UPDATE interdit sur id, recipient_user_id, actor_user_id, project_id, title, message, severity, metadata, created_at pour authenticated et anon
+  --      - UPDATE autorisé sur toutes les colonnes pour service_role
+  WITH expected_notif_col_privs(colname, auth_update_allowed) AS (
+    VALUES
+      ('id', false),
+      ('recipient_user_id', false),
+      ('actor_user_id', false),
+      ('project_id', false),
+      ('title', false),
+      ('message', false),
+      ('severity', false),
+      ('read_at', true),
+      ('metadata', false),
+      ('created_at', false)
+  ),
+  actual_notif_cols AS (
+    SELECT
+      a.attname,
+      a.attnum,
+      a.attacl
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = 'public.notifications'::regclass
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+  ),
+  notif_col_diffs AS (
+    SELECT
+      COALESCE(ec.colname, a.attname) AS colname
+    FROM expected_notif_col_privs ec
+    FULL OUTER JOIN actual_notif_cols a
+      ON a.attname = ec.colname
+    WHERE ec.colname IS NULL
+       OR a.attname IS NULL
+       OR has_column_privilege('anon', 'public.notifications'::regclass, a.attnum, 'UPDATE')
+       OR has_column_privilege('authenticated', 'public.notifications'::regclass, a.attnum, 'UPDATE') IS DISTINCT FROM ec.auth_update_allowed
+       OR NOT has_column_privilege('service_role', 'public.notifications'::regclass, a.attnum, 'UPDATE')
+       OR (a.attacl IS NOT NULL AND array_to_string(a.attacl, ',') ~ '(^|,)(=|anon=)[^/]*[arwdDxt]')
+       OR (
+         ec.auth_update_allowed = true
+         AND (
+           a.attacl IS NULL
+           OR array_to_string(a.attacl, ',') !~ '(^|,)authenticated=[^/]*w'
+           OR array_to_string(a.attacl, ',') ~ '(^|,)authenticated=[^/]*[ardDxt]'
+         )
+       )
+       OR (
+         ec.auth_update_allowed = false
+         AND a.attacl IS NOT NULL
+         AND array_to_string(a.attacl, ',') ~ '(^|,)authenticated=[^/]*w'
+       )
+  )
+  SELECT string_agg(colname, ', ' ORDER BY colname)
+  INTO v_grant_mismatch
+  FROM notif_col_diffs;
+
+  IF v_grant_mismatch IS NOT NULL
+     OR (
+       SELECT array_to_string(c.relacl, ',') ~ '(^|,)authenticated=[^/]*[awdDxt]'
+       FROM pg_catalog.pg_class c
+       WHERE c.oid = 'public.notifications'::regclass
+     )
+  THEN
+    RAISE EXCEPTION 'MIG-06 Phase 2 final verification failure: column UPDATE privilege or ACL mismatch on public.notifications (columns: %)',
+      COALESCE(v_grant_mismatch, 'table relacl contains write privilege for authenticated')
       USING ERRCODE = '55000';
   END IF;
 

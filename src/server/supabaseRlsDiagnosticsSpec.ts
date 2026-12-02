@@ -2981,6 +2981,7 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
           AND has_table_privilege(current_user, 'pg_catalog.pg_policies', 'SELECT')
           AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
           AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_attribute', 'SELECT')
         ) AS can_verify_rls,
         (${catalogOverride}::boolean
           AND has_table_privilege(current_user, 'pg_catalog.pg_proc', 'SELECT')
@@ -3173,14 +3174,65 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
         ) AS ok,
         (SELECT count(*)::text FROM actual_five_tables_policies) AS actual_cnt
     ),
-    -- 4. Grants effectifs sur les 5 nouvelles tables (notifications : INSERT = false pour authenticated)
+    -- 4. Grants effectifs sur les 5 nouvelles tables
+    --    (notifications : INSERT = false, UPDATE table global = false pour authenticated,
+    --     privilège de colonne UPDATE(read_at) = true uniquement, et UPDATE = false sur les 9 autres colonnes)
     expected_five_grants(tablename, auth_select, auth_insert, auth_update, auth_delete) AS (
       VALUES
         ('payment_webhook_events', true, false, false, false),
         ('app_settings', true, true, true, false),
         ('commercial_visits', true, false, false, false),
-        ('notifications', true, false, true, false),
+        ('notifications', true, false, false, false),
         ('interactive_diagrams', true, true, true, true)
+    ),
+    expected_notif_col_update_grants(colname, auth_col_update) AS (
+      VALUES
+        ('id', false),
+        ('recipient_user_id', false),
+        ('actor_user_id', false),
+        ('project_id', false),
+        ('title', false),
+        ('message', false),
+        ('severity', false),
+        ('read_at', true),
+        ('metadata', false),
+        ('created_at', false)
+    ),
+    notif_column_grants_check AS (
+      SELECT
+        count(*) = 10
+        AND (
+          SELECT count(*) = 10
+          FROM pg_catalog.pg_attribute a_all
+          WHERE a_all.attrelid = to_regclass('public.notifications')
+            AND a_all.attnum > 0
+            AND NOT a_all.attisdropped
+        )
+        AND bool_and(
+          a.attname IS NOT NULL
+          AND NOT has_column_privilege('anon', to_regclass('public.notifications'), a.attnum, 'UPDATE')
+          AND has_column_privilege('authenticated', to_regclass('public.notifications'), a.attnum, 'UPDATE') = ec.auth_col_update
+          AND has_column_privilege('service_role', to_regclass('public.notifications'), a.attnum, 'UPDATE')
+          AND (a.attacl IS NULL OR array_to_string(a.attacl, ',') !~ '(^|,)(=|anon=)[^/]*[arwdDxt]')
+          AND (
+            (
+              ec.auth_col_update = true
+              AND a.attacl IS NOT NULL
+              AND array_to_string(a.attacl, ',') ~ '(^|,)authenticated=[^/]*w'
+              AND array_to_string(a.attacl, ',') !~ '(^|,)authenticated=[^/]*[ardDxt]'
+            )
+            OR (
+              ec.auth_col_update = false
+              AND (a.attacl IS NULL OR array_to_string(a.attacl, ',') !~ '(^|,)authenticated=[^/]*w')
+            )
+          )
+        ) AS col_ok
+      FROM expected_notif_col_update_grants ec
+      LEFT JOIN pg_catalog.pg_attribute a
+        ON a.attrelid = to_regclass('public.notifications')
+       AND a.attnum > 0
+       AND NOT a.attisdropped
+       AND a.attname = ec.colname
     ),
     c04_five_tables_grants AS (
       SELECT
@@ -3201,11 +3253,16 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
           AND NOT has_table_privilege('authenticated', c.oid, 'TRUNCATE')
           AND NOT has_table_privilege('authenticated', c.oid, 'REFERENCES')
           AND NOT has_table_privilege('authenticated', c.oid, 'TRIGGER')
+          AND (
+            eg.tablename <> 'notifications'
+            OR (c.relacl IS NOT NULL AND array_to_string(c.relacl, ',') !~ '(^|,)authenticated=[^/]*[awdDxt]')
+          )
           AND has_table_privilege('service_role', c.oid, 'SELECT')
           AND has_table_privilege('service_role', c.oid, 'INSERT')
           AND has_table_privilege('service_role', c.oid, 'UPDATE')
           AND has_table_privilege('service_role', c.oid, 'DELETE')
-        ) AS ok
+        )
+        AND COALESCE((SELECT col_ok FROM notif_column_grants_check), false) AS ok
       FROM expected_five_grants eg
       JOIN pg_catalog.pg_namespace n ON n.nspname = 'public'
       JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = eg.tablename
@@ -3687,6 +3744,7 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
             AND NOT a.attisdropped
             AND a.attname IN ('firebase_uid', 'payment_gateway', 'currency', 'photo_url', 'login_count', 'storage_used_kb')
         )
+        AND (SELECT ok FROM c04_five_tables_grants)
         AND (SELECT ok FROM c11_del_rpcs_defs)
         AND (SELECT ok FROM c07_storage_policies) AS ok
     )
@@ -3709,17 +3767,17 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
     SELECT
       'PHASE2_03_FIVE_TABLES_EXACT_RLS_POLICIES',
       CASE WHEN NOT (SELECT can_verify_rls FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
-      'Vérification des 17 politiques RLS exactes sur les 5 nouvelles tables (rôles, commandes, USING, WITH CHECK)',
-      '17 exact RLS policies on 5 Phase 1 tables',
+      'Vérification des 16 politiques RLS exactes sur les 5 nouvelles tables (rôles, commandes, USING, WITH CHECK)',
+      '16 exact RLS policies on 5 Phase 1 tables',
       actual_cnt || ' policies found'
     FROM c03_five_tables_policies
     UNION ALL
     SELECT
       'PHASE2_04_FIVE_TABLES_EFFECTIVE_GRANTS',
       CASE WHEN NOT (SELECT can_verify_rls FROM catalog_access) THEN 'NOT_VERIFIABLE' WHEN ok THEN 'PASS' ELSE 'FAIL' END,
-      'Vérification des grants SQL effectifs (PUBLIC=0, anon=0, authenticated=DML minimal, service_role=ALL)',
-      'exact minimal grants on 5 tables',
-      CASE WHEN ok THEN 'exact minimal grants verified' ELSE 'grant mismatch detected' END
+      'Vérification des grants SQL effectifs (PUBLIC=0, anon=0, authenticated=DML minimal avec UPDATE(read_at) uniquement sur notifications, service_role=ALL)',
+      'exact minimal table & column grants on 5 tables',
+      CASE WHEN ok THEN 'exact minimal table & column grants verified' ELSE 'grant mismatch detected' END
     FROM c04_five_tables_grants
     UNION ALL
     SELECT
@@ -3863,8 +3921,8 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
         WHEN ok THEN 'PASS'
         ELSE 'FAIL'
       END,
-      'Cohérence globale finale entre les 17 tables public, les 57 politiques RLS, les 4 politiques Storage et les fonctions RPC serveur',
-      '17 tables + 57 public policies + 4 storage policies + RPCs aligned',
+      'Cohérence globale finale entre les 17 tables public, les 55 politiques RLS, les 4 politiques Storage et les fonctions RPC serveur',
+      '17 tables + 55 public policies + 4 storage policies + RPCs aligned',
       CASE WHEN ok THEN '100% coherent across SQL, server and diagnostics' ELSE 'global coherence mismatch' END
     FROM c21_global_coherence;
   `;
@@ -3873,4 +3931,148 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
 export const MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL =
   buildMig06Phase2ComprehensiveDiagnosticSql();
 
+/**
+ * ============================================================================
+ * MIG-06 REMOTE ALIGNMENT — PHASE 2 FIX-02
+ * Diagnostic SQL granulaire des privilèges UPDATE (table + 10 colonnes) et ACL
+ * (`pg_class.relacl` + `pg_attribute.attacl`) sur `public.notifications`.
+ *
+ * Distingue explicitement :
+ *   1. Le privilège `UPDATE` global sur la table `public.notifications` (doit être `false` pour `authenticated` et `anon`, `true` pour `service_role`) ;
+ *   2. Le privilège `UPDATE` sur la colonne `read_at` (doit être `true` pour `authenticated` et `service_role`, `false` pour `anon`) ;
+ *   3. Les privilèges `UPDATE` sur chacune des 9 autres colonnes (`id`, `recipient_user_id`, `actor_user_id`,
+ *      `project_id`, `title`, `message`, `severity`, `metadata`, `created_at` — doivent être `false` pour `authenticated` et `anon`, `true` pour `service_role`).
+ * ============================================================================
+ */
+export function buildNotificationsColumnPrivilegesDiagnosticSql(options?: {
+  simulateInsufficientCatalogAccess?: boolean;
+}): string {
+  const catalogOverride = options?.simulateInsufficientCatalogAccess ? "false" : "true";
 
+  return `
+    WITH catalog_access AS (
+      SELECT
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_attribute', 'SELECT')
+          AND to_regclass('public.notifications') IS NOT NULL
+        ) AS can_verify
+    ),
+    table_level_check AS (
+      SELECT
+        'TABLE'::text AS target_type,
+        'public.notifications'::text AS target_name,
+        0 AS sort_order,
+        COALESCE(array_to_string(c.relacl, ', '), '(default)') AS raw_acl,
+        has_table_privilege('anon', c.oid, 'UPDATE') AS anon_update,
+        has_table_privilege('authenticated', c.oid, 'UPDATE') AS authenticated_update,
+        has_table_privilege('service_role', c.oid, 'UPDATE') AS service_role_update,
+        false AS expected_authenticated_update,
+        (
+          c.relacl IS NOT NULL
+          AND array_to_string(c.relacl, ',') !~ '(^|,)(=|anon=)[^/]*[arwdDxt]'
+          AND array_to_string(c.relacl, ',') !~ '(^|,)authenticated=[^/]*[awdDxt]'
+          AND has_table_privilege('authenticated', c.oid, 'SELECT') = true
+          AND has_table_privilege('authenticated', c.oid, 'INSERT') = false
+          AND has_table_privilege('authenticated', c.oid, 'UPDATE') = false
+          AND has_table_privilege('authenticated', c.oid, 'DELETE') = false
+          AND has_table_privilege('anon', c.oid, 'UPDATE') = false
+          AND has_table_privilege('service_role', c.oid, 'SELECT') = true
+          AND has_table_privilege('service_role', c.oid, 'INSERT') = true
+          AND has_table_privilege('service_role', c.oid, 'UPDATE') = true
+          AND has_table_privilege('service_role', c.oid, 'DELETE') = true
+        ) AS acl_ok
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE (SELECT can_verify FROM catalog_access)
+        AND n.nspname = 'public'
+        AND c.relname = 'notifications'
+    ),
+    expected_columns(colname, sort_order, expected_auth_update) AS (
+      VALUES
+        ('id', 1, false),
+        ('recipient_user_id', 2, false),
+        ('actor_user_id', 3, false),
+        ('project_id', 4, false),
+        ('title', 5, false),
+        ('message', 6, false),
+        ('severity', 7, false),
+        ('read_at', 8, true),
+        ('metadata', 9, false),
+        ('created_at', 10, false)
+    ),
+    column_level_checks AS (
+      SELECT
+        'COLUMN'::text AS target_type,
+        ec.colname AS target_name,
+        ec.sort_order,
+        COALESCE(array_to_string(a.attacl, ', '), '(none)') AS raw_acl,
+        CASE WHEN a.attnum IS NOT NULL THEN has_column_privilege('anon', 'public.notifications'::regclass, a.attnum, 'UPDATE') ELSE NULL END AS anon_update,
+        CASE WHEN a.attnum IS NOT NULL THEN has_column_privilege('authenticated', 'public.notifications'::regclass, a.attnum, 'UPDATE') ELSE NULL END AS authenticated_update,
+        CASE WHEN a.attnum IS NOT NULL THEN has_column_privilege('service_role', 'public.notifications'::regclass, a.attnum, 'UPDATE') ELSE NULL END AS service_role_update,
+        ec.expected_auth_update AS expected_authenticated_update,
+        (
+          a.attnum IS NOT NULL
+          AND has_column_privilege('anon', 'public.notifications'::regclass, a.attnum, 'UPDATE') = false
+          AND has_column_privilege('authenticated', 'public.notifications'::regclass, a.attnum, 'UPDATE') = ec.expected_auth_update
+          AND has_column_privilege('service_role', 'public.notifications'::regclass, a.attnum, 'UPDATE') = true
+          AND (a.attacl IS NULL OR array_to_string(a.attacl, ',') !~ '(^|,)(=|anon=)[^/]*[arwdDxt]')
+          AND (
+            (
+              ec.expected_auth_update = true
+              AND a.attacl IS NOT NULL
+              AND array_to_string(a.attacl, ',') ~ '(^|,)authenticated=[^/]*w'
+              AND array_to_string(a.attacl, ',') !~ '(^|,)authenticated=[^/]*[ardDxt]'
+            )
+            OR (
+              ec.expected_auth_update = false
+              AND (a.attacl IS NULL OR array_to_string(a.attacl, ',') !~ '(^|,)authenticated=[^/]*w')
+            )
+          )
+        ) AS acl_ok
+      FROM expected_columns ec
+      LEFT JOIN pg_catalog.pg_attribute a
+        ON (SELECT can_verify FROM catalog_access)
+       AND a.attrelid = to_regclass('public.notifications')
+       AND a.attnum > 0
+       AND NOT a.attisdropped
+       AND a.attname = ec.colname
+    ),
+    combined AS (
+      SELECT * FROM table_level_check
+      UNION ALL
+      SELECT
+        'TABLE'::text,
+        'public.notifications'::text,
+        0,
+        'NOT_VERIFIABLE'::text,
+        NULL::boolean,
+        NULL::boolean,
+        NULL::boolean,
+        false,
+        false
+      WHERE NOT (SELECT can_verify FROM catalog_access)
+      UNION ALL
+      SELECT * FROM column_level_checks
+    )
+    SELECT
+      target_type,
+      target_name,
+      raw_acl,
+      anon_update,
+      authenticated_update,
+      service_role_update,
+      expected_authenticated_update,
+      CASE
+        WHEN NOT (SELECT can_verify FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN acl_ok IS TRUE THEN 'PASS'
+        ELSE 'FAIL'
+      END AS verdict
+    FROM combined
+    ORDER BY sort_order ASC;
+  `;
+}
+
+export const NOTIFICATIONS_COLUMN_PRIVILEGES_DIAGNOSTIC_SQL =
+  buildNotificationsColumnPrivilegesDiagnosticSql();

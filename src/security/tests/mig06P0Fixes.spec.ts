@@ -65,10 +65,12 @@ import {
   EXPECTED_17_TABLES_RLS_SPEC,
   MIG06_PHASE1_SCHEMA_DIAGNOSTIC_SQL,
   MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL,
+  NOTIFICATIONS_COLUMN_PRIVILEGES_DIAGNOSTIC_SQL,
   STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL,
   buildAlignment10ComprehensiveDiagnosticSql,
   buildMig06Phase1SchemaDiagnosticSql,
   buildMig06Phase2ComprehensiveDiagnosticSql,
+  buildNotificationsColumnPrivilegesDiagnosticSql,
   buildStorageObjectsDetailedPrivilegesDiagnosticSql,
   buildStrictReadOnlySecurityDiagnosticSql,
 } from "../../server/supabaseRlsDiagnosticsSpec";
@@ -8313,6 +8315,305 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           [projActiveStorage]
         );
         expect(delAfterPurgeA.rows).toHaveLength(1);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("PHASE 2 FIX-02 (P1 Privilège de colonne notifications.read_at) : authenticated peut uniquement modifier read_at sur ses notifications, rejet atomique de toute modification de severity/title/message/actor_user_id/recipient_user_id/project_id/metadata/created_at ou de mise à jour mixte, préservation de service_role et détection diagnostique de toute réintroduction d'un UPDATE global", async () => {
+      const db = await createBootstrappedPhase1Pglite();
+      try {
+        await db.exec(phase2Sql);
+
+        // 0. Diagnostic ACL table + 10 colonnes à l'état nominal : 11 lignes PASS
+        //    - TABLE public.notifications : authenticated_update = false, anon_update = false, service_role_update = true
+        //    - COLUMN read_at : authenticated_update = true
+        //    - 9 autres colonnes : authenticated_update = false
+        const aclDiagRes = await db.query<{
+          target_type: string;
+          target_name: string;
+          raw_acl: string;
+          anon_update: boolean;
+          authenticated_update: boolean;
+          service_role_update: boolean;
+          expected_authenticated_update: boolean;
+          verdict: string;
+        }>(NOTIFICATIONS_COLUMN_PRIVILEGES_DIAGNOSTIC_SQL);
+
+        expect(aclDiagRes.rows).toHaveLength(11);
+        for (const row of aclDiagRes.rows) {
+          expect(row.verdict, `${row.target_type} ${row.target_name} (acl=${row.raw_acl})`).toBe("PASS");
+          expect(row.anon_update).toBe(false);
+          expect(row.service_role_update).toBe(true);
+          expect(row.authenticated_update).toBe(row.expected_authenticated_update);
+        }
+
+        const tableDiagRow = aclDiagRes.rows.find((r) => r.target_type === "TABLE");
+        expect(tableDiagRow?.authenticated_update).toBe(false);
+        expect(tableDiagRow?.raw_acl).toMatch(/authenticated=r\//);
+        expect(tableDiagRow?.raw_acl).not.toMatch(/authenticated=[^,]*w/);
+
+        const readAtDiagRow = aclDiagRes.rows.find((r) => r.target_name === "read_at");
+        expect(readAtDiagRow?.authenticated_update).toBe(true);
+        expect(readAtDiagRow?.raw_acl).toMatch(/authenticated=w\//);
+
+        for (const forbiddenCol of [
+          "id",
+          "recipient_user_id",
+          "actor_user_id",
+          "project_id",
+          "title",
+          "message",
+          "severity",
+          "metadata",
+          "created_at",
+        ]) {
+          const colRow = aclDiagRes.rows.find((r) => r.target_name === forbiddenCol);
+          expect(colRow?.authenticated_update, forbiddenCol).toBe(false);
+        }
+
+        // Simulation d'accès catalogue insuffisant -> 11 NOT_VERIFIABLE
+        const nvDiag = await db.query<{ verdict: string }>(
+          buildNotificationsColumnPrivilegesDiagnosticSql({ simulateInsufficientCatalogAccess: true })
+        );
+        expect(nvDiag.rows).toHaveLength(11);
+        expect(nvDiag.rows.every((r) => r.verdict === "NOT_VERIFIABLE")).toBe(true);
+
+        // Préparation par service_role : 1 notification pour User A et 1 notification pour User B
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        const insARes = await db.query<{ id: string }>(
+          `INSERT INTO public.notifications (
+             recipient_user_id, actor_user_id, project_id, title, message, severity, metadata
+           ) VALUES ($1, $1, $2, 'Initial Title A', 'Initial Message A', 'info', '{"source":"server"}'::jsonb)
+           RETURNING id`,
+          [USER_A_UUID, PROJECT_A_UUID]
+        );
+        const notifAId = insARes.rows[0].id;
+
+        const insBRes = await db.query<{ id: string }>(
+          `INSERT INTO public.notifications (
+             recipient_user_id, actor_user_id, title, message, severity
+           ) VALUES ($1, $1, 'Initial Title B', 'Initial Message B', 'warning')
+           RETURNING id`,
+          [USER_B_UUID]
+        );
+        const notifBId = insBRes.rows[0].id;
+
+        // Passe en session authenticated (User A)
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+
+        // Test 2 : Il ne peut pas modifier severity
+        await expect(
+          db.query(`UPDATE public.notifications SET severity = 'critical' WHERE id = $1`, [notifAId])
+        ).rejects.toThrow(/permission denied for table notifications/i);
+
+        // Test 3 : Il ne peut pas modifier title ou message
+        await expect(
+          db.query(`UPDATE public.notifications SET title = 'Forged Title' WHERE id = $1`, [notifAId])
+        ).rejects.toThrow(/permission denied for table notifications/i);
+        await expect(
+          db.query(`UPDATE public.notifications SET message = 'Forged Message' WHERE id = $1`, [notifAId])
+        ).rejects.toThrow(/permission denied for table notifications/i);
+
+        // Test 4 : Il ne peut pas modifier actor_user_id (ni recipient_user_id)
+        await expect(
+          db.query(`UPDATE public.notifications SET actor_user_id = $2 WHERE id = $1`, [
+            notifAId,
+            SUPER_ADMIN_UUID,
+          ])
+        ).rejects.toThrow(/permission denied for table notifications/i);
+        await expect(
+          db.query(`UPDATE public.notifications SET recipient_user_id = $2 WHERE id = $1`, [
+            notifAId,
+            USER_B_UUID,
+          ])
+        ).rejects.toThrow(/permission denied for table notifications/i);
+
+        // Test 5 : Il ne peut pas modifier project_id
+        await expect(
+          db.query(`UPDATE public.notifications SET project_id = NULL WHERE id = $1`, [notifAId])
+        ).rejects.toThrow(/permission denied for table notifications/i);
+
+        // Test 6 : Il ne peut pas modifier metadata (ni created_at ni id)
+        await expect(
+          db.query(
+            `UPDATE public.notifications SET metadata = '{"tampered":true}'::jsonb WHERE id = $1`,
+            [notifAId]
+          )
+        ).rejects.toThrow(/permission denied for table notifications/i);
+        await expect(
+          db.query(`UPDATE public.notifications SET created_at = now() WHERE id = $1`, [notifAId])
+        ).rejects.toThrow(/permission denied for table notifications/i);
+
+        // Test Mixte : Tentative de mise à jour multiple mélangeant read_at et un champ interdit (ex: severity ou title)
+        // -> Doit échouer entièrement sans aucune modification partielle de read_at !
+        await expect(
+          db.query(
+            `UPDATE public.notifications SET read_at = '2026-12-01T12:00:00Z'::timestamptz, severity = 'critical' WHERE id = $1`,
+            [notifAId]
+          )
+        ).rejects.toThrow(/permission denied for table notifications/i);
+
+        const afterFailedAttempts = await db.query<{
+          title: string;
+          message: string;
+          severity: string;
+          actor_user_id: string;
+          recipient_user_id: string;
+          project_id: string;
+          read_at: string | null;
+          metadata: Record<string, unknown>;
+        }>(
+          `SELECT title, message, severity, actor_user_id, recipient_user_id, project_id, read_at, metadata
+           FROM public.notifications WHERE id = $1`,
+          [notifAId]
+        );
+        expect(afterFailedAttempts.rows[0]).toEqual({
+          title: "Initial Title A",
+          message: "Initial Message A",
+          severity: "info",
+          actor_user_id: USER_A_UUID,
+          recipient_user_id: USER_A_UUID,
+          project_id: PROJECT_A_UUID,
+          read_at: null,
+          metadata: { source: "server" },
+        });
+
+        // Test 1 : Un utilisateur authentifié PEUT mettre à jour read_at sur sa propre notification
+        const markReadRes = await db.query<{ id: string; read_at: string | null }>(
+          `UPDATE public.notifications
+           SET read_at = '2026-12-01T15:30:00Z'::timestamptz
+           WHERE id = $1
+           RETURNING id, read_at`,
+          [notifAId]
+        );
+        expect(markReadRes.rows).toHaveLength(1);
+        expect(markReadRes.rows[0].read_at).not.toBeNull();
+
+        // Test 7 : Il ne peut pas modifier la notification d'un autre utilisateur (User B), même sur read_at (bloqué par RLS : 0 ligne affectée)
+        const crossUserUpdate = await db.query<{ id: string }>(
+          `UPDATE public.notifications
+           SET read_at = '2026-12-01T16:00:00Z'::timestamptz
+           WHERE id = $1
+           RETURNING id`,
+          [notifBId]
+        );
+        expect(crossUserUpdate.rows).toHaveLength(0);
+
+        // Test 8 : Un utilisateur ne peut pas créer une notification par INSERT direct
+        await expect(
+          db.query(
+            `INSERT INTO public.notifications (recipient_user_id, actor_user_id, title, message, severity)
+             VALUES ($1, $1, 'Direct Insert', 'Forbidden', 'info')`,
+            [USER_A_UUID]
+          )
+        ).rejects.toThrow(/permission denied for table notifications/i);
+
+        await db.exec("RESET ROLE;");
+
+        // Test 9 : service_role conserve toutes les opérations serveur nécessaires (INSERT, UPDATE sur toutes les colonnes, SELECT, DELETE)
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+
+        const checkNotifBUnread = await db.query<{ read_at: string | null }>(
+          `SELECT read_at FROM public.notifications WHERE id = $1`,
+          [notifBId]
+        );
+        expect(checkNotifBUnread.rows[0].read_at).toBeNull();
+
+        const srFullUpdate = await db.query<{
+          id: string;
+          title: string;
+          severity: string;
+          metadata: Record<string, unknown>;
+        }>(
+          `UPDATE public.notifications
+           SET title = 'Server Updated Title A',
+               message = 'Server Updated Message A',
+               severity = 'success',
+               metadata = '{"server_updated":true}'::jsonb
+           WHERE id = $1
+           RETURNING id, title, severity, metadata`,
+          [notifAId]
+        );
+        expect(srFullUpdate.rows[0]).toEqual({
+          id: notifAId,
+          title: "Server Updated Title A",
+          severity: "success",
+          metadata: { server_updated: true },
+        });
+
+        const srDeleteB = await db.query<{ id: string }>(
+          `DELETE FROM public.notifications WHERE id = $1 RETURNING id`,
+          [notifBId]
+        );
+        expect(srDeleteB.rows).toHaveLength(1);
+
+        // Test 10 : Les diagnostics détectent immédiatement une réintroduction accidentelle du privilège UPDATE global
+        //           ou d'un privilège UPDATE sur une colonne sensible (ex: severity)
+        await db.exec(`GRANT UPDATE ON TABLE public.notifications TO authenticated;`);
+        const diagAfterGlobalGrant = await db.query<{ check_id: string; verdict: string }>(
+          MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL
+        );
+        expect(
+          diagAfterGlobalGrant.rows.find((r) => r.check_id === "PHASE2_04_FIVE_TABLES_EFFECTIVE_GRANTS")
+            ?.verdict
+        ).toBe("FAIL");
+        expect(
+          diagAfterGlobalGrant.rows.find(
+            (r) => r.check_id === "PHASE2_21_FULL_MIG06_57_POLICIES_24_FUNCTIONS_COHERENCE"
+          )?.verdict
+        ).toBe("FAIL");
+
+        const colDiagAfterGlobalGrant = await db.query<{
+          target_type: string;
+          target_name: string;
+          verdict: string;
+        }>(NOTIFICATIONS_COLUMN_PRIVILEGES_DIAGNOSTIC_SQL);
+        expect(
+          colDiagAfterGlobalGrant.rows.find((r) => r.target_type === "TABLE")?.verdict
+        ).toBe("FAIL");
+        expect(
+          colDiagAfterGlobalGrant.rows.find((r) => r.target_name === "severity")?.verdict
+        ).toBe("FAIL");
+
+        // Révocation du grant global et test d'un grant accidentel sur la seule colonne severity
+        await db.exec(`
+          REVOKE UPDATE ON TABLE public.notifications FROM authenticated;
+          GRANT UPDATE (read_at, severity) ON TABLE public.notifications TO authenticated;
+        `);
+        const colDiagAfterColGrant = await db.query<{
+          target_type: string;
+          target_name: string;
+          verdict: string;
+        }>(NOTIFICATIONS_COLUMN_PRIVILEGES_DIAGNOSTIC_SQL);
+        expect(
+          colDiagAfterColGrant.rows.find((r) => r.target_type === "TABLE")?.verdict
+        ).toBe("PASS");
+        expect(
+          colDiagAfterColGrant.rows.find((r) => r.target_name === "read_at")?.verdict
+        ).toBe("PASS");
+        expect(
+          colDiagAfterColGrant.rows.find((r) => r.target_name === "severity")?.verdict
+        ).toBe("FAIL");
+
+        const phase2DiagAfterColGrant = await db.query<{ check_id: string; verdict: string }>(
+          MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL
+        );
+        expect(
+          phase2DiagAfterColGrant.rows.find((r) => r.check_id === "PHASE2_04_FIVE_TABLES_EFFECTIVE_GRANTS")
+            ?.verdict
+        ).toBe("FAIL");
+
+        // Restauration par réexécution idempotente de Phase 2 -> tous les diagnostics repassent à PASS
+        await db.exec(phase2Sql);
+        const restoredColDiag = await db.query<{ verdict: string }>(
+          NOTIFICATIONS_COLUMN_PRIVILEGES_DIAGNOSTIC_SQL
+        );
+        expect(restoredColDiag.rows.every((r) => r.verdict === "PASS")).toBe(true);
       } finally {
         await db.close();
       }

@@ -248,8 +248,8 @@ export async function fetchAccessibleProfilesFromSupabase(
       country: typeof row.country === "string" ? row.country : undefined,
       countryCode: typeof row.country_code === "string" ? row.country_code : undefined,
       city: typeof row.city === "string" ? row.city : undefined,
-      paymentGateway: "paddle",
-      currency: "EUR",
+      paymentGateway: undefined,
+      currency: undefined,
       role: (row.role as PdiUserProfile["role"]) ?? "client",
       accountType: (row.account_type as PdiUserProfile["accountType"]) ?? "basic",
       subscriptionPlan:
@@ -257,9 +257,9 @@ export async function fetchAccessibleProfilesFromSupabase(
       status: (row.status as PdiUserProfile["status"]) ?? "active",
       createdAt: String(row.created_at ?? ""),
       lastLoginAt: typeof row.last_login_at === "string" ? row.last_login_at : undefined,
-      loginCount: 0,
+      loginCount: undefined,
       projectsCount: typeof row.projects_count === "number" ? row.projects_count : 0,
-      storageUsedKb: 0,
+      storageUsedKb: undefined,
     }));
   } catch {
     return [];
