@@ -4076,3 +4076,219 @@ export function buildNotificationsColumnPrivilegesDiagnosticSql(options?: {
 
 export const NOTIFICATIONS_COLUMN_PRIVILEGES_DIAGNOSTIC_SQL =
   buildNotificationsColumnPrivilegesDiagnosticSql();
+
+/**
+ * Diagnostic SQL dédié MIG-06 FIX-03 :
+ * Vérifie que `public.support_profiles_view` élimine l'alerte Supabase Security Advisor
+ * `0010_security_definer_view` tout en préservant :
+ * - `security_invoker = true` et `security_barrier = true` sur `public.support_profiles_view` ;
+ * - l'absence totale de vue `security_definer_view` dans le schéma `public` ;
+ * - l'exposition exclusive des 16 colonnes non sensibles (0 colonne sensible parmi
+ *   `firebase_uid`, `payment_gateway`, `currency`, `photo_url`, `login_count`, `storage_used_kb`) ;
+ * - le verrouillage ACL de `public.support_profiles_view` et de
+ *   `public.list_support_accessible_profiles()` (`PUBLIC` et `anon` révoqués, `authenticated`
+ *   et `service_role` autorisés en lecture/exécution uniquement) ;
+ * - l'absence de tout élargissement des politiques RLS de `public.profiles`
+ *   (conservation stricte des 4 politiques canoniques sans accès direct inter-utilisateurs pour `admin`).
+ */
+export function buildSupportProfilesViewSecurityInvokerDiagnosticSql(options?: {
+  simulateInsufficientCatalogAccess?: boolean;
+}): string {
+  const catalogOverride = options?.simulateInsufficientCatalogAccess ? "false" : "true";
+
+  return `
+    WITH catalog_access AS (
+      SELECT
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_attribute', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_proc', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_policy', 'SELECT')
+          AND to_regclass('public.profiles') IS NOT NULL
+          AND to_regclass('public.support_profiles_view') IS NOT NULL
+        ) AS can_verify
+    ),
+    -- 1. Règle exacte Supabase Security Advisor 0010_security_definer_view sur le schéma public
+    c01_no_public_security_definer_view AS (
+      SELECT
+        count(*) = 0 AS ok,
+        COALESCE(string_agg(c.relname::text, ', ' ORDER BY c.relname), 'NONE') AS offending_views
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      WHERE (SELECT can_verify FROM catalog_access)
+        AND n.nspname = 'public'
+        AND c.relkind = 'v'
+        AND NOT (
+          'security_invoker=true' = ANY(coalesce(c.reloptions, ARRAY[]::text[]))
+          OR 'security_invoker=1' = ANY(coalesce(c.reloptions, ARRAY[]::text[]))
+          OR 'security_invoker=on' = ANY(coalesce(c.reloptions, ARRAY[]::text[]))
+        )
+    ),
+    -- 2. Options exactes de public.support_profiles_view (security_invoker=true ET security_barrier=true)
+    c02_view_reloptions AS (
+      SELECT
+        count(*) = 1
+        AND bool_and(
+          'security_invoker=true' = ANY(coalesce(c.reloptions, ARRAY[]::text[]))
+          AND 'security_barrier=true' = ANY(coalesce(c.reloptions, ARRAY[]::text[]))
+        ) AS ok,
+        COALESCE(
+          (
+            SELECT array_to_string(c2.reloptions, ',')
+            FROM pg_catalog.pg_class c2
+            WHERE c2.oid = to_regclass('public.support_profiles_view')
+          ),
+          'NULL'
+        ) AS actual_reloptions
+      FROM pg_catalog.pg_class c
+      WHERE (SELECT can_verify FROM catalog_access)
+        AND c.oid = to_regclass('public.support_profiles_view')
+        AND c.relkind = 'v'
+    ),
+    -- 3. 16 colonnes non sensibles exactes et 0 colonne sensible exposée
+    expected_view_cols(attnum, col_name) AS (
+      VALUES
+        (1, 'id'),
+        (2, 'email'),
+        (3, 'name'),
+        (4, 'display_name'),
+        (5, 'company'),
+        (6, 'country'),
+        (7, 'country_code'),
+        (8, 'city'),
+        (9, 'role'),
+        (10, 'account_type'),
+        (11, 'subscription_plan'),
+        (12, 'status'),
+        (13, 'projects_count'),
+        (14, 'last_login_at'),
+        (15, 'created_at'),
+        (16, 'updated_at')
+    ),
+    actual_view_cols AS (
+      SELECT
+        row_number() OVER (ORDER BY a.attnum)::integer AS attnum,
+        a.attname::text AS col_name
+      FROM pg_catalog.pg_attribute a
+      WHERE (SELECT can_verify FROM catalog_access)
+        AND a.attrelid = to_regclass('public.support_profiles_view')
+        AND a.attnum > 0
+        AND NOT a.attisdropped
+    ),
+    c03_view_columns AS (
+      SELECT
+        (SELECT count(*) = 16 FROM actual_view_cols)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM expected_view_cols e
+          FULL OUTER JOIN actual_view_cols a ON a.attnum = e.attnum
+          WHERE e.col_name IS DISTINCT FROM a.col_name
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM actual_view_cols a
+          WHERE a.col_name IN (
+            'firebase_uid',
+            'payment_gateway',
+            'currency',
+            'photo_url',
+            'login_count',
+            'storage_used_kb'
+          )
+        ) AS ok,
+        (SELECT count(*)::text FROM actual_view_cols) AS actual_col_count
+    ),
+    -- 4. Privilèges de public.support_profiles_view et de public.list_support_accessible_profiles()
+    c04_view_and_helper_acl AS (
+      SELECT
+        (
+          to_regprocedure('public.list_support_accessible_profiles()') IS NOT NULL
+          AND NOT has_table_privilege('anon', to_regclass('public.support_profiles_view'), 'SELECT')
+          AND has_table_privilege('authenticated', to_regclass('public.support_profiles_view'), 'SELECT')
+          AND NOT has_table_privilege('authenticated', to_regclass('public.support_profiles_view'), 'INSERT')
+          AND NOT has_table_privilege('authenticated', to_regclass('public.support_profiles_view'), 'UPDATE')
+          AND NOT has_table_privilege('authenticated', to_regclass('public.support_profiles_view'), 'DELETE')
+          AND has_table_privilege('service_role', to_regclass('public.support_profiles_view'), 'SELECT')
+          AND NOT has_function_privilege('anon', to_regprocedure('public.list_support_accessible_profiles()'), 'EXECUTE')
+          AND has_function_privilege('authenticated', to_regprocedure('public.list_support_accessible_profiles()'), 'EXECUTE')
+          AND has_function_privilege('service_role', to_regprocedure('public.list_support_accessible_profiles()'), 'EXECUTE')
+          AND EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_proc p
+            WHERE p.oid = to_regprocedure('public.list_support_accessible_profiles()')
+              AND p.prosecdef = true
+              AND p.provolatile = 's'
+              AND 'search_path=pg_catalog, public, auth' = ANY(coalesce(p.proconfig, ARRAY[]::text[]))
+              AND NOT EXISTS (
+                SELECT 1
+                FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) acl
+                WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+              )
+          )
+        ) AS ok
+      WHERE (SELECT can_verify FROM catalog_access)
+    ),
+    -- 5. Aucun élargissement direct de public.profiles (exactement les 4 politiques canoniques)
+    c05_profiles_rls_unchanged AS (
+      SELECT
+        array_agg(pol.polname::text ORDER BY pol.polname) = ARRAY[
+          'profiles_insert_self_client_only',
+          'profiles_select_self_or_super_admin',
+          'profiles_service_role_all',
+          'profiles_update_self_presentation_only'
+        ]::text[] AS ok,
+        COALESCE(string_agg(pol.polname::text, ',' ORDER BY pol.polname), 'NONE') AS actual_policies
+      FROM pg_catalog.pg_policy pol
+      WHERE (SELECT can_verify FROM catalog_access)
+        AND pol.polrelid = to_regclass('public.profiles')
+    ),
+    checks(sort_order, check_id, is_ok, details) AS (
+      VALUES
+        (
+          1,
+          'FIX03_01_NO_PUBLIC_SECURITY_DEFINER_VIEW',
+          (SELECT ok FROM c01_no_public_security_definer_view),
+          'Zero security_definer_view in schema public (offending=' || COALESCE((SELECT offending_views FROM c01_no_public_security_definer_view), 'N/A') || ')'
+        ),
+        (
+          2,
+          'FIX03_02_SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_AND_BARRIER',
+          (SELECT ok FROM c02_view_reloptions),
+          'support_profiles_view reloptions=' || COALESCE((SELECT actual_reloptions FROM c02_view_reloptions), 'N/A')
+        ),
+        (
+          3,
+          'FIX03_03_SUPPORT_PROFILES_VIEW_16_NON_SENSITIVE_COLUMNS_ONLY',
+          (SELECT ok FROM c03_view_columns),
+          'support_profiles_view columns=' || COALESCE((SELECT actual_col_count FROM c03_view_columns), 'N/A')
+        ),
+        (
+          4,
+          'FIX03_04_SUPPORT_PROFILES_VIEW_AND_HELPER_ACL',
+          (SELECT ok FROM c04_view_and_helper_acl),
+          'support_profiles_view and list_support_accessible_profiles() hardened ACLs'
+        ),
+        (
+          5,
+          'FIX03_05_PROFILES_NO_DIRECT_CROSS_USER_ADMIN_POLICY',
+          (SELECT ok FROM c05_profiles_rls_unchanged),
+          'profiles policies=' || COALESCE((SELECT actual_policies FROM c05_profiles_rls_unchanged), 'N/A')
+        )
+    )
+    SELECT
+      check_id,
+      CASE
+        WHEN NOT (SELECT can_verify FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN is_ok IS TRUE THEN 'PASS'
+        ELSE 'FAIL'
+      END AS verdict,
+      details
+    FROM checks
+    ORDER BY sort_order ASC;
+  `;
+}
+
+export const SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_DIAGNOSTIC_SQL =
+  buildSupportProfilesViewSecurityInvokerDiagnosticSql();
+

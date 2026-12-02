@@ -224,11 +224,12 @@ export function subscribeWorkspaceProjectsFromSupabase(
  * `photo_url`, `login_count` ni `storage_used_kb` aux rôles support).
  */
 export async function fetchAccessibleProfilesFromSupabase(
-  limit = 100
+  limit = 100,
+  clientOverride?: Pick<ReturnType<typeof getSupabaseBrowserClient>, "from">
 ): Promise<PdiUserProfile[]> {
-  if (!isSupabaseBrowserConfigured()) return [];
+  if (!clientOverride && !isSupabaseBrowserConfigured()) return [];
   try {
-    const client = getSupabaseBrowserClient();
+    const client = clientOverride ?? getSupabaseBrowserClient();
     const { data, error } = await client
       .from("support_profiles_view")
       .select(

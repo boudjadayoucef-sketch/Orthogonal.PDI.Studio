@@ -28,6 +28,7 @@ import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { startServer } from "../../../server";
 import PdiAuthPage from "../../pdi/auth/PdiAuthPage";
 import {
+  MIG06_FIX03_MIGRATION_FILE,
   MIG06_HISTORICAL_PHASE2_MIGRATION_FILES,
   MIG06_MIGRATION_FILES,
   MIG06_PHASE1_MIGRATION_FILE,
@@ -67,17 +68,20 @@ import {
   MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL,
   NOTIFICATIONS_COLUMN_PRIVILEGES_DIAGNOSTIC_SQL,
   STORAGE_OBJECTS_DETAILED_PRIVILEGES_DIAGNOSTIC_SQL,
+  SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_DIAGNOSTIC_SQL,
   buildAlignment10ComprehensiveDiagnosticSql,
   buildMig06Phase1SchemaDiagnosticSql,
   buildMig06Phase2ComprehensiveDiagnosticSql,
   buildNotificationsColumnPrivilegesDiagnosticSql,
   buildStorageObjectsDetailedPrivilegesDiagnosticSql,
   buildStrictReadOnlySecurityDiagnosticSql,
+  buildSupportProfilesViewSecurityInvokerDiagnosticSql,
 } from "../../server/supabaseRlsDiagnosticsSpec";
 import {
   PDI_CLIENT_HOSTINGER_MAX_UPLOAD_BYTES,
   PDI_CLIENT_VERCEL_MVP_MAX_UPLOAD_BYTES,
   estimateDecodedByteLengthFromBase64,
+  fetchAccessibleProfilesFromSupabase,
   supabaseStorageFilesApi,
 } from "../../lib/supabaseData";
 
@@ -3644,7 +3648,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       const distinctTablesInSpec = new Set(EXPECTED_17_TABLES_RLS_SPEC.map((p) => p.tablename));
       expect(distinctTablesInSpec.size).toBe(17);
 
-      // 2. Réexécution idempotente de la migration Phase 2 consolidée 20261130000100
+      // 2. Réexécution idempotente de la migration Phase 2 consolidée 20261130000100 + correctif MIG-06 FIX-03 20261130000200
       const mig06Phase2Consolidated = fs.readFileSync(
         path.join(
           ROOT_DIR,
@@ -3652,8 +3656,17 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         ),
         "utf8"
       );
+      const mig06Fix03Sql = fs.readFileSync(
+        path.join(
+          ROOT_DIR,
+          "supabase/migrations/20261130000200_mig06_fix03_support_profiles_view_security_invoker.sql"
+        ),
+        "utf8"
+      );
       await db.exec(mig06Phase2Consolidated);
       await db.exec(mig06Phase2Consolidated);
+      await db.exec(mig06Fix03Sql);
+      await db.exec(mig06Fix03Sql);
 
       // 3. Exécution du diagnostic complet exact (10 contrôles stricts PASS / FAIL / NOT_VERIFIABLE)
       const exactDiagSql = buildStrictReadOnlySecurityDiagnosticSql();
@@ -4943,6 +4956,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         expect(mig06FilesOnly).toEqual([
           MIG06_PHASE1_MIGRATION_FILE,
           MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE,
+          MIG06_FIX03_MIGRATION_FILE,
         ]);
 
         for (const relPath of mig06FilesOnly) {
@@ -7398,9 +7412,12 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         }
 
         // 10. Scénario 10 : Vérifie qu'une Phase 1 correcte est 100 % compatible avec la migration consolidée de Phase 2
-        //     (20261130000100_mig06_phase2_remote_alignment_final.sql) et passe les 13 contrôles MIG-06 ainsi que les 21 contrôles Phase 2
+        //     (20261130000100_mig06_phase2_remote_alignment_final.sql + 20261130000200_mig06_fix03) et passe les 13 contrôles MIG-06 ainsi que les 21 contrôles Phase 2
         const phase2Files = MIG06_MIGRATION_FILES.slice(4);
-        expect(phase2Files).toEqual([MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE]);
+        expect(phase2Files).toEqual([
+          MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE,
+          MIG06_FIX03_MIGRATION_FILE,
+        ]);
         for (const relPath of phase2Files) {
           await phase1Db.exec(fs.readFileSync(path.join(ROOT_DIR, relPath), "utf8"));
         }
@@ -7437,8 +7454,10 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
   describe("MIG-06 REMOTE ALIGNMENT — PHASE 2/2 — Consolidation transactionnelle finale (Catégories A à F)", () => {
     const phase1Path = path.join(ROOT_DIR, MIG06_PHASE1_MIGRATION_FILE);
     const phase2Path = path.join(ROOT_DIR, MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE);
+    const fix03Path = path.join(ROOT_DIR, MIG06_FIX03_MIGRATION_FILE);
     const phase1Sql = fs.readFileSync(phase1Path, "utf8");
     const phase2Sql = fs.readFileSync(phase2Path, "utf8");
+    const fix03Sql = fs.readFileSync(fix03Path, "utf8");
 
     async function createBootstrappedPhase1Pglite(): Promise<PGlite> {
       const db = new PGlite();
@@ -7930,6 +7949,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         "20261123000300_mig02_fix01_security_definer_service_role_guard.sql",
         "20261128000100_mig06_supabase_complete_schema.sql",
         "20261130000100_mig06_phase2_remote_alignment_final.sql",
+        "20261130000200_mig06_fix03_support_profiles_view_security_invoker.sql",
       ]);
 
       // Aucune des 5 anciennes migrations Phase 2 ne doit figurer dans supabase/migrations/ ni dans MIG06_MIGRATION_FILES
@@ -8614,6 +8634,399 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           NOTIFICATIONS_COLUMN_PRIVILEGES_DIAGNOSTIC_SQL
         );
         expect(restoredColDiag.rows.every((r) => r.verdict === "PASS")).toBe(true);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("MIG-06 FIX-03 (security_definer_view sur public.support_profiles_view) : suppression de l'alerte Security Advisor via security_invoker = true + security_barrier = true, isolation stricte par rôle, confidentialité des 6 colonnes sensibles et non-régression de fetchAccessibleProfilesFromSupabase()", async () => {
+      // 1. Immuabilité stricte des migrations antérieures déjà appliquées sur Supabase Cloud
+      const sha256File = (absPath: string) =>
+        crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
+
+      const activeMigDir = path.join(ROOT_DIR, "supabase/migrations");
+      expect(
+        sha256File(path.join(activeMigDir, "20261128000100_mig06_supabase_complete_schema.sql"))
+      ).toBe("67078a6113093473c0cf2d37690ab63f1e5c1c6902430d87ca498e9e766a9e56");
+      expect(
+        sha256File(path.join(activeMigDir, "20261130000100_mig06_phase2_remote_alignment_final.sql"))
+      ).toBe("bf15d2ed6386ee80f63a57baadafa27199f6d04960c65474d92a3e5cb8cd359c");
+
+      // Vérifie que la migration corrective FIX-03 est bien atomique (1 seul BEGIN / 1 seul COMMIT)
+      expect(fix03Sql.match(/^\s*BEGIN\s*;/gim) ?? []).toHaveLength(1);
+      expect(fix03Sql.match(/^\s*COMMIT\s*;/gim) ?? []).toHaveLength(1);
+
+      const db = await createBootstrappedPhase1Pglite();
+      try {
+        await db.exec(phase2Sql);
+
+        // Avant FIX-03 : la vue issue de Phase 2 n'a que security_barrier=true (pas security_invoker=true),
+        // ce qui déclenche l'alerte Supabase Security Advisor 0010_security_definer_view.
+        const preFix03Diag = await db.query<{
+          check_id: string;
+          verdict: string;
+          details: string;
+        }>(SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_DIAGNOSTIC_SQL);
+        expect(
+          preFix03Diag.rows.find((r) => r.check_id === "FIX03_01_NO_PUBLIC_SECURITY_DEFINER_VIEW")
+            ?.verdict
+        ).toBe("FAIL");
+        expect(
+          preFix03Diag.rows.find(
+            (r) => r.check_id === "FIX03_02_SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_AND_BARRIER"
+          )?.verdict
+        ).toBe("FAIL");
+
+        // Application idempotente (2x) de la migration corrective MIG-06 FIX-03
+        await db.exec(fix03Sql);
+        await db.exec(fix03Sql);
+
+        // 2. Après FIX-03 : les 5 contrôles du diagnostic FIX-03 + les 21 contrôles Phase 2 + les 13 contrôles MIG-06 sont tous PASS
+        const postFix03Diag = await db.query<{
+          check_id: string;
+          verdict: string;
+          details: string;
+        }>(SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_DIAGNOSTIC_SQL);
+        expect(postFix03Diag.rows).toHaveLength(5);
+        for (const row of postFix03Diag.rows) {
+          expect(row.verdict, `${row.check_id}: ${row.details}`).toBe("PASS");
+        }
+
+        const notVerifiableDiag = await db.query<{ check_id: string; verdict: string }>(
+          buildSupportProfilesViewSecurityInvokerDiagnosticSql({
+            simulateInsufficientCatalogAccess: true,
+          })
+        );
+        expect(notVerifiableDiag.rows.every((r) => r.verdict === "NOT_VERIFIABLE")).toBe(true);
+
+        const phase2Diag = await db.query<{ check_id: string; verdict: string }>(
+          MIG06_PHASE2_COMPREHENSIVE_DIAGNOSTIC_SQL
+        );
+        expect(phase2Diag.rows).toHaveLength(21);
+        expect(phase2Diag.rows.every((r) => r.verdict === "PASS")).toBe(true);
+
+        // Vérification directe pg_class.reloptions (requête exacte du linter Supabase Security Advisor 0010_security_definer_view)
+        const viewReloptionsRes = await db.query<{
+          relname: string;
+          reloptions: string[];
+        }>(`
+          SELECT c.relname::text AS relname, coalesce(c.reloptions, ARRAY[]::text[]) AS reloptions
+          FROM pg_catalog.pg_class c
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public' AND c.relkind = 'v'
+        `);
+        expect(viewReloptionsRes.rows).toEqual([
+          {
+            relname: "support_profiles_view",
+            reloptions: expect.arrayContaining([
+              "security_invoker=true",
+              "security_barrier=true",
+            ]),
+          },
+        ]);
+
+        // 3. Préparation des profils de test :
+        //    - SUPER_ADMIN_UUID (super_admin, active, confirmé)
+        //    - USER_ADMIN_UUID (admin support, active, confirmé)
+        //    - SUSPENDED_ADMIN_UUID (admin support mais status = 'suspended' -> ne doit PAS avoir d'accès inter-utilisateurs)
+        //    - UNCONFIRMED_ADMIN_UUID (admin support mais email_confirmed_at = NULL -> ne doit PAS avoir d'accès inter-utilisateurs)
+        //    - USER_A_UUID (client ordinaire, active, confirmé, avec valeurs sensibles peuplées)
+        //    - USER_B_UUID (client ordinaire, active, confirmé, avec valeurs sensibles peuplées)
+        const SUSPENDED_ADMIN_UUID = "88888888-9999-4aaa-8bbb-cccccccccccc";
+        const UNCONFIRMED_ADMIN_UUID = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        await db.exec(`
+          INSERT INTO auth.users (id, email, email_confirmed_at) VALUES
+            ('${USER_ADMIN_UUID}', '${USER_ADMIN_EMAIL}', '2026-11-23T00:00:00Z'),
+            ('${SUSPENDED_ADMIN_UUID}', 'suspended-admin@orthogonal.dz', '2026-11-23T00:00:00Z'),
+            ('${UNCONFIRMED_ADMIN_UUID}', 'unconfirmed-admin@orthogonal.dz', NULL)
+          ON CONFLICT (id) DO NOTHING;
+
+          INSERT INTO public.profiles (
+            id, firebase_uid, email, name, display_name, company, country, country_code, city,
+            role, account_type, subscription_plan, status,
+            payment_gateway, currency, photo_url, login_count, projects_count, storage_used_kb
+          ) VALUES
+            (
+              '${USER_ADMIN_UUID}', 'fb_support_admin', '${USER_ADMIN_EMAIL}', 'Support Admin', 'Support Admin',
+              'Orthogonal Support', 'Algeria', 'DZ', 'Algiers',
+              'admin', 'team', 'yearly', 'active',
+              'paddle', 'EUR', 'https://example.test/support.png', 12, 0, 256
+            ),
+            (
+              '${SUSPENDED_ADMIN_UUID}', 'fb_suspended_admin', 'suspended-admin@orthogonal.dz', 'Suspended Admin', 'Suspended Admin',
+              'Orthogonal Support', 'Algeria', 'DZ', 'Oran',
+              'admin', 'team', 'yearly', 'suspended',
+              'paddle', 'EUR', 'https://example.test/suspended.png', 3, 0, 64
+            ),
+            (
+              '${UNCONFIRMED_ADMIN_UUID}', 'fb_unconfirmed_admin', 'unconfirmed-admin@orthogonal.dz', 'Unconfirmed Admin', 'Unconfirmed Admin',
+              'Orthogonal Support', 'Algeria', 'DZ', 'Constantine',
+              'admin', 'team', 'yearly', 'active',
+              'paddle', 'EUR', 'https://example.test/unconfirmed.png', 1, 0, 16
+            )
+          ON CONFLICT (id) DO NOTHING;
+
+          UPDATE public.profiles
+          SET
+            firebase_uid = 'fb_confidential_user_a',
+            company = 'Sonatrach Engineering',
+            country = 'Algeria',
+            country_code = 'DZ',
+            city = 'Hassi Messaoud',
+            account_type = 'pro',
+            subscription_plan = 'yearly',
+            payment_gateway = 'slickpay_baridimob',
+            currency = 'DZD',
+            photo_url = 'https://example.test/secret-photo-a.png',
+            login_count = 77,
+            projects_count = 4,
+            storage_used_kb = 16384
+          WHERE id = '${USER_A_UUID}';
+
+          UPDATE public.profiles
+          SET
+            firebase_uid = 'fb_confidential_user_b',
+            company = 'GRTG Pipeline',
+            country = 'Algeria',
+            country_code = 'DZ',
+            city = 'Arzew',
+            account_type = 'enterprise',
+            subscription_plan = 'monthly',
+            payment_gateway = 'paddle',
+            currency = 'USD',
+            photo_url = 'https://example.test/secret-photo-b.png',
+            login_count = 19,
+            projects_count = 2,
+            storage_used_kb = 4096
+          WHERE id = '${USER_B_UUID}';
+        `);
+
+        // 4. Rôle anon : refus total (permission denied) sur support_profiles_view ET sur list_support_accessible_profiles()
+        //    En mode security_invoker = true, l'invocation s'exécute sous les privilèges de l'appelant.
+        await db.query("SELECT set_config('request.jwt.claim.role', 'anon', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        await db.exec("SET ROLE anon;");
+        await expect(db.query(`SELECT * FROM public.support_profiles_view`)).rejects.toThrow(
+          /permission denied/i
+        );
+        await expect(
+          db.query(`SELECT * FROM public.list_support_accessible_profiles()`)
+        ).rejects.toThrow(/permission denied/i);
+        await db.exec("RESET ROLE;");
+
+        // 5. Utilisateur ordinaire (User A, role = 'client') :
+        //    - voit uniquement son propre profil dans support_profiles_view (aucun accès au profil de User B ou des admins)
+        //    - voit uniquement son propre profil dans public.profiles
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+
+        const userAViewRows = await db.query<Record<string, unknown>>(
+          `SELECT * FROM public.support_profiles_view`
+        );
+        expect(userAViewRows.rows).toHaveLength(1);
+        expect(userAViewRows.rows[0].id).toBe(USER_A_UUID);
+        expect(userAViewRows.rows[0].company).toBe("Sonatrach Engineering");
+
+        const userADirectProfiles = await db.query<{ id: string }>(
+          `SELECT id FROM public.profiles`
+        );
+        expect(userADirectProfiles.rows).toEqual([{ id: USER_A_UUID }]);
+        await db.exec("RESET ROLE;");
+
+        // 6. Admin suspendu ou non confirmé :
+        //    is_admin_or_super_admin() exige status = 'active' ET email_confirmed_at IS NOT NULL.
+        //    Ils ne voient donc QUE leur propre ligne (`p.id = auth.uid()`), jamais les autres profils.
+        for (const restrictedAdminUuid of [SUSPENDED_ADMIN_UUID, UNCONFIRMED_ADMIN_UUID]) {
+          await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+          await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [
+            restrictedAdminUuid,
+          ]);
+          await db.exec("SET ROLE authenticated;");
+          const restrictedRows = await db.query<{ id: string }>(
+            `SELECT id FROM public.support_profiles_view`
+          );
+          expect(restrictedRows.rows).toEqual([{ id: restrictedAdminUuid }]);
+          await db.exec("RESET ROLE;");
+        }
+
+        // 7. Support / Admin autorisé (USER_ADMIN_UUID, role = 'admin', status = 'active', email confirmé) :
+        //    - voit tous les profils via public.support_profiles_view (16 colonnes non sensibles)
+        //    - n'a accès à AUCUNE des 6 colonnes sensibles via support_profiles_view ni via list_support_accessible_profiles()
+        //    - n'a AUCUN accès direct plus large à public.profiles (ne voit que sa propre ligne dans public.profiles)
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_ADMIN_UUID]);
+        await db.exec("SET ROLE authenticated;");
+
+        const adminViewRows = await db.query<Record<string, unknown>>(
+          `SELECT * FROM public.support_profiles_view ORDER BY email ASC`
+        );
+        expect(adminViewRows.rows.length).toBe(6);
+
+        const expected16Columns = [
+          "id",
+          "email",
+          "name",
+          "display_name",
+          "company",
+          "country",
+          "country_code",
+          "city",
+          "role",
+          "account_type",
+          "subscription_plan",
+          "status",
+          "projects_count",
+          "last_login_at",
+          "created_at",
+          "updated_at",
+        ];
+        expect(Object.keys(adminViewRows.rows[0])).toEqual(expected16Columns);
+
+        const forbidden6SensitiveColumns = [
+          "firebase_uid",
+          "payment_gateway",
+          "currency",
+          "photo_url",
+          "login_count",
+          "storage_used_kb",
+        ];
+        for (const sensitiveCol of forbidden6SensitiveColumns) {
+          expect(Object.prototype.hasOwnProperty.call(adminViewRows.rows[0], sensitiveCol)).toBe(
+            false
+          );
+          await expect(
+            db.query(`SELECT ${sensitiveCol} FROM public.support_profiles_view`)
+          ).rejects.toThrow(/does not exist/i);
+          await expect(
+            db.query(`SELECT ${sensitiveCol} FROM public.list_support_accessible_profiles()`)
+          ).rejects.toThrow(/does not exist/i);
+        }
+
+        // Vérification qu'aucun accès direct plus large à public.profiles n'existe pour l'admin support
+        const adminDirectTableRows = await db.query<{ id: string; firebase_uid: string | null }>(
+          `SELECT id, firebase_uid FROM public.profiles`
+        );
+        expect(adminDirectTableRows.rows).toEqual([
+          { id: USER_ADMIN_UUID, firebase_uid: "fb_support_admin" },
+        ]);
+        await db.exec("RESET ROLE;");
+
+        // 8. Super Admin : accès complet conservé sur support_profiles_view ET sur public.profiles
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [SUPER_ADMIN_UUID]);
+        await db.exec("SET ROLE authenticated;");
+
+        const superAdminViewRows = await db.query<{ id: string }>(
+          `SELECT id FROM public.support_profiles_view`
+        );
+        expect(superAdminViewRows.rows.length).toBe(6);
+
+        const superAdminDirectRows = await db.query<{ id: string; firebase_uid: string | null }>(
+          `SELECT id, firebase_uid FROM public.profiles ORDER BY email ASC`
+        );
+        expect(superAdminDirectRows.rows.length).toBe(6);
+        await db.exec("RESET ROLE;");
+
+        // 9. service_role : accès serveur complet conservé
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        await db.exec("SET ROLE service_role;");
+
+        const serviceRoleViewRows = await db.query<{ id: string }>(
+          `SELECT id FROM public.support_profiles_view`
+        );
+        expect(serviceRoleViewRows.rows.length).toBe(6);
+
+        const serviceRoleDirectRows = await db.query<{ id: string }>(
+          `SELECT id FROM public.profiles`
+        );
+        expect(serviceRoleDirectRows.rows.length).toBe(6);
+        await db.exec("RESET ROLE;");
+
+        // 10. Non-régression fonctionnelle de fetchAccessibleProfilesFromSupabase() adossé à support_profiles_view
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_ADMIN_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const pgliteBackedViewRows = await db.query<Record<string, unknown>>(
+          `SELECT
+             id, email, name, display_name, company, country, country_code, city,
+             role, account_type, subscription_plan, status,
+             projects_count, last_login_at, created_at, updated_at
+           FROM public.support_profiles_view
+           ORDER BY created_at DESC`
+        );
+        await db.exec("RESET ROLE;");
+
+        let queriedTable = "";
+        let queriedColumns = "";
+        let queriedLimit = 0;
+        const mockSupabaseClient = {
+          from: (table: string) => {
+            queriedTable = table;
+            return {
+              select: (cols: string) => {
+                queriedColumns = cols;
+                return {
+                  order: () => ({
+                    limit: async (lim: number) => {
+                      queriedLimit = lim;
+                      return {
+                        data: pgliteBackedViewRows.rows,
+                        error: null,
+                      };
+                    },
+                  }),
+                };
+              },
+            };
+          },
+        } as unknown as NonNullable<Parameters<typeof fetchAccessibleProfilesFromSupabase>[1]>;
+
+        const mappedProfiles = await fetchAccessibleProfilesFromSupabase(100, mockSupabaseClient);
+        expect(queriedTable).toBe("support_profiles_view");
+        expect(queriedLimit).toBe(100);
+        for (const sensitiveCol of forbidden6SensitiveColumns) {
+          expect(queriedColumns).not.toContain(sensitiveCol);
+        }
+        expect(mappedProfiles).toHaveLength(6);
+        const mappedUserA = mappedProfiles.find((p) => p.uid === USER_A_UUID);
+        expect(mappedUserA).toBeDefined();
+        expect(mappedUserA?.email).toBe(USER_A_EMAIL);
+        expect(mappedUserA?.company).toBe("Sonatrach Engineering");
+        expect(mappedUserA?.role).toBe("client");
+        expect(mappedUserA?.status).toBe("active");
+        expect(mappedUserA?.projectsCount).toBe(4);
+        // Les champs sensibles non exposés par la vue restent strictement undefined
+        expect(mappedUserA?.paymentGateway).toBeUndefined();
+        expect(mappedUserA?.currency).toBeUndefined();
+        expect(mappedUserA?.loginCount).toBeUndefined();
+        expect(mappedUserA?.storageUsedKb).toBeUndefined();
+
+        // 11. Test négatif Red Team : si security_invoker est désactivé sur support_profiles_view,
+        //     les contrôles FIX03_01 et FIX03_02 passent immédiatement à FAIL, et la réexécution de fix03Sql restaure PASS.
+        await db.exec(`ALTER VIEW public.support_profiles_view SET (security_invoker = false);`);
+        const tamperedDiag = await db.query<{ check_id: string; verdict: string }>(
+          SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_DIAGNOSTIC_SQL
+        );
+        expect(
+          tamperedDiag.rows.find((r) => r.check_id === "FIX03_01_NO_PUBLIC_SECURITY_DEFINER_VIEW")
+            ?.verdict
+        ).toBe("FAIL");
+        expect(
+          tamperedDiag.rows.find(
+            (r) => r.check_id === "FIX03_02_SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_AND_BARRIER"
+          )?.verdict
+        ).toBe("FAIL");
+
+        await db.exec(fix03Sql);
+        const restoredDiag = await db.query<{ check_id: string; verdict: string }>(
+          SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_DIAGNOSTIC_SQL
+        );
+        expect(restoredDiag.rows.every((r) => r.verdict === "PASS")).toBe(true);
       } finally {
         await db.close();
       }
