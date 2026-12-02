@@ -4292,3 +4292,96 @@ export function buildSupportProfilesViewSecurityInvokerDiagnosticSql(options?: {
 export const SUPPORT_PROFILES_VIEW_SECURITY_INVOKER_DIAGNOSTIC_SQL =
   buildSupportProfilesViewSecurityInvokerDiagnosticSql();
 
+/**
+ * Diagnostic SQL dédié MIG-06 FIX-04 :
+ * Vérifie que la fonction `SECURITY DEFINER` `public.list_support_accessible_profiles()`
+ * et la vue `public.support_profiles_view` n'appellent plus `public.is_service_role()`
+ * et ne dépendent jamais de `current_user` (qui prend la valeur du propriétaire
+ * `postgres` sous `SECURITY DEFINER`), mais contrôlent explicitement le rôle JWT
+ * authentifié `auth.role() = 'service_role'` combiné à l'exclusion des rôles clients
+ * `authenticated` / `anon` dans la GUC PostgreSQL `role`.
+ */
+export function buildSupportProfilesRpcDirectAccessDiagnosticSql(options?: {
+  simulateInsufficientCatalogAccess?: boolean;
+}): string {
+  const catalogOverride = options?.simulateInsufficientCatalogAccess ? "false" : "true";
+
+  return `
+    WITH catalog_access AS (
+      SELECT
+        (${catalogOverride}::boolean
+          AND has_table_privilege(current_user, 'pg_catalog.pg_class', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_namespace', 'SELECT')
+          AND has_table_privilege(current_user, 'pg_catalog.pg_proc', 'SELECT')
+          AND to_regclass('public.support_profiles_view') IS NOT NULL
+          AND to_regprocedure('public.list_support_accessible_profiles()') IS NOT NULL
+        ) AS can_verify
+    ),
+    fn_inspect AS (
+      SELECT
+        p.prosecdef,
+        p.provolatile,
+        coalesce(p.proconfig, ARRAY[]::text[]) AS proconfig,
+        pg_catalog.pg_get_functiondef(p.oid) AS fn_def,
+        pg_catalog.pg_get_viewdef('public.support_profiles_view'::regclass, true) AS view_def
+      FROM pg_catalog.pg_proc p
+      WHERE (SELECT can_verify FROM catalog_access)
+        AND p.oid = to_regprocedure('public.list_support_accessible_profiles()')
+    ),
+    c01_no_is_service_role_or_current_user AS (
+      SELECT
+        count(*) = 1
+        AND bool_and(
+          f.prosecdef = true
+          AND f.provolatile = 's'
+          AND 'search_path=pg_catalog, public, auth' = ANY(f.proconfig)
+          AND lower(f.fn_def) !~ '\\mis_service_role\\M'
+          AND lower(f.fn_def) !~ '\\mcurrent_user\\M'
+          AND lower(f.view_def) !~ '\\mis_service_role\\M'
+          AND lower(f.view_def) !~ '\\mcurrent_user\\M'
+        ) AS ok
+      FROM fn_inspect f
+    ),
+    c02_explicit_jwt_service_role_guard AS (
+      SELECT
+        count(*) = 1
+        AND bool_and(
+          lower(f.fn_def) ~ 'auth\\.role\\(\\)\\s*=\\s*''service_role'''
+          AND lower(f.fn_def) ~ 'current_setting\\(''role'',\\s*true\\)'
+          AND lower(f.fn_def) ~ 'is_admin_or_super_admin\\(\\)'
+          AND lower(f.fn_def) ~ 'auth\\.uid\\(\\)'
+        ) AS ok
+      FROM fn_inspect f
+    ),
+    checks(sort_order, check_id, is_ok, details) AS (
+      VALUES
+        (
+          1,
+          'FIX04_01_RPC_NO_IS_SERVICE_ROLE_OR_CURRENT_USER',
+          (SELECT ok FROM c01_no_is_service_role_or_current_user),
+          'list_support_accessible_profiles() and support_profiles_view do not reference is_service_role() or current_user'
+        ),
+        (
+          2,
+          'FIX04_02_RPC_EXPLICIT_JWT_SERVICE_ROLE_GUARD',
+          (SELECT ok FROM c02_explicit_jwt_service_role_guard),
+          'list_support_accessible_profiles() enforces explicit auth.role() = service_role + GUC role exclusion guard'
+        )
+    )
+    SELECT
+      check_id,
+      CASE
+        WHEN NOT (SELECT can_verify FROM catalog_access) THEN 'NOT_VERIFIABLE'
+        WHEN is_ok IS TRUE THEN 'PASS'
+        ELSE 'FAIL'
+      END AS verdict,
+      details
+    FROM checks
+    ORDER BY sort_order ASC;
+  `;
+}
+
+export const SUPPORT_PROFILES_RPC_DIRECT_ACCESS_DIAGNOSTIC_SQL =
+  buildSupportProfilesRpcDirectAccessDiagnosticSql();
+
+

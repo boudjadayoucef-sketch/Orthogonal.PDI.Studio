@@ -42,6 +42,9 @@ export const MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE =
 export const MIG06_FIX03_MIGRATION_FILE =
   "supabase/migrations/20261130000200_mig06_fix03_support_profiles_view_security_invoker.sql" as const;
 
+export const MIG06_FIX04_MIGRATION_FILE =
+  "supabase/migrations/20261130000300_mig06_fix04_support_profiles_rpc_service_role_guard.sql" as const;
+
 export const MIG06_HISTORICAL_PHASE2_MIGRATION_FILES = [
   "supabase/migrations_archive/20261128000200_mig06_supabase_rls_and_storage.sql",
   "supabase/migrations_archive/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql",
@@ -55,6 +58,7 @@ export const MIG06_MIGRATION_FILES = [
   MIG06_PHASE1_MIGRATION_FILE,
   MIG06_PHASE2_CONSOLIDATED_MIGRATION_FILE,
   MIG06_FIX03_MIGRATION_FILE,
+  MIG06_FIX04_MIGRATION_FILE,
 ] as const;
 
 export const MIG02_SUPABASE_TABLES = [
