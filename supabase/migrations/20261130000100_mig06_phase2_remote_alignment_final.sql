@@ -472,8 +472,13 @@ END
 $$;
 
 -- -----------------------------------------------------------------------------
--- 2. PRIVILÈGES SQL MINIMAUX ET POLITIQUES RLS MÉTIER DES 5 TABLES PHASE 1
---    (ET LES 2 POLITIQUES DE LECTURE SUPPORT ADMIN SUR `profiles` ET `feedback`)
+-- 2. PRIVILÈGES SQL MINIMAUX, POLITIQUES RLS MÉTIER DES 5 TABLES PHASE 1,
+--    POLITIQUE SUPPORT SUR `feedback` ET VUE SUPPORT SÉCURISÉE `support_profiles_view`
+--    - `public.notifications` : insertion réservée à l'autorité serveur (`service_role`),
+--      aucun `GRANT INSERT` ni politique `INSERT` pour `authenticated` (anti-spam / anti-escalade).
+--    - `public.profiles` : aucune politique donnant un `SELECT` complet de toutes les colonnes
+--      au rôle `admin` ; lecture support restreinte aux colonnes non sensibles via
+--      `public.support_profiles_view` (`security_barrier = true`).
 --    - Aucune suppression aveugle d'une politique existante dont la définition
 --      divergerait : si une politique inconnue existe ou si une politique
 --      existante ne correspond pas à la définition canonique, la migration
@@ -505,7 +510,7 @@ FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON TABLE public.payment_webhook_events TO authenticated;
 GRANT SELECT, INSERT, UPDATE ON TABLE public.app_settings TO authenticated;
 GRANT SELECT ON TABLE public.commercial_visits TO authenticated;
-GRANT SELECT, INSERT, UPDATE ON TABLE public.notifications TO authenticated;
+GRANT SELECT, UPDATE ON TABLE public.notifications TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.interactive_diagrams TO authenticated;
 
 GRANT ALL ON TABLE
@@ -515,6 +520,37 @@ GRANT ALL ON TABLE
   public.notifications,
   public.interactive_diagrams
 TO service_role;
+
+-- Vue dédiée de lecture support sur `public.profiles` exposant exclusivement les 16 colonnes
+-- non sensibles nécessaires au support (sans `firebase_uid`, `payment_gateway`, `currency`,
+-- `photo_url`, `login_count`, `storage_used_kb`).
+CREATE OR REPLACE VIEW public.support_profiles_view
+WITH (security_barrier = true)
+AS
+SELECT
+  p.id,
+  p.email,
+  p.name,
+  p.display_name,
+  p.company,
+  p.country,
+  p.country_code,
+  p.city,
+  p.role,
+  p.account_type,
+  p.subscription_plan,
+  p.status,
+  p.projects_count,
+  p.last_login_at,
+  p.created_at,
+  p.updated_at
+FROM public.profiles p
+WHERE p.id = auth.uid()
+   OR public.is_admin_or_super_admin()
+   OR public.is_service_role();
+
+REVOKE ALL ON TABLE public.support_profiles_view FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON TABLE public.support_profiles_view TO authenticated, service_role;
 
 DO $$
 DECLARE
@@ -526,7 +562,7 @@ DECLARE
   v_act_qual text;
   v_act_check text;
 BEGIN
-  -- 2.1 Vérifier qu'aucune politique inconnue ou ciblant PUBLIC/anon n'existe sur les 5 nouvelles tables ni sur profiles/feedback
+  -- 2.1 Vérifier qu'aucune politique inconnue ou ciblant PUBLIC/anon n'existe sur les 5 nouvelles tables ni sur profiles
   WITH allowed_phase2_policies(tablename, policyname) AS (
     VALUES
       ('payment_webhook_events', 'payment_webhook_events_service_role_all'),
@@ -539,13 +575,16 @@ BEGIN
       ('commercial_visits', 'commercial_visits_select_admin_or_super_admin'),
       ('notifications', 'notifications_service_role_all'),
       ('notifications', 'notifications_select_recipient_or_admin'),
-      ('notifications', 'notifications_insert_admin_or_self'),
       ('notifications', 'notifications_update_recipient_or_super_admin'),
       ('interactive_diagrams', 'interactive_diagrams_service_role_all'),
       ('interactive_diagrams', 'interactive_diagrams_select_owner_shared_or_admin'),
       ('interactive_diagrams', 'interactive_diagrams_insert_owner_only'),
       ('interactive_diagrams', 'interactive_diagrams_update_owner_or_super_admin'),
-      ('interactive_diagrams', 'interactive_diagrams_delete_owner_or_super_admin')
+      ('interactive_diagrams', 'interactive_diagrams_delete_owner_or_super_admin'),
+      ('profiles', 'profiles_service_role_all'),
+      ('profiles', 'profiles_select_self_or_super_admin'),
+      ('profiles', 'profiles_insert_self_client_only'),
+      ('profiles', 'profiles_update_self_presentation_only')
   )
   SELECT string_agg(format('%s.%s (roles=%s, cmd=%s)', pol.tablename, pol.policyname, pol.roles::text, pol.cmd), '; ' ORDER BY pol.tablename, pol.policyname)
   INTO v_unknown_policies
@@ -558,7 +597,8 @@ BEGIN
       'app_settings',
       'commercial_visits',
       'notifications',
-      'interactive_diagrams'
+      'interactive_diagrams',
+      'profiles'
     )
     AND (
       ap.policyname IS NULL
@@ -566,11 +606,11 @@ BEGIN
     );
 
   IF v_unknown_policies IS NOT NULL THEN
-    RAISE EXCEPTION 'MIG-06 Phase 2 security incompatibility: unexpected or permissive RLS policy detected on Phase 1 tables (preserved without deletion): %', v_unknown_policies
+    RAISE EXCEPTION 'MIG-06 Phase 2 security incompatibility: unexpected or permissive RLS policy detected on Phase 1 / profiles tables (preserved without deletion): %', v_unknown_policies
       USING ERRCODE = '55000';
   END IF;
 
-  -- 2.2 Création idempotente ou vérification de définition complète des 19 politiques RLS de Phase 2
+  -- 2.2 Création idempotente ou vérification de définition complète des 17 politiques RLS de Phase 2 (16 sur les 5 tables Phase 1 + 1 sur feedback)
   FOR r IN
     SELECT *
     FROM (
@@ -667,15 +707,6 @@ BEGIN
         ),
         (
           'notifications',
-          'notifications_insert_admin_or_self',
-          'INSERT',
-          '{authenticated}',
-          NULL,
-          '(((actor_user_id = auth.uid()) AND ((recipient_user_id = auth.uid()) OR public.is_admin_or_super_admin())) OR public.is_super_admin())',
-          'CREATE POLICY notifications_insert_admin_or_self ON public.notifications FOR INSERT TO authenticated WITH CHECK ((actor_user_id = auth.uid() AND (recipient_user_id = auth.uid() OR public.is_admin_or_super_admin())) OR public.is_super_admin())'
-        ),
-        (
-          'notifications',
           'notifications_update_recipient_or_super_admin',
           'UPDATE',
           '{authenticated}',
@@ -727,15 +758,6 @@ BEGIN
           '((owner_id = auth.uid()) OR public.is_super_admin())',
           NULL,
           'CREATE POLICY interactive_diagrams_delete_owner_or_super_admin ON public.interactive_diagrams FOR DELETE TO authenticated USING (owner_id = auth.uid() OR public.is_super_admin())'
-        ),
-        (
-          'profiles',
-          'profiles_select_admin_support_readonly',
-          'SELECT',
-          '{authenticated}',
-          'public.is_admin_or_super_admin()',
-          NULL,
-          'CREATE POLICY profiles_select_admin_support_readonly ON public.profiles FOR SELECT TO authenticated USING (public.is_admin_or_super_admin())'
         ),
         (
           'feedback',
@@ -1203,10 +1225,43 @@ BEGIN
     END IF;
   END IF;
 
-  IF public.is_service_role() THEN
-    IF TG_OP = 'DELETE' THEN
+  -- Invariant de suppression physique (applicable à TOUS les rôles, y compris service_role et ON DELETE CASCADE depuis public.projects) :
+  -- 1. Un client (`authenticated`) ne peut JAMAIS supprimer physiquement (ni directement ni en cascade)
+  --    une ligne `storage_file`, une ligne ayant un `storage_path`, ou une ligne dont `deletion_state <> 'active'`.
+  -- 2. Même sous `service_role` (y compris lors d'un `ON DELETE CASCADE` depuis `public.projects`),
+  --    une ligne `storage_file` non purgée (`deletion_state IN ('active', 'deletion_pending')`) ou une ligne
+  --    en cours de réconciliation (`deletion_state = 'deletion_pending'`) ne peut JAMAIS être supprimée
+  --    physiquement avant que la purge Storage ait abouti à l'état terminal `deleted`.
+  -- 3. N'utilise jamais `pg_trigger_depth() > 0` afin d'interdire tout contournement par suppression en cascade.
+  IF TG_OP = 'DELETE' THEN
+    IF NOT public.is_service_role() THEN
+      IF OLD.file_kind = 'storage_file'
+         OR OLD.storage_path IS NOT NULL
+         OR OLD.deletion_state IS DISTINCT FROM 'active'
+      THEN
+        RAISE EXCEPTION 'Forbidden: storage_file records must be deleted via the server endpoint /api/files/:id.'
+          USING ERRCODE = '42501';
+      END IF;
+
       RETURN OLD;
     END IF;
+
+    IF (OLD.file_kind = 'storage_file' OR OLD.storage_path IS NOT NULL)
+       AND OLD.deletion_state IS DISTINCT FROM 'deleted'
+    THEN
+      RAISE EXCEPTION 'Forbidden: unpurged storage_file record (deletion_state=%) cannot be physically deleted before Storage purge completes (deletion_state must be ''deleted'').', OLD.deletion_state
+        USING ERRCODE = '42501';
+    END IF;
+
+    IF OLD.deletion_state = 'deletion_pending' THEN
+      RAISE EXCEPTION 'Forbidden: project_file in deletion_pending state cannot be physically deleted before reconciliation completes.'
+        USING ERRCODE = '42501';
+    END IF;
+
+    RETURN OLD;
+  END IF;
+
+  IF public.is_service_role() THEN
     RETURN NEW;
   END IF;
 
@@ -1282,18 +1337,6 @@ BEGIN
     END IF;
 
     RETURN NEW;
-  END IF;
-
-  IF TG_OP = 'DELETE' THEN
-    IF OLD.file_kind = 'storage_file'
-       OR OLD.storage_path IS NOT NULL
-       OR OLD.deletion_state IS DISTINCT FROM 'active'
-    THEN
-      RAISE EXCEPTION 'Forbidden: storage_file records must be deleted via the server endpoint /api/files/:id.'
-        USING ERRCODE = '42501';
-    END IF;
-
-    RETURN OLD;
   END IF;
 
   RETURN NEW;
@@ -1744,7 +1787,7 @@ BEGIN
           'pdi_storage_select_owner_or_super_admin',
           'SELECT',
           '{authenticated}',
-          $q$(bucket_id = 'pdi-project-files') AND (((split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND public.is_project_member((split_part(name, '/', 2))::uuid)) OR public.is_super_admin())$q$,
+          $q$(bucket_id = 'pdi-project-files') AND (CASE WHEN (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') THEN public.is_project_member((split_part(name, '/', 2))::uuid) ELSE false END OR public.is_super_admin())$q$,
           NULL,
           $sql$
             CREATE POLICY pdi_storage_select_owner_or_super_admin
@@ -1752,10 +1795,11 @@ BEGIN
               USING (
                 bucket_id = 'pdi-project-files'
                 AND (
-                  (
-                    split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                    AND public.is_project_member((split_part(name, '/', 2))::uuid)
-                  )
+                  CASE
+                    WHEN split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                    THEN public.is_project_member((split_part(name, '/', 2))::uuid)
+                    ELSE false
+                  END
                   OR public.is_super_admin()
                 )
               )
@@ -2014,7 +2058,7 @@ DECLARE
   v_grant_mismatch text;
   v_rpc_mismatch text;
 BEGIN
-  -- 6.1 Exactement 57 politiques RLS sur les 17 tables public
+  -- 6.1 Exactement 55 politiques RLS sur les 17 tables public (38 MIG-02 + 16 sur les 5 tables Phase 1 + 1 feedback_select_admin_support_readonly)
   SELECT count(*)::integer
   INTO v_policy_count
   FROM pg_catalog.pg_policies pol
@@ -2039,18 +2083,18 @@ BEGIN
       'interactive_diagrams'
     );
 
-  IF v_policy_count <> 57 THEN
-    RAISE EXCEPTION 'MIG-06 Phase 2 final verification failure: expected exactly 57 public RLS policies across 17 tables, found %.', v_policy_count
+  IF v_policy_count <> 55 THEN
+    RAISE EXCEPTION 'MIG-06 Phase 2 final verification failure: expected exactly 55 public RLS policies across 17 tables, found %.', v_policy_count
       USING ERRCODE = '55000';
   END IF;
 
-  -- 6.2 Vérification des grants effectifs sur les 5 nouvelles tables Phase 1
+  -- 6.2 Vérification des grants effectifs sur les 5 nouvelles tables Phase 1 (notifications : INSERT = false pour authenticated)
   WITH expected_grants(tablename, auth_select, auth_insert, auth_update, auth_delete) AS (
     VALUES
       ('payment_webhook_events', true, false, false, false),
       ('app_settings', true, true, true, false),
       ('commercial_visits', true, false, false, false),
-      ('notifications', true, true, true, false),
+      ('notifications', true, false, true, false),
       ('interactive_diagrams', true, true, true, true)
   ),
   grant_diffs AS (
@@ -2085,6 +2129,26 @@ BEGIN
 
   IF v_grant_mismatch IS NOT NULL THEN
     RAISE EXCEPTION 'MIG-06 Phase 2 final verification failure: table privilege mismatch on Phase 1 table(s): %', v_grant_mismatch
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 6.2b Vérification de public.support_profiles_view (16 colonnes non sensibles, aucune colonne sensible, ACL strictes)
+  IF to_regclass('public.support_profiles_view') IS NULL
+     OR has_table_privilege('anon', 'public.support_profiles_view', 'SELECT')
+     OR NOT has_table_privilege('authenticated', 'public.support_profiles_view', 'SELECT')
+     OR has_table_privilege('authenticated', 'public.support_profiles_view', 'INSERT')
+     OR has_table_privilege('authenticated', 'public.support_profiles_view', 'UPDATE')
+     OR has_table_privilege('authenticated', 'public.support_profiles_view', 'DELETE')
+     OR EXISTS (
+       SELECT 1
+       FROM pg_catalog.pg_attribute a
+       WHERE a.attrelid = 'public.support_profiles_view'::regclass
+         AND a.attnum > 0
+         AND NOT a.attisdropped
+         AND a.attname IN ('firebase_uid', 'payment_gateway', 'currency', 'photo_url', 'login_count', 'storage_used_kb')
+     )
+  THEN
+    RAISE EXCEPTION 'MIG-06 Phase 2 final verification failure: public.support_profiles_view is missing, exposes sensitive columns, or has invalid privileges.'
       USING ERRCODE = '55000';
   END IF;
 

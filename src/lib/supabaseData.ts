@@ -219,7 +219,9 @@ export function subscribeWorkspaceProjectsFromSupabase(
 }
 
 /**
- * Charge la liste des profils accessibles par l'utilisateur connecté (filtré automatiquement par RLS).
+ * Charge la liste des profils accessibles par l'utilisateur connecté via la vue support sécurisée
+ * `public.support_profiles_view` (qui n'expose jamais `firebase_uid`, `payment_gateway`, `currency`,
+ * `photo_url`, `login_count` ni `storage_used_kb` aux rôles support).
  */
 export async function fetchAccessibleProfilesFromSupabase(
   limit = 100
@@ -228,9 +230,9 @@ export async function fetchAccessibleProfilesFromSupabase(
   try {
     const client = getSupabaseBrowserClient();
     const { data, error } = await client
-      .from("profiles")
+      .from("support_profiles_view")
       .select(
-        "id, email, name, company, country, country_code, city, payment_gateway, currency, role, account_type, subscription_plan, status, created_at, last_login_at, login_count, projects_count, storage_used_kb"
+        "id, email, name, display_name, company, country, country_code, city, role, account_type, subscription_plan, status, created_at, last_login_at, projects_count, updated_at"
       )
       .order("created_at", { ascending: false })
       .limit(limit);
@@ -241,14 +243,13 @@ export async function fetchAccessibleProfilesFromSupabase(
       uid: String(row.id),
       email: String(row.email ?? ""),
       name: String(row.name ?? ""),
+      displayName: typeof row.display_name === "string" ? row.display_name : undefined,
       company: typeof row.company === "string" ? row.company : undefined,
       country: typeof row.country === "string" ? row.country : undefined,
       countryCode: typeof row.country_code === "string" ? row.country_code : undefined,
       city: typeof row.city === "string" ? row.city : undefined,
-      paymentGateway:
-        row.payment_gateway === "slickpay_baridimob" ? "slickpay_baridimob" : "paddle",
-      currency:
-        row.currency === "DZD" || row.currency === "USD" ? row.currency : "EUR",
+      paymentGateway: "paddle",
+      currency: "EUR",
       role: (row.role as PdiUserProfile["role"]) ?? "client",
       accountType: (row.account_type as PdiUserProfile["accountType"]) ?? "basic",
       subscriptionPlan:
@@ -256,9 +257,9 @@ export async function fetchAccessibleProfilesFromSupabase(
       status: (row.status as PdiUserProfile["status"]) ?? "active",
       createdAt: String(row.created_at ?? ""),
       lastLoginAt: typeof row.last_login_at === "string" ? row.last_login_at : undefined,
-      loginCount: typeof row.login_count === "number" ? row.login_count : 0,
+      loginCount: 0,
       projectsCount: typeof row.projects_count === "number" ? row.projects_count : 0,
-      storageUsedKb: typeof row.storage_used_kb === "number" ? row.storage_used_kb : 0,
+      storageUsedKb: 0,
     }));
   } catch {
     return [];
@@ -266,7 +267,9 @@ export async function fetchAccessibleProfilesFromSupabase(
 }
 
 /**
- * Enregistre une notification dans `public.notifications` (RLS Supabase).
+ * Enregistre une notification métier via l'endpoint serveur contrôlé `POST /api/notifications/events`
+ * (aucun `INSERT` direct client sur `public.notifications` : le serveur lie `recipient_user_id` et
+ * `actor_user_id` à l'utilisateur authentifié et valide l'accès au projet éventuel).
  */
 export async function createSupabaseNotification(
   payload: AppNotificationPayload
@@ -275,40 +278,33 @@ export async function createSupabaseNotification(
   try {
     const client = getSupabaseBrowserClient();
     const { data: sessionData } = await client.auth.getSession();
+    const accessToken = sessionData?.session?.access_token;
     const userId = sessionData?.session?.user?.id;
-    if (!userId) return;
+    if (!userId || !accessToken) return;
 
-    const severityMap: Record<string, "info" | "warning" | "success" | "critical"> = {
-      info: "info",
-      warning: "warning",
-      success: "success",
-      critical: "critical",
-      error: "critical",
-    };
-    const severity =
-      severityMap[payload.severity || payload.type || "info"] ?? "info";
-
-    await client.from("notifications").insert({
-      recipient_user_id: userId,
-      actor_user_id: userId,
-      project_id:
-        payload.projectId &&
-        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-          payload.projectId
-        )
-          ? payload.projectId
-          : null,
-      title: (payload.title || "Notification PD&I").slice(0, 200),
-      message: (payload.message || "").slice(0, 2000),
-      severity,
-      metadata: {
-        ...(payload.metadata ?? {}),
-        ...(payload.projectName ? { projectName: payload.projectName } : {}),
-        ...(payload.author ? { author: payload.author } : {}),
+    await fetch("/api/notifications/events", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${accessToken}`,
       },
+      body: JSON.stringify({
+        projectId:
+          payload.projectId &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+            payload.projectId
+          )
+            ? payload.projectId
+            : null,
+        title: (payload.title || "Notification PD&I").slice(0, 160),
+        message: (payload.message || "").slice(0, 1000),
+        projectName: payload.projectName ? String(payload.projectName).slice(0, 160) : undefined,
+        author: payload.author ? String(payload.author).slice(0, 120) : undefined,
+        metadata: payload.metadata ?? {},
+      }),
     });
   } catch {
-    // Non-blocking notification insert
+    // Non-blocking notification event dispatch
   }
 }
 

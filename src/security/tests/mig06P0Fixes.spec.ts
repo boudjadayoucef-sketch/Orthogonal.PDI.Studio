@@ -96,6 +96,9 @@ const USER_VIEWER_EMAIL = "viewer@orthogonal.dz";
 const USER_EDITOR_UUID = "44444444-5555-4666-8777-888888888888";
 const USER_EDITOR_EMAIL = "editor@orthogonal.dz";
 
+const USER_ADMIN_UUID = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+const USER_ADMIN_EMAIL = "support-admin@orthogonal.dz";
+
 const PENDING_UNCONFIRMED_UUID = "55555555-6666-4777-8888-999999999999";
 const PENDING_UNCONFIRMED_EMAIL = "pending-unconfirmed@orthogonal.dz";
 
@@ -2723,25 +2726,15 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       `);
       expect(oidBefore.rows).toHaveLength(1);
 
-      const mig06003 = fs.readFileSync(
+      const phase2Consolidated = fs.readFileSync(
         path.join(
           ROOT_DIR,
-          "supabase/migrations/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql"
+          "supabase/migrations/20261130000100_mig06_phase2_remote_alignment_final.sql"
         ),
         "utf8"
       );
-      await db.exec(mig06003);
-
-      // Réapplique également la migration corrective 20261129000200 (qui succède à 20261129000100) et vérifie son idempotence
-      const mig06004 = fs.readFileSync(
-        path.join(
-          ROOT_DIR,
-          "supabase/migrations/20261129000200_mig06_disable_direct_client_storage_upload.sql"
-        ),
-        "utf8"
-      );
-      await db.exec(mig06004);
-      await db.exec(mig06004);
+      await db.exec(phase2Consolidated);
+      await db.exec(phase2Consolidated);
 
       const oidAfter = await db.query<{ oid: number }>(`
         SELECT con.oid::int AS oid
@@ -2856,11 +2849,11 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       );
       expect(bucketRes.rows[0].allowed_mime_types).toHaveLength(13);
 
-      // 2. Vérifie que 20261129000100 ne contient AUCUNE boucle de modification automatique de rls_auto_enable
+      // 2. Vérifie que 20261129000100 (archivé dans supabase/migrations_archive/) ne contient AUCUNE boucle de modification automatique de rls_auto_enable
       const alignmentMigrationSql = fs.readFileSync(
         path.join(
           ROOT_DIR,
-          "supabase/migrations/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql"
+          "supabase/migrations_archive/20261129000100_mig06_remote_alignment_and_advisor_hardening.sql"
         ),
         "utf8"
       );
@@ -3332,7 +3325,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
               'pdi_storage_select_owner_or_super_admin',
               'SELECT',
               '{authenticated}',
-              $pol$(bucket_id = 'pdi-project-files') AND (((split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND public.is_project_member((split_part(name, '/', 2))::uuid)) OR public.is_super_admin())$pol$,
+              $pol$(bucket_id = 'pdi-project-files') AND ((CASE WHEN (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') THEN public.is_project_member((split_part(name, '/', 2))::uuid) ELSE false END) OR public.is_super_admin())$pol$,
               NULL
             ),
             (
@@ -3644,31 +3637,21 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
     it("MIG-06-REMOTE-ALIGNMENT-09 (Sections 5, 6, 7 & 8.4) : vérifie les 57 politiques RLS exactes des 17 tables public.*, les privilèges détaillés de storage.objects, le verrouillage BEFORE DELETE sur storage_file, l'idempotence de 20261129000300, tous les tests négatifs RLS et le verdict NOT_VERIFIABLE", async () => {
       await setSession("service_role", null);
 
-      // 1. Spécification complète : exactement 57 politiques couvrant les 17 tables public.*
-      expect(EXPECTED_17_TABLES_RLS_SPEC.length).toBe(57);
+      // 1. Spécification complète : exactement 55 politiques couvrant les 17 tables public.* (après suppression de notifications_insert_admin_or_self et profiles_select_admin_support_readonly)
+      expect(EXPECTED_17_TABLES_RLS_SPEC.length).toBe(55);
       const distinctTablesInSpec = new Set(EXPECTED_17_TABLES_RLS_SPEC.map((p) => p.tablename));
       expect(distinctTablesInSpec.size).toBe(17);
 
-      // 2. Réexécution idempotente des migrations 20261129000300 et 20261129000400
-      const mig06005 = fs.readFileSync(
+      // 2. Réexécution idempotente de la migration Phase 2 consolidée 20261130000100
+      const mig06Phase2Consolidated = fs.readFileSync(
         path.join(
           ROOT_DIR,
-          "supabase/migrations/20261129000300_mig06_storage_deletion_reconciliation.sql"
+          "supabase/migrations/20261130000100_mig06_phase2_remote_alignment_final.sql"
         ),
         "utf8"
       );
-      await db.exec(mig06005);
-      await db.exec(mig06005);
-
-      const mig06006 = fs.readFileSync(
-        path.join(
-          ROOT_DIR,
-          "supabase/migrations/20261129000400_mig06_distributed_deletion_lease_and_rls_auto_enable.sql"
-        ),
-        "utf8"
-      );
-      await db.exec(mig06006);
-      await db.exec(mig06006);
+      await db.exec(mig06Phase2Consolidated);
+      await db.exec(mig06Phase2Consolidated);
 
       // 3. Exécution du diagnostic complet exact (10 contrôles stricts PASS / FAIL / NOT_VERIFIABLE)
       const exactDiagSql = buildStrictReadOnlySecurityDiagnosticSql();
@@ -7604,7 +7587,9 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           CREATE POLICY rogue_notifications_policy ON public.notifications
           FOR SELECT TO authenticated USING (true);
         `);
-        await expect(db.exec(phase2Sql)).rejects.toThrow(/unexpected or permissive RLS policy detected on Phase 1 tables.*notifications\.rogue_notifications_policy/i);
+        await expect(db.exec(phase2Sql)).rejects.toThrow(
+          /unexpected or permissive RLS policy detected on Phase 1.*tables.*notifications\.rogue_notifications_policy/i
+        );
         await db.exec("ROLLBACK;");
         await db.exec(`DROP POLICY rogue_notifications_policy ON public.notifications;`);
 
@@ -7921,6 +7906,413 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
           failRlsAutoRes.rows.find((r) => r.check_id === "PHASE2_19_RLS_AUTO_ENABLE_ACL_SECURITY")?.verdict
         ).toBe("FAIL");
         await db.exec(`REVOKE EXECUTE ON FUNCTION public.rls_auto_enable() FROM authenticated;`);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("PHASE 2 FIX-01 (P0 & P1 Red Team) : neutralisation des 5 migrations historiques hors de supabase/migrations/, cast UUID CASE WHEN sur storage.objects, verrouillage INSERT notifications et colonnes sensibles profiles, et suppressions en cascade project_files par rôle et état", async () => {
+      // =======================================================================
+      // 1. P0 : Vérification du répertoire actif supabase/migrations/ et de l'archive supabase/migrations_archive/
+      // =======================================================================
+      const activeMigDir = path.join(ROOT_DIR, "supabase/migrations");
+      const archiveMigDir = path.join(ROOT_DIR, "supabase/migrations_archive");
+      const activeFiles = fs
+        .readdirSync(activeMigDir)
+        .filter((f) => f.endsWith(".sql"))
+        .sort();
+
+      expect(activeFiles).toEqual([
+        "20261123000100_mig02_supabase_core_schema.sql",
+        "20261123000200_mig02_supabase_rls_and_security.sql",
+        "20261123000300_mig02_fix01_security_definer_service_role_guard.sql",
+        "20261128000100_mig06_supabase_complete_schema.sql",
+        "20261130000100_mig06_phase2_remote_alignment_final.sql",
+      ]);
+
+      // Aucune des 5 anciennes migrations Phase 2 ne doit figurer dans supabase/migrations/ ni dans MIG06_MIGRATION_FILES
+      const forbiddenHistoricalNames = [
+        "20261128000200_mig06_supabase_rls_and_storage.sql",
+        "20261129000100_mig06_remote_alignment_and_advisor_hardening.sql",
+        "20261129000200_mig06_disable_direct_client_storage_upload.sql",
+        "20261129000300_mig06_storage_deletion_reconciliation.sql",
+        "20261129000400_mig06_distributed_deletion_lease_and_rls_auto_enable.sql",
+      ];
+      for (const forbidden of forbiddenHistoricalNames) {
+        expect(activeFiles).not.toContain(forbidden);
+        expect(fs.existsSync(path.join(activeMigDir, forbidden))).toBe(false);
+        expect(MIG06_MIGRATION_FILES.some((p) => p.includes(forbidden))).toBe(false);
+      }
+
+      // Vérification byte-for-byte (SHA-256) des 5 migrations historiques archivées et de la Phase 1 verrouillée
+      const sha256File = (absPath: string) =>
+        crypto.createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
+
+      expect(
+        sha256File(path.join(activeMigDir, "20261128000100_mig06_supabase_complete_schema.sql"))
+      ).toBe("67078a6113093473c0cf2d37690ab63f1e5c1c6902430d87ca498e9e766a9e56");
+
+      const expectedArchiveHashes: Record<string, string> = {
+        "20261128000200_mig06_supabase_rls_and_storage.sql":
+          "68fc81bf07e9fb6c65699462d076570c332fa82fb6c95540d33206fc3312d199",
+        "20261129000100_mig06_remote_alignment_and_advisor_hardening.sql":
+          "82d8557b9aafa9607d40c1d0389dd46c306af4cc13265bd67f8ff876b69a2447",
+        "20261129000200_mig06_disable_direct_client_storage_upload.sql":
+          "636199eb6d116e47fdc00685ce064a22693633cdf2b1a41d407bf0ca9e38c11a",
+        "20261129000300_mig06_storage_deletion_reconciliation.sql":
+          "46cb7f9b295e52f178c39f94a4d5610052c9503faaae41a2a2d80095ec52651c",
+        "20261129000400_mig06_distributed_deletion_lease_and_rls_auto_enable.sql":
+          "11f0e4b42634ceace290045e9b4de720c3fbbb741962029391fc155951f14b43",
+      };
+      for (const [fileName, expectedHash] of Object.entries(expectedArchiveHashes)) {
+        const archivedPath = path.join(archiveMigDir, fileName);
+        expect(fs.existsSync(archivedPath)).toBe(true);
+        expect(sha256File(archivedPath)).toBe(expectedHash);
+      }
+
+      const db = await createBootstrappedPhase1Pglite();
+      try {
+        await db.exec(phase2Sql);
+
+        // =====================================================================
+        // 2. P1 : Cast UUID Storage protégé par CASE WHEN sur pdi_storage_select_owner_or_super_admin
+        // =====================================================================
+        const polQualRes = await db.query<{ qual: string }>(`
+          SELECT qual
+          FROM pg_catalog.pg_policies
+          WHERE schemaname = 'storage'
+            AND tablename = 'objects'
+            AND policyname = 'pdi_storage_select_owner_or_super_admin'
+        `);
+        expect(polQualRes.rows).toHaveLength(1);
+        expect(polQualRes.rows[0].qual).toMatch(/CASE\s+WHEN/i);
+
+        // Insère en tant que superuser postgres (contourne RLS) des objets aux chemins malformés
+        // dans pdi-project-files et dans un autre bucket pour prouver qu'aucune erreur de cast ::uuid n'est levée lors d'un SELECT
+        await db.exec(`
+          RESET ROLE;
+          INSERT INTO storage.buckets (id, name, public)
+          VALUES ('other-bucket', 'other-bucket', false)
+          ON CONFLICT (id) DO NOTHING;
+
+          INSERT INTO storage.objects (bucket_id, name, owner) VALUES
+            ('pdi-project-files', 'no-second-segment.pdf', '${USER_A_UUID}'),
+            ('pdi-project-files', '${USER_A_UUID}//empty-second-segment.pdf', '${USER_A_UUID}'),
+            ('pdi-project-files', '${USER_A_UUID}/arbitrary-text-not-uuid/spec.pdf', '${USER_A_UUID}'),
+            ('pdi-project-files', '${USER_A_UUID}/12345678-1234-1234-1234-12345678901z/malformed-uuid.pdf', '${USER_A_UUID}'),
+            ('pdi-project-files', '${USER_A_UUID}/99999999-9999-4999-8999-999999999999/nonexistent-project.pdf', '${USER_A_UUID}'),
+            ('pdi-project-files', '${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_valid-member-project.pdf', '${USER_A_UUID}'),
+            ('other-bucket', 'not-a-uuid/ also-not-a-uuid /other.pdf', '${USER_A_UUID}');
+        `);
+
+        // Client membre de PROJECT_A_UUID (User A) : aucun crash ::uuid sur les lignes malformées, voit uniquement l'objet de PROJECT_A_UUID
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const userAObjects = await db.query<{ bucket_id: string; name: string }>(
+          `SELECT bucket_id, name FROM storage.objects ORDER BY name`
+        );
+        expect(userAObjects.rows).toEqual([
+          {
+            bucket_id: "pdi-project-files",
+            name: `${USER_A_UUID}/${PROJECT_A_UUID}/a1b2c3_valid-member-project.pdf`,
+          },
+        ]);
+
+        // Client non-membre (User B) : aucun crash ::uuid, 0 objet retourné
+        await db.exec("RESET ROLE;");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_B_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const userBObjects = await db.query<{ name: string }>(`SELECT name FROM storage.objects`);
+        expect(userBObjects.rows).toHaveLength(0);
+
+        // Super Admin : voit tous les objets du bucket pdi-project-files (et 0 objet de other-bucket), sans erreur ::uuid
+        await db.exec("RESET ROLE;");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [SUPER_ADMIN_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const superAdminObjects = await db.query<{ bucket_id: string; name: string }>(
+          `SELECT bucket_id, name FROM storage.objects ORDER BY name`
+        );
+        expect(superAdminObjects.rows).toHaveLength(6);
+        expect(superAdminObjects.rows.every((r) => r.bucket_id === "pdi-project-files")).toBe(true);
+        await db.exec("RESET ROLE;");
+
+        // =====================================================================
+        // 3. P1 : Notifications (absence de INSERT client/admin) & Protection des colonnes sensibles de profiles
+        // =====================================================================
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        await db.exec(`
+          INSERT INTO auth.users (id, email, email_confirmed_at)
+          VALUES ('${USER_ADMIN_UUID}', '${USER_ADMIN_EMAIL}', '2026-11-23T00:00:00Z')
+          ON CONFLICT (id) DO NOTHING;
+
+          INSERT INTO public.profiles (
+            id, firebase_uid, email, name, role, status,
+            payment_gateway, currency, photo_url, login_count, storage_used_kb
+          ) VALUES (
+            '${USER_ADMIN_UUID}', 'fb_support_admin_01', '${USER_ADMIN_EMAIL}', 'Support Admin', 'admin', 'active',
+            'paddle', 'EUR', 'https://example.test/admin.png', 5, 120
+          )
+          ON CONFLICT (id) DO UPDATE SET role = 'admin', status = 'active';
+
+          UPDATE public.profiles
+          SET
+            firebase_uid = 'fb_secret_user_a',
+            payment_gateway = 'slickpay_baridimob',
+            currency = 'DZD',
+            photo_url = 'https://example.test/private-a.png',
+            login_count = 42,
+            storage_used_kb = 8192
+          WHERE id = '${USER_A_UUID}';
+        `);
+
+        // 3a. Aucun utilisateur authenticated (ni client User A, ni admin Support) ne peut faire INSERT ou DELETE sur public.notifications
+        for (const actorUuid of [USER_A_UUID, USER_ADMIN_UUID]) {
+          await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+          await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [actorUuid]);
+          await db.exec("SET ROLE authenticated;");
+          await expect(
+            db.query(
+              `INSERT INTO public.notifications (recipient_user_id, actor_user_id, title, message, severity)
+               VALUES ($1, $2, 'Spam', 'Attempted client insert', 'info')`,
+              [USER_A_UUID, actorUuid]
+            )
+          ).rejects.toThrow(/permission denied for table notifications/i);
+          await db.exec("RESET ROLE;");
+        }
+
+        // L'insertion par service_role fonctionne et la lecture/mise à jour ciblée fonctionne
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        const notifIns = await db.query<{ id: string }>(
+          `INSERT INTO public.notifications (recipient_user_id, actor_user_id, title, message, severity)
+           VALUES ($1, $1, 'Server Notif A', 'Legitimate server notification', 'info')
+           RETURNING id`,
+          [USER_A_UUID]
+        );
+        const notifId = notifIns.rows[0].id;
+
+        // User A lit et marque sa propre notification comme lue ; User B ne la voit pas
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_B_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        expect((await db.query(`SELECT id FROM public.notifications WHERE id = $1`, [notifId])).rows).toHaveLength(0);
+        await db.exec("RESET ROLE;");
+
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const updatedNotif = await db.query<{ id: string }>(
+          `UPDATE public.notifications SET read_at = now() WHERE id = $1 RETURNING id`,
+          [notifId]
+        );
+        expect(updatedNotif.rows).toHaveLength(1);
+        await db.exec("RESET ROLE;");
+
+        // 3b. Protection de public.profiles :
+        // Un admin support qui interroge directement public.profiles ne voit QUE sa propre ligne (jamais celles des autres utilisateurs)
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_ADMIN_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const adminDirectProfiles = await db.query<{ id: string; firebase_uid: string | null }>(
+          `SELECT id, firebase_uid FROM public.profiles`
+        );
+        expect(adminDirectProfiles.rows).toHaveLength(1);
+        expect(adminDirectProfiles.rows[0].id).toBe(USER_ADMIN_UUID);
+
+        // Via public.support_profiles_view, l'admin support voit tous les profils mais UNIQUEMENT les 16 colonnes non sensibles
+        const adminSupportView = await db.query<Record<string, unknown>>(
+          `SELECT * FROM public.support_profiles_view ORDER BY email`
+        );
+        expect(adminSupportView.rows.length).toBeGreaterThanOrEqual(4);
+        for (const sensitiveCol of [
+          "firebase_uid",
+          "payment_gateway",
+          "currency",
+          "photo_url",
+          "login_count",
+          "storage_used_kb",
+        ]) {
+          expect(Object.prototype.hasOwnProperty.call(adminSupportView.rows[0], sensitiveCol)).toBe(false);
+          await expect(
+            db.query(`SELECT ${sensitiveCol} FROM public.support_profiles_view`)
+          ).rejects.toThrow(/does not exist/i);
+        }
+        await db.exec("RESET ROLE;");
+
+        // User A conserve l'accès complet à son propre profil dans public.profiles, et ne voit que lui-même dans support_profiles_view
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const userAOwnProfile = await db.query<{ id: string; firebase_uid: string; currency: string }>(
+          `SELECT id, firebase_uid, currency FROM public.profiles`
+        );
+        expect(userAOwnProfile.rows).toEqual([
+          { id: USER_A_UUID, firebase_uid: "fb_secret_user_a", currency: "DZD" },
+        ]);
+        const userASupportView = await db.query<{ id: string }>(
+          `SELECT id FROM public.support_profiles_view`
+        );
+        expect(userASupportView.rows).toEqual([{ id: USER_A_UUID }]);
+        await db.exec("RESET ROLE;");
+
+        // Super Admin conserve l'accès complet à toutes les lignes et colonnes de public.profiles
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [SUPER_ADMIN_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const superAdminProfiles = await db.query<{ id: string; firebase_uid: string | null }>(
+          `SELECT id, firebase_uid FROM public.profiles`
+        );
+        expect(superAdminProfiles.rows.length).toBeGreaterThanOrEqual(4);
+        await db.exec("RESET ROLE;");
+
+        // =====================================================================
+        // 4. P1 : Suppressions en cascade (DELETE FROM public.projects -> ON DELETE CASCADE sur project_files)
+        //         Test des 4 états de fichiers sous authenticated vs service_role
+        // =====================================================================
+        const projNonStorageAuth = "10000000-0000-4000-8000-000000000001";
+        const projNonStorageSr = "10000000-0000-4000-8000-000000000002";
+        const projActiveStorage = "20000000-0000-4000-8000-000000000001";
+        const projPendingStorage = "30000000-0000-4000-8000-000000000001";
+        const projDeletedStorage = "40000000-0000-4000-8000-000000000001";
+
+        const fileActiveStorage = "20000000-1111-4000-8000-000000000001";
+        const filePendingStorage = "30000000-1111-4000-8000-000000000001";
+        const fileDeletedStorage = "40000000-1111-4000-8000-000000000001";
+
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        await db.exec(`
+          INSERT INTO public.projects (id, owner_id, name) VALUES
+            ('${projNonStorageAuth}', '${USER_A_UUID}', 'Proj Non-Storage Auth'),
+            ('${projNonStorageSr}', '${USER_A_UUID}', 'Proj Non-Storage SR'),
+            ('${projActiveStorage}', '${USER_A_UUID}', 'Proj Active Storage'),
+            ('${projPendingStorage}', '${USER_A_UUID}', 'Proj Pending Storage'),
+            ('${projDeletedStorage}', '${USER_A_UUID}', 'Proj Deleted Storage');
+
+          -- Cas 1 : Fichiers actifs non-Storage (drive_file / isometric)
+          INSERT INTO public.project_files (project_id, owner_id, file_kind, name, mime_type, status)
+          VALUES
+            ('${projNonStorageAuth}', '${USER_A_UUID}', 'drive_file', 'non-storage-auth.json', 'application/json', 'draft'),
+            ('${projNonStorageSr}', '${USER_A_UUID}', 'isometric', 'non-storage-sr.json', 'application/json', 'draft');
+
+          -- Cas 2 : Fichier storage_file actif
+          INSERT INTO public.project_files (
+            id, project_id, owner_id, file_kind, name, mime_type, size_bytes,
+            storage_bucket, storage_path, deletion_state
+          ) VALUES (
+            '${fileActiveStorage}', '${projActiveStorage}', '${USER_A_UUID}', 'storage_file',
+            'active-storage.pdf', 'application/pdf', 1024, 'pdi-project-files',
+            '${USER_A_UUID}/${projActiveStorage}/a1b2c3_active-storage.pdf', 'active'
+          );
+
+          -- Cas 3 : Fichier storage_file en deletion_pending
+          INSERT INTO public.project_files (
+            id, project_id, owner_id, file_kind, name, mime_type, size_bytes,
+            storage_bucket, storage_path, deletion_state, deletion_requested_at, deletion_attempts
+          ) VALUES (
+            '${filePendingStorage}', '${projPendingStorage}', '${USER_A_UUID}', 'storage_file',
+            'pending-storage.pdf', 'application/pdf', 1024, 'pdi-project-files',
+            '${USER_A_UUID}/${projPendingStorage}/a1b2c3_pending-storage.pdf', 'deletion_pending', now(), 1
+          );
+
+          -- Cas 4 : Fichier storage_file déjà purgé (deletion_state = 'deleted')
+          INSERT INTO public.project_files (
+            id, project_id, owner_id, file_kind, name, mime_type, size_bytes,
+            storage_bucket, storage_path, deletion_state, deletion_requested_at, deletion_completed_at, deletion_attempts
+          ) VALUES (
+            '${fileDeletedStorage}', '${projDeletedStorage}', '${USER_A_UUID}', 'storage_file',
+            'deleted-storage.pdf', 'application/pdf', 1024, 'pdi-project-files',
+            '${USER_A_UUID}/${projDeletedStorage}/a1b2c3_deleted-storage.pdf', 'deleted', now(), now(), 1
+          );
+        `);
+
+        // Cas 1 (Fichier actif non-Storage) : suppression du projet parent réussit en cascade sous authenticated ET sous service_role
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        const delNonStorageAuthRes = await db.query<{ id: string }>(
+          `DELETE FROM public.projects WHERE id = $1 RETURNING id`,
+          [projNonStorageAuth]
+        );
+        expect(delNonStorageAuthRes.rows).toHaveLength(1);
+        await db.exec("RESET ROLE;");
+
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        const delNonStorageSrRes = await db.query<{ id: string }>(
+          `DELETE FROM public.projects WHERE id = $1 RETURNING id`,
+          [projNonStorageSr]
+        );
+        expect(delNonStorageSrRes.rows).toHaveLength(1);
+
+        // Cas 2 (Fichier storage_file actif) :
+        // - BLOQUÉ sous authenticated (interdit de contourner /api/files/:id par suppression en cascade du projet)
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        await expect(
+          db.query(`DELETE FROM public.projects WHERE id = $1`, [projActiveStorage])
+        ).rejects.toThrow(/storage_file records must be deleted via the server endpoint \/api\/files\/:id/i);
+        await db.exec("RESET ROLE;");
+
+        // - BLOQUÉ même sous service_role tant que le fichier Storage est 'active' (évite tout objet Storage orphelin)
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        await expect(
+          db.query(`DELETE FROM public.projects WHERE id = $1`, [projActiveStorage])
+        ).rejects.toThrow(/unpurged storage_file record \(deletion_state=active\) cannot be physically deleted/i);
+
+        // Cas 3 (Fichier en deletion_pending) :
+        // - BLOQUÉ sous authenticated
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        await expect(
+          db.query(`DELETE FROM public.projects WHERE id = $1`, [projPendingStorage])
+        ).rejects.toThrow(/storage_file records must be deleted via the server endpoint \/api\/files\/:id/i);
+        await db.exec("RESET ROLE;");
+
+        // - BLOQUÉ sous service_role tant que deletion_state = 'deletion_pending'
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        await expect(
+          db.query(`DELETE FROM public.projects WHERE id = $1`, [projPendingStorage])
+        ).rejects.toThrow(/unpurged storage_file record \(deletion_state=deletion_pending\) cannot be physically deleted/i);
+
+        // Cas 4 (Fichier à l'état terminal 'deleted') :
+        // - BLOQUÉ sous authenticated direct (un client ne peut pas supprimer directement les traces d'un storage_file)
+        await db.query("SELECT set_config('request.jwt.claim.role', 'authenticated', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [USER_A_UUID]);
+        await db.exec("SET ROLE authenticated;");
+        await expect(
+          db.query(`DELETE FROM public.projects WHERE id = $1`, [projDeletedStorage])
+        ).rejects.toThrow(/storage_file records must be deleted via the server endpoint \/api\/files\/:id/i);
+        await db.exec("RESET ROLE;");
+
+        // - AUTORISÉ sous service_role une fois que la purge Storage est finalisée (deletion_state = 'deleted')
+        await db.query("SELECT set_config('request.jwt.claim.role', 'service_role', false)");
+        await db.query("SELECT set_config('request.jwt.claim.sub', '', false)");
+        const delCompletedProjRes = await db.query<{ id: string }>(
+          `DELETE FROM public.projects WHERE id = $1 RETURNING id`,
+          [projDeletedStorage]
+        );
+        expect(delCompletedProjRes.rows).toHaveLength(1);
+
+        // Et une fois projActiveStorage et projPendingStorage purgés via les RPC de bail distribué (-> 'deleted'),
+        // service_role peut supprimer les projets parents proprement :
+        const leaseTokA = "lease_purge_active_0001";
+        await db.query(
+          `SELECT public.acquire_project_file_deletion_lease($1::uuid, $2::uuid, $3::text, 60000)`,
+          [fileActiveStorage, USER_A_UUID, leaseTokA]
+        );
+        await db.query(
+          `SELECT public.complete_project_file_deletion_lease($1::uuid, $2::text)`,
+          [fileActiveStorage, leaseTokA]
+        );
+        const delAfterPurgeA = await db.query<{ id: string }>(
+          `DELETE FROM public.projects WHERE id = $1 RETURNING id`,
+          [projActiveStorage]
+        );
+        expect(delAfterPurgeA.rows).toHaveLength(1);
       } finally {
         await db.close();
       }

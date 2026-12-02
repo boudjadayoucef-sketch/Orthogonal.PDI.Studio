@@ -62,14 +62,6 @@ export const EXPECTED_17_TABLES_RLS_SPEC: readonly ExpectedRlsPolicySpec[] = [
   },
   {
     tablename: "profiles",
-    policyname: "profiles_select_admin_support_readonly",
-    cmd: "SELECT",
-    roles: "{authenticated}",
-    qual: "is_admin_or_super_admin()",
-    withCheck: null,
-  },
-  {
-    tablename: "profiles",
     policyname: "profiles_insert_self_client_only",
     cmd: "INSERT",
     roles: "{authenticated}",
@@ -480,15 +472,6 @@ export const EXPECTED_17_TABLES_RLS_SPEC: readonly ExpectedRlsPolicySpec[] = [
   },
   {
     tablename: "notifications",
-    policyname: "notifications_insert_admin_or_self",
-    cmd: "INSERT",
-    roles: "{authenticated}",
-    qual: null,
-    withCheck:
-      "(((actor_user_id = auth.uid()) AND ((recipient_user_id = auth.uid()) OR is_admin_or_super_admin())) OR is_super_admin())",
-  },
-  {
-    tablename: "notifications",
     policyname: "notifications_update_recipient_or_super_admin",
     cmd: "UPDATE",
     roles: "{authenticated}",
@@ -708,7 +691,7 @@ export function buildStrictReadOnlySecurityDiagnosticSql(options?: {
         ),
         exact_57_policies_summary AS (
           SELECT
-            (SELECT count(*) = 57 AND bool_and(policy_verdict = 'PASS') FROM per_expected_policy_audit)
+            (SELECT count(*) = ${EXPECTED_17_TABLES_RLS_SPEC.length} AND bool_and(policy_verdict = 'PASS') FROM per_expected_policy_audit)
             AND (SELECT count(*) = 0 FROM unexpected_or_extra_public_policies) AS ok
         ),
         expected_functions(regproc_sig, proname, expected_secdef, expected_search_path, expected_public_exec, expected_anon_exec, expected_auth_exec, expected_sr_exec) AS (
@@ -835,7 +818,7 @@ export function buildStrictReadOnlySecurityDiagnosticSql(options?: {
               'pdi_storage_select_owner_or_super_admin',
               'SELECT',
               '{authenticated}',
-              $pol$(bucket_id = 'pdi-project-files') AND (((split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND public.is_project_member((split_part(name, '/', 2))::uuid)) OR public.is_super_admin())$pol$,
+              $pol$(bucket_id = 'pdi-project-files') AND (CASE WHEN (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') THEN public.is_project_member((split_part(name, '/', 2))::uuid) ELSE false END OR public.is_super_admin())$pol$,
               NULL
             ),
             (
@@ -1083,7 +1066,7 @@ expected_storage_policies(policyname, expected_cmd, expected_roles, expected_qua
       'pdi_storage_select_owner_or_super_admin',
       'SELECT',
       '{authenticated}',
-      $pol$(bucket_id = 'pdi-project-files') AND (((split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND public.is_project_member((split_part(name, '/', 2))::uuid)) OR public.is_super_admin())$pol$,
+      $pol$(bucket_id = 'pdi-project-files') AND (CASE WHEN (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') THEN public.is_project_member((split_part(name, '/', 2))::uuid) ELSE false END OR public.is_super_admin())$pol$,
       NULL
     ),
     (
@@ -1485,7 +1468,7 @@ export function buildAlignment10ComprehensiveDiagnosticSql(options?: {
         ),
         exact_57_policies_summary AS (
           SELECT
-            (SELECT count(*) = 57 AND bool_and(policy_verdict = 'PASS') FROM per_expected_policy_audit)
+            (SELECT count(*) = ${EXPECTED_17_TABLES_RLS_SPEC.length} AND bool_and(policy_verdict = 'PASS') FROM per_expected_policy_audit)
             AND (SELECT count(*) = 0 FROM unexpected_or_extra_public_policies) AS ok
         ),
         expected_core_functions(regproc_sig, proname, expected_secdef, expected_search_path, expected_public_exec, expected_anon_exec, expected_auth_exec, expected_sr_exec) AS (
@@ -1702,7 +1685,7 @@ export function buildAlignment10ComprehensiveDiagnosticSql(options?: {
               'pdi_storage_select_owner_or_super_admin',
               'SELECT',
               '{authenticated}',
-              $pol$(bucket_id = 'pdi-project-files') AND (((split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND public.is_project_member((split_part(name, '/', 2))::uuid)) OR public.is_super_admin())$pol$,
+              $pol$(bucket_id = 'pdi-project-files') AND (CASE WHEN (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') THEN public.is_project_member((split_part(name, '/', 2))::uuid) ELSE false END OR public.is_super_admin())$pol$,
               NULL
             ),
             (
@@ -3161,9 +3144,9 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
     ),
     c03_five_tables_policies AS (
       SELECT
-        (SELECT count(*) = 17 FROM actual_five_tables_policies)
+        (SELECT count(*) = 16 FROM actual_five_tables_policies)
         AND (
-          SELECT count(*) = 17
+          SELECT count(*) = 16
             AND bool_and(
               ap.policyname IS NOT NULL
               AND ap.permissive = 'PERMISSIVE'
@@ -3190,13 +3173,13 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
         ) AS ok,
         (SELECT count(*)::text FROM actual_five_tables_policies) AS actual_cnt
     ),
-    -- 4. Grants effectifs sur les 5 nouvelles tables
+    -- 4. Grants effectifs sur les 5 nouvelles tables (notifications : INSERT = false pour authenticated)
     expected_five_grants(tablename, auth_select, auth_insert, auth_update, auth_delete) AS (
       VALUES
         ('payment_webhook_events', true, false, false, false),
         ('app_settings', true, true, true, false),
         ('commercial_visits', true, false, false, false),
-        ('notifications', true, true, true, false),
+        ('notifications', true, false, true, false),
         ('interactive_diagrams', true, true, true, true)
     ),
     c04_five_tables_grants AS (
@@ -3268,7 +3251,7 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
           'pdi_storage_select_owner_or_super_admin',
           'SELECT',
           '{authenticated}',
-          $pol$(bucket_id = 'pdi-project-files') AND (((split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') AND public.is_project_member((split_part(name, '/', 2))::uuid)) OR public.is_super_admin())$pol$,
+          $pol$(bucket_id = 'pdi-project-files') AND (CASE WHEN (split_part(name, '/', 2) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') THEN public.is_project_member((split_part(name, '/', 2))::uuid) ELSE false END OR public.is_super_admin())$pol$,
           NULL
         ),
         (
@@ -3661,12 +3644,12 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
             )
         )
         AND (
-          SELECT count(*) = 57
+          SELECT count(*) = ${EXPECTED_17_TABLES_RLS_SPEC.length}
           FROM pg_catalog.pg_policies pol
           WHERE pol.schemaname = 'public'
         )
         AND (
-          SELECT count(*) = 57
+          SELECT count(*) = ${EXPECTED_17_TABLES_RLS_SPEC.length}
             AND bool_and(
               pol.policyname IS NOT NULL
               AND pol.permissive = 'PERMISSIVE'
@@ -3692,6 +3675,17 @@ export function buildMig06Phase2ComprehensiveDiagnosticSql(options?: {
           FROM expected_all_57_policies ep
           LEFT JOIN pg_catalog.pg_policies pol
             ON pol.schemaname = 'public' AND pol.tablename = ep.tablename AND pol.policyname = ep.policyname
+        )
+        AND to_regclass('public.support_profiles_view') IS NOT NULL
+        AND NOT has_table_privilege('anon', 'public.support_profiles_view', 'SELECT')
+        AND has_table_privilege('authenticated', 'public.support_profiles_view', 'SELECT')
+        AND NOT EXISTS (
+          SELECT 1
+          FROM pg_catalog.pg_attribute a
+          WHERE a.attrelid = to_regclass('public.support_profiles_view')
+            AND a.attnum > 0
+            AND NOT a.attisdropped
+            AND a.attname IN ('firebase_uid', 'payment_gateway', 'currency', 'photo_url', 'login_count', 'storage_used_kb')
         )
         AND (SELECT ok FROM c11_del_rpcs_defs)
         AND (SELECT ok FROM c07_storage_policies) AS ok

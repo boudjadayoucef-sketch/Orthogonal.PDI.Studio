@@ -597,7 +597,7 @@ describe("SEC-01-FIX-01 : Sécurité Atomique Frontend / Serveur / Auth / Webhoo
     );
     const mig06RlsPath = path.resolve(
       process.cwd(),
-      "supabase/migrations/20261128000200_mig06_supabase_rls_and_storage.sql"
+      "supabase/migrations/20261130000100_mig06_phase2_remote_alignment_final.sql"
     );
 
     it("C1: firestore.rules est supprimé et les règles RLS Supabase n'ont AUCUNE autorisation Super Admin basée sur une adresse email codée en dur", () => {

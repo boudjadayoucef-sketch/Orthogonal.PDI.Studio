@@ -907,6 +907,140 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     }
   );
 
+  // MIG-06 Phase 2 FIX-01 (Section 3) :
+  // Endpoint serveur contrôlé pour les notifications métier d'activité projet / archivage.
+  // Aucun client ne peut choisir librement recipient_user_id, actor_user_id ou severity.
+  app.post(
+    "/api/notifications/events",
+    sandboxGuard,
+    strictSupabaseApiAuthMiddleware,
+    async (req: AuthRequest, res) => {
+      try {
+        const uid = req.user?.uid;
+        if (!uid) {
+          return res.status(401).json({ error: "Unauthorized" });
+        }
+
+        const body =
+          req.body && typeof req.body === "object" && !Array.isArray(req.body)
+            ? (req.body as Record<string, unknown>)
+            : {};
+
+        // Rejet explicite de toute tentative cliente de forcer recipient_user_id, actor_user_id ou severity
+        if (
+          body.recipient_user_id !== undefined ||
+          body.recipientUserId !== undefined ||
+          body.actor_user_id !== undefined ||
+          body.actorUserId !== undefined ||
+          body.severity !== undefined
+        ) {
+          return res.status(403).json({
+            error: "Forbidden: recipient, actor, and severity are strictly bound by server authority.",
+            code: "notifications/forbidden-client-override",
+          });
+        }
+
+        const rawTitle = typeof body.title === "string" ? body.title.trim() : "";
+        const rawMessage = typeof body.message === "string" ? body.message.trim() : "";
+        if (!rawTitle || !rawMessage) {
+          return res.status(400).json({
+            error: "Invalid notification payload: title and message are required.",
+            code: "notifications/invalid-payload",
+          });
+        }
+
+        const rawProjectId =
+          typeof body.projectId === "string" && body.projectId.trim().length > 0
+            ? body.projectId.trim()
+            : null;
+
+        const adminClient = getSupabaseAdminClient();
+        if (rawProjectId) {
+          if (
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+              rawProjectId
+            )
+          ) {
+            return res.status(400).json({
+              error: "Invalid projectId UUID.",
+              code: "notifications/invalid-project-id",
+            });
+          }
+
+          const isSuperAdmin = req.user?.role === "super_admin";
+          const { data: proj } = await adminClient
+            .from("projects")
+            .select("id, owner_id")
+            .eq("id", rawProjectId)
+            .maybeSingle();
+          if (!proj) {
+            return res.status(404).json({
+              error: "Project not found.",
+              code: "notifications/project-not-found",
+            });
+          }
+          if (!isSuperAdmin && String(proj.owner_id) !== uid) {
+            const { data: member } = await adminClient
+              .from("project_members")
+              .select("member_role")
+              .eq("project_id", rawProjectId)
+              .eq("user_id", uid)
+              .maybeSingle();
+            if (!member || (member.member_role !== "owner" && member.member_role !== "editor")) {
+              return res.status(403).json({
+                error: "Forbidden: project write access required.",
+                code: "notifications/forbidden-project-access",
+              });
+            }
+          }
+        }
+
+        const rawMeta =
+          body.metadata && typeof body.metadata === "object" && !Array.isArray(body.metadata)
+            ? (body.metadata as Record<string, unknown>)
+            : {};
+        const safeMetadata: Record<string, string> = {};
+        for (const allowedKey of ["pole", "region", "backupPeriod"] as const) {
+          if (typeof rawMeta[allowedKey] === "string") {
+            safeMetadata[allowedKey] = String(rawMeta[allowedKey]).slice(0, 120);
+          }
+        }
+        if (typeof body.projectName === "string" && body.projectName.trim()) {
+          safeMetadata.projectName = body.projectName.trim().slice(0, 160);
+        }
+        if (typeof body.author === "string" && body.author.trim()) {
+          safeMetadata.author = body.author.trim().slice(0, 120);
+        }
+
+        const { error: insErr } = await adminClient.from("notifications").insert({
+          recipient_user_id: uid,
+          actor_user_id: uid,
+          project_id: rawProjectId,
+          title: rawTitle.slice(0, 160),
+          message: rawMessage.slice(0, 1000),
+          severity: "info",
+          metadata: safeMetadata,
+        });
+
+        if (insErr) {
+          return res.status(503).json({
+            error: "Failed to record notification.",
+            code: "notifications/insert-failed",
+          });
+        }
+
+        return res.status(201).json({ success: true });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to record notification.",
+          "notifications/insert-failed"
+        );
+      }
+    }
+  );
+
   // =========================================================================
   // 6. SUPABASE STORAGE PRIVÉ (`pdi-project-files` + `public.project_files`)
   //    LOT P0-03 : Protection anti-IDOR stricte & vérification `project_members`

@@ -1451,6 +1451,72 @@ export function createSupabaseProjectsService(adminClient: SupabaseClient) {
       if (!cleanId) {
         throw new Error("Invalid project id");
       }
+
+      // MIG-06 Phase 2 FIX-01 (Section 4) :
+      // Avant toute suppression du projet parent (qui déclenche ON DELETE CASCADE sur public.project_files),
+      // purger ou réconcilier tous les fichiers Storage non purgés (`active` ou `deletion_pending`)
+      // appartenant au projet via le cycle de vie de bail distribué (`active -> deletion_pending -> deleted`).
+      // Si un fichier Storage ne peut pas atteindre l'état terminal `deleted`, la suppression du projet
+      // est interrompue en mode fail-closed (et le trigger SQL `guard_project_file_immutability()` bloque
+      // également toute suppression physique d'une ligne Storage non purgée).
+      const { data: projectRow, error: projectErr } = await adminClient
+        .from("projects")
+        .select("id, owner_id")
+        .eq("id", cleanId)
+        .eq("owner_id", userId)
+        .maybeSingle();
+
+      if (projectErr) {
+        throw new Error(
+          `Supabase projects.select failed: ${sanitizeSupabaseAdminError(projectErr)}`
+        );
+      }
+      if (!projectRow) {
+        return true;
+      }
+
+      const { data: childFiles, error: filesErr } = await adminClient
+        .from("project_files")
+        .select("id, file_kind, storage_path, deletion_state")
+        .eq("project_id", cleanId);
+
+      if (filesErr) {
+        throw new Error(
+          `Supabase project_files.select before project delete failed: ${sanitizeSupabaseAdminError(
+            filesErr
+          )}`
+        );
+      }
+
+      const storageFilesToPurge = (childFiles ?? []).filter((row: any) => {
+        const isStorage =
+          row?.file_kind === "storage_file" ||
+          (typeof row?.storage_path === "string" && row.storage_path.trim().length > 0);
+        const state = typeof row?.deletion_state === "string" ? row.deletion_state : "active";
+        return (isStorage && state !== "deleted") || state === "deletion_pending";
+      });
+
+      if (storageFilesToPurge.length > 0) {
+        const storageService = createSupabaseStorageService(adminClient);
+        for (const fileRow of storageFilesToPurge) {
+          const purgeRes = await storageService.deleteProjectFile(
+            userId,
+            String(fileRow.id),
+            false,
+            cleanId
+          );
+          if (purgeRes.state !== "deleted") {
+            throw new StorageDeletionPendingError(
+              String(fileRow.id),
+              `Cannot delete project ${cleanId} while project_file ${String(
+                fileRow.id
+              )} remains in state '${purgeRes.state}'.`,
+              "storage/deletion-pending-reconciliation"
+            );
+          }
+        }
+      }
+
       const { error } = await adminClient
         .from("projects")
         .delete()
