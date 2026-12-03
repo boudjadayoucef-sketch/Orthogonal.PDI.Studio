@@ -37,6 +37,8 @@ import {
   resolveGrantedSupabaseAdminCapabilities,
   SA01_OPERATIONAL_SECTION_IDS,
   SA01_PENDING_DEVELOPMENT_SECTION_IDS,
+  SA02_OPERATIONAL_SECTION_IDS,
+  SA02_PENDING_DEVELOPMENT_SECTION_IDS,
   SA01_PROTECTED_SUPER_ADMIN_EMAIL,
   SA01_PROTECTED_SUPER_ADMIN_UUID,
   SA01_REQUIRED_SUPER_ADMIN_ROLE,
@@ -170,17 +172,22 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     }
   });
 
-  it("A3. vérifie la structure des 14 sections de la console (3 opérationnelles Lot 1 + 11 « À développer »)", () => {
+  it("A3. vérifie la structure des 14 sections de la console (3 SA-01 + 2 SA-02 opérationnelles + 9 « À développer »)", () => {
     expect(SUPABASE_SUPER_ADMIN_SECTIONS).toHaveLength(14);
     expect(SA01_OPERATIONAL_SECTION_IDS).toEqual(["overview", "users_accounts", "audit_logs"]);
-    expect(SA01_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
+    expect(SA02_OPERATIONAL_SECTION_IDS).toEqual([
+      "overview",
+      "users_accounts",
       "login_journal",
+      "subscriber_usage",
+      "audit_logs",
+    ]);
+    expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
       "country_restrictions",
       "payments",
       "subscriptions",
       "license_keys",
       "commercial_visits",
-      "subscriber_usage",
       "feedback",
       "sanity_cms",
       "clarity",
@@ -190,12 +197,14 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     for (const id of SA01_OPERATIONAL_SECTION_IDS) {
       expect(getSupabaseSuperAdminSection(id).availability).toBe("operational_sa01");
     }
+    expect(getSupabaseSuperAdminSection("login_journal").availability).toBe("operational_sa02");
+    expect(getSupabaseSuperAdminSection("subscriber_usage").availability).toBe("operational_sa02");
     for (const id of SA01_PENDING_DEVELOPMENT_SECTION_IDS) {
       expect(getSupabaseSuperAdminSection(id).availability).toBe("pending_development");
     }
   });
 
-  it("A4. affiche un état vide explicite en l'absence de données réelles (Scénario 12) et l'état « À développer » sur les 11 sections hors Lot 1 (Scénario 13)", () => {
+  it("A4. affiche un état vide explicite en l'absence de données réelles (Scénario 12) et l'état « Under development / À développer » sur les 9 sections hors SA-01/SA-02 (Scénario 13)", () => {
     const emptyOverview = {
       generatedAt: "2026-12-03T10:00:00.000Z",
       verifiedSuperAdmin: {
@@ -229,20 +238,32 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     expect(overviewHtml).toContain('data-testid="supabase-admin-audit-logs-empty"');
     expect(overviewHtml).not.toContain('data-testid="supabase-admin-legacy-modules"');
 
-    // Vérification de chacune des 11 sections hors Lot 1 -> état « À développer » sans donnée fictive
+    // Vérification de chacune des 9 sections hors SA-01/SA-02 -> état explicite en EN (défaut) et FR
     for (const pendingId of SA01_PENDING_DEVELOPMENT_SECTION_IDS) {
-      const pendingHtml = renderToStaticMarkup(
+      const pendingHtmlEn = renderToStaticMarkup(
         React.createElement(PdiSupabaseSuperAdminPanelView, {
           state: { loading: false, overview: emptyOverview, error: null },
           activeSection: pendingId as SupabaseSuperAdminSectionId,
+          locale: "en",
           onSelectSection: vi.fn(),
           onRefresh: vi.fn(),
         })
       );
-      expect(pendingHtml).toContain('data-testid="supabase-admin-section-pending"');
-      expect(pendingHtml).toContain('data-testid="supabase-admin-pending-badge"');
-      expect(pendingHtml).toContain("À développer");
-      expect(pendingHtml).not.toContain('data-testid="supabase-admin-counts"');
+      expect(pendingHtmlEn).toContain('data-testid="supabase-admin-section-pending"');
+      expect(pendingHtmlEn).toContain('data-testid="supabase-admin-pending-badge"');
+      expect(pendingHtmlEn).toContain("Under development");
+      expect(pendingHtmlEn).not.toContain('data-testid="supabase-admin-counts"');
+
+      const pendingHtmlFr = renderToStaticMarkup(
+        React.createElement(PdiSupabaseSuperAdminPanelView, {
+          state: { loading: false, overview: emptyOverview, error: null },
+          activeSection: pendingId as SupabaseSuperAdminSectionId,
+          locale: "fr",
+          onSelectSection: vi.fn(),
+          onRefresh: vi.fn(),
+        })
+      );
+      expect(pendingHtmlFr).toContain("À développer");
     }
   });
 
@@ -314,6 +335,15 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     const auditService = createSupabaseAdminAuditService(mockAdminClient);
 
     // 1. Journalisation nominale avec nettoyage récursif des secrets (Scénarios 14 & 15)
+    // Construction dynamique par fragments pour éviter tout faux positif statique du Secret Scanner
+    // tout en testant réellement la détection du préfixe sensible à l'exécution.
+    const syntheticSupabaseSecret = ["sb", "_secret", "_real_value_never_log"].join("");
+    const syntheticJwtToken = [
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+      "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+      "secret_sig",
+    ].join(".");
+
     const entry = await auditService.recordEvent({
       actorSession: verifiedSuperAdminSession,
       targetUserId: CLIENT_UUID,
@@ -325,9 +355,10 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
         previousRole: "client",
         newRole: "admin",
         password: "SuperSecretPassword123!",
-        accessToken: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secret_sig",
+        accessToken: syntheticJwtToken,
+        rawTrace: `Diagnostic avec valeur brute ${syntheticSupabaseSecret} et Bearer ${syntheticJwtToken}`,
         nested: {
-          supabase_secret_key: "sb_secret_real_value_never_log",
+          supabase_secret_key: syntheticSupabaseSecret,
           safeNote: "Changement validé",
         },
       },
@@ -342,11 +373,15 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     expect(entry.metadata.accessToken).toBe("[REDACTED_SECRET]");
     expect((entry.metadata.nested as any).supabase_secret_key).toBe("[REDACTED_SECRET]");
     expect((entry.metadata.nested as any).safeNote).toBe("Changement validé");
+    // Vérifie que la détection par préfixe (même sur une clé neutre) masque la valeur sensible
+    expect(String(entry.metadata.rawTrace)).not.toContain(syntheticSupabaseSecret);
+    expect(String(entry.metadata.rawTrace)).toContain("[REDACTED");
 
     const serializedAudit = JSON.stringify(insertedRows);
     expect(serializedAudit).not.toContain("SuperSecretPassword123!");
-    expect(serializedAudit).not.toContain("sb_secret_real_value_never_log");
+    expect(serializedAudit).not.toContain(syntheticSupabaseSecret);
     expect(serializedAudit).not.toContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9");
+    expect(serializedAudit).toContain("[REDACTED_SECRET]");
 
     // 2. Tentative de surcharge d'acteur depuis le client -> refus 403 (Scénario 10)
     await expect(
@@ -421,6 +456,66 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     expect(foundationContent).not.toContain("../server/");
     expect(foundationContent).not.toContain("SUPABASE_SECRET_KEY");
     expect(foundationContent).not.toContain("localStorage");
+  });
+
+  it("A8. n'accorde jamais implicitement ALL_SUPABASE_ADMIN_CAPABILITIES si le serveur ne confirme pas les capacités", () => {
+    const overviewWithoutCaps = {
+      generatedAt: "2026-12-03T10:00:00.000Z",
+      verifiedSuperAdmin: {
+        userId: SUPER_ADMIN_UUID,
+        email: SUPER_ADMIN_EMAIL,
+        emailConfirmedAt: "2026-11-20T08:00:00.000Z",
+      },
+      counts: {
+        profiles: 1,
+        activeProfiles: 1,
+        superAdmins: 1,
+        projects: 0,
+        licenseKeys: 0,
+        auditLogs: 0,
+      },
+      profiles: [],
+      recentAuditLogs: [],
+    };
+
+    const htmlNoCaps = renderToStaticMarkup(
+      React.createElement(PdiSupabaseSuperAdminPanelView, {
+        state: { loading: false, overview: overviewWithoutCaps, error: null },
+        activeSection: "overview",
+        onSelectSection: vi.fn(),
+        onRefresh: vi.fn(),
+      })
+    );
+    expect(htmlNoCaps).not.toContain('data-capability-granted="true"');
+    expect(htmlNoCaps).toContain('data-capability-granted="false"');
+
+    const htmlPartialCaps = renderToStaticMarkup(
+      React.createElement(PdiSupabaseSuperAdminPanelView, {
+        state: {
+          loading: false,
+          overview: {
+            ...overviewWithoutCaps,
+            capabilities: ["admin.dashboard.read"],
+          },
+          error: null,
+        },
+        activeSection: "overview",
+        onSelectSection: vi.fn(),
+        onRefresh: vi.fn(),
+      })
+    );
+    expect(htmlPartialCaps).toContain(
+      'data-testid="supabase-admin-capability-admin.dashboard.read" data-capability-granted="true"'
+    );
+    expect(htmlPartialCaps).toContain(
+      'data-testid="supabase-admin-capability-admin.accounts.manage" data-capability-granted="false"'
+    );
+
+    const panelSource = fs.readFileSync(
+      path.join(ROOT, "src/pdi/superadmin/PdiSupabaseSuperAdminPanel.tsx"),
+      "utf8"
+    );
+    expect(panelSource).not.toContain("ALL_SUPABASE_ADMIN_CAPABILITIES");
   });
 });
 

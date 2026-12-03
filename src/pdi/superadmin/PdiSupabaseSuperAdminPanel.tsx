@@ -20,7 +20,6 @@ import {
   type SupabaseAdminOverviewData,
 } from "../../lib/supabaseAuth";
 import {
-  ALL_SUPABASE_ADMIN_CAPABILITIES,
   isValidSupabaseAdminCapability,
   SUPABASE_ADMIN_CAPABILITY_CATALOG,
   SUPABASE_SUPER_ADMIN_SECTIONS,
@@ -28,12 +27,21 @@ import {
   type SupabaseSuperAdminSectionDefinition,
   type SupabaseSuperAdminSectionId,
 } from "./supabaseSuperAdminFoundation";
+import {
+  DEFAULT_SUPER_ADMIN_LOCALE,
+  tAdmin,
+  type SuperAdminLocale,
+} from "./i18n";
+import { Sa02UsersAccountsSection } from "./Sa02UsersAccountsSection";
+import { Sa02LoginJournalSection } from "./Sa02LoginJournalSection";
+import { Sa02SubscriberUsageSection } from "./Sa02SubscriberUsageSection";
 
 export interface PdiSupabaseSuperAdminPanelProps {
   currentUserEmail?: string;
   onSwitchModule?: (mod: string) => void;
   fetchOverview?: () => Promise<SupabaseAdminOverviewData>;
   initialSection?: SupabaseSuperAdminSectionId;
+  initialLocale?: SuperAdminLocale;
 }
 
 export type SupabaseSuperAdminPanelErrorKind =
@@ -63,6 +71,8 @@ export interface PdiSupabaseSuperAdminPanelViewProps {
   onSwitchModule?: (mod: string) => void;
   activeSection?: SupabaseSuperAdminSectionId;
   onSelectSection?: (sectionId: SupabaseSuperAdminSectionId) => void;
+  locale?: SuperAdminLocale;
+  onChangeLocale?: (locale: SuperAdminLocale) => void;
 }
 
 const ALLOWED_OVERVIEW_KEYS: ReadonlySet<string> = new Set<string>([
@@ -434,15 +444,17 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
   onSwitchModule,
   activeSection = "overview",
   onSelectSection,
+  locale = DEFAULT_SUPER_ADMIN_LOCALE,
+  onChangeLocale,
 }) => {
   const { loading, overview, error } = state;
   const currentSectionDef = resolveSectionDefinition(activeSection);
   const grantedCapabilities: readonly SupabaseAdminCapability[] =
-    overview && Array.isArray(overview.capabilities)
-      ? overview.capabilities
-      : overview
-        ? ALL_SUPABASE_ADMIN_CAPABILITIES
-        : [];
+    !error && overview && Array.isArray(overview.capabilities)
+      ? overview.capabilities.filter((cap): cap is SupabaseAdminCapability =>
+          isValidSupabaseAdminCapability(cap)
+        )
+      : [];
   const grantedCapabilitySet = new Set<SupabaseAdminCapability>(grantedCapabilities);
 
   return (
@@ -542,7 +554,43 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
           </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+          <div
+            data-testid="supabase-admin-language-switcher"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              borderRadius: 8,
+              border: "1px solid rgba(148, 163, 184, 0.3)",
+              background: "rgba(2, 6, 23, 0.65)",
+              padding: 2,
+            }}
+          >
+            {(["en", "fr"] as const).map((langOption) => {
+              const isActive = locale === langOption;
+              return (
+                <button
+                  key={langOption}
+                  type="button"
+                  data-testid={`supabase-admin-lang-${langOption}`}
+                  aria-pressed={isActive}
+                  onClick={() => onChangeLocale?.(langOption)}
+                  style={{
+                    padding: "5px 9px",
+                    borderRadius: 6,
+                    border: "none",
+                    background: isActive ? "rgba(2, 132, 199, 0.35)" : "transparent",
+                    color: isActive ? "#F8FAFC" : "#94A3B8",
+                    fontSize: 11,
+                    fontWeight: 800,
+                    cursor: "pointer",
+                  }}
+                >
+                  {langOption === "en" ? tAdmin(locale, "lang.en") : tAdmin(locale, "lang.fr")}
+                </button>
+              );
+            })}
+          </div>
           {onSwitchModule ? (
             <button
               type="button"
@@ -694,7 +742,9 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
           >
             {SUPABASE_SUPER_ADMIN_SECTIONS.map((sec) => {
               const isSelected = sec.id === currentSectionDef.id;
-              const isOperational = sec.availability === "operational_sa01";
+              const isSa01 = sec.availability === "operational_sa01";
+              const isSa02 = sec.availability === "operational_sa02";
+              const isOperational = isSa01 || isSa02;
               return (
                 <button
                   key={sec.id}
@@ -721,7 +771,7 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
                     cursor: "pointer",
                   }}
                 >
-                  <span>{sec.label}</span>
+                  <span>{locale === "fr" ? sec.titleFr : sec.label}</span>
                   <span
                     style={{
                       fontSize: 9.5,
@@ -734,7 +784,11 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
                       color: isOperational ? "#34D399" : "#94A3B8",
                     }}
                   >
-                    {isOperational ? "SA-01" : "À développer"}
+                    {isSa01
+                      ? tAdmin(locale, "section.sa01Badge")
+                      : isSa02
+                        ? tAdmin(locale, "section.sa02Badge")
+                        : tAdmin(locale, "section.pendingBadge")}
                   </span>
                 </button>
               );
@@ -919,15 +973,21 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
               </div>
             </>
           ) : currentSectionDef.id === "users_accounts" ? (
-            <div data-testid="supabase-admin-section-users_accounts">
-              {renderProfilesSection(overview)}
-            </div>
+            <Sa02UsersAccountsSection
+              locale={locale}
+              canManageAccounts={grantedCapabilitySet.has("admin.accounts.manage")}
+              onAccountMutated={onRefresh}
+            />
+          ) : currentSectionDef.id === "login_journal" ? (
+            <Sa02LoginJournalSection locale={locale} />
+          ) : currentSectionDef.id === "subscriber_usage" ? (
+            <Sa02SubscriberUsageSection locale={locale} />
           ) : currentSectionDef.id === "audit_logs" ? (
             <div data-testid="supabase-admin-section-audit_logs">
               {renderAuditLogsSection(overview)}
             </div>
           ) : (
-            /* État explicite « À développer » pour les modules hors périmètre SA-01 (zéro donnée fictive, zéro bouton simulé) */
+            /* État explicite « Under development / À développer » pour les modules hors périmètre SA-01/SA-02 */
             <section
               data-testid="supabase-admin-section-pending"
               data-section-id={currentSectionDef.id}
@@ -968,7 +1028,7 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
                     color: "#7DD3FC",
                   }}
                 >
-                  À développer
+                  {tAdmin(locale, "section.pendingBadge")}
                 </span>
               </div>
               <p style={{ fontSize: 13, color: "#CBD5E1", lineHeight: 1.6, margin: "0 0 12px" }}>
@@ -991,7 +1051,7 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
                     border: "1px solid rgba(148, 163, 184, 0.15)",
                   }}
                 >
-                  Capacité serveur requise :{" "}
+                  {tAdmin(locale, "section.requiredCapability")} :{" "}
                   <code style={{ color: "#7DD3FC" }}>{currentSectionDef.requiredCapability}</code>
                 </div>
                 <div
@@ -1002,7 +1062,7 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
                     border: "1px solid rgba(148, 163, 184, 0.15)",
                   }}
                 >
-                  Source cible :{" "}
+                  {tAdmin(locale, "section.targetSource")} :{" "}
                   <strong style={{ color: "#E2E8F0" }}>{currentSectionDef.dataSourceLabel}</strong>
                 </div>
               </div>
@@ -1019,6 +1079,7 @@ export const PdiSupabaseSuperAdminPanel: React.FC<PdiSupabaseSuperAdminPanelProp
   onSwitchModule,
   fetchOverview = fetchSupabaseSuperAdminOverview,
   initialSection = "overview",
+  initialLocale = DEFAULT_SUPER_ADMIN_LOCALE,
 }) => {
   const [state, setState] = useState<SupabaseSuperAdminPanelState>({
     loading: true,
@@ -1027,6 +1088,7 @@ export const PdiSupabaseSuperAdminPanel: React.FC<PdiSupabaseSuperAdminPanelProp
   });
   const [activeSection, setActiveSection] =
     useState<SupabaseSuperAdminSectionId>(initialSection);
+  const [locale, setLocale] = useState<SuperAdminLocale>(initialLocale);
   const isMountedRef = useRef(true);
   const requestSeqRef = useRef(0);
 
@@ -1064,6 +1126,8 @@ export const PdiSupabaseSuperAdminPanel: React.FC<PdiSupabaseSuperAdminPanelProp
       onSwitchModule={onSwitchModule}
       activeSection={activeSection}
       onSelectSection={setActiveSection}
+      locale={locale}
+      onChangeLocale={setLocale}
     />
   );
 };

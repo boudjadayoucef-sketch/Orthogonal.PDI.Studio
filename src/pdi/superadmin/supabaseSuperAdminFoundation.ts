@@ -246,6 +246,7 @@ export type SupabaseSuperAdminSectionId =
 
 export type SupabaseSuperAdminSectionAvailability =
   | "operational_sa01"
+  | "operational_sa02"
   | "pending_development";
 
 export interface SupabaseSuperAdminSectionDefinition {
@@ -278,20 +279,20 @@ export const SUPABASE_SUPER_ADMIN_SECTIONS: readonly SupabaseSuperAdminSectionDe
     titleFr: "Utilisateurs & Comptes",
     availability: "operational_sa01",
     requiredCapability: "admin.profiles.read",
-    dataSourceLabel: "Table public.profiles (via GET /api/admin/supabase/overview)",
+    dataSourceLabel: "Tables public.profiles & public.subscriptions (via /api/admin/supabase/users)",
     description:
-      "Consultation des profils utilisateurs enregistrés dans public.profiles (rôle, statut, offre, plan). Les opérations d'administration avancée des comptes relèvent des lots suivants.",
+      "Consultation complète, filtrage, pagination et gestion contrôlée des comptes et rôles (public.profiles) avec enrichissement abonnement en lecture seule (public.subscriptions).",
   },
   {
     id: "login_journal",
     order: 3,
     label: "Login Journal",
     titleFr: "Journal des connexions",
-    availability: "pending_development",
+    availability: "operational_sa02",
     requiredCapability: "admin.profiles.read",
-    dataSourceLabel: "Table public.connection_logs",
+    dataSourceLabel: "Table public.connection_logs (via GET /api/admin/supabase/connection-logs)",
     description:
-      "Module de consultation de l'historique des connexions (public.connection_logs) réservé aux prochains lots Super Admin.",
+      "Journal des connexions vérifié côté serveur (public.connection_logs) avec filtres multi-critères, pagination et assainissement des en-têtes techniques.",
   },
   {
     id: "country_restrictions",
@@ -353,11 +354,11 @@ export const SUPABASE_SUPER_ADMIN_SECTIONS: readonly SupabaseSuperAdminSectionDe
     order: 9,
     label: "Subscriber Usage",
     titleFr: "Activité des abonnés",
-    availability: "pending_development",
+    availability: "operational_sa02",
     requiredCapability: "admin.profiles.read",
-    dataSourceLabel: "Table public.subscriber_usage",
+    dataSourceLabel: "Table public.subscriber_usage (via GET /api/admin/supabase/subscriber-usage)",
     description:
-      "Module d'analyse de l'utilisation des modules CAO/PD&I par abonné (public.subscriber_usage) prévu dans un lot ultérieur.",
+      "Suivi réel de l'activité des abonnés (public.subscriber_usage) enrichi en lecture seule depuis public.profiles, sans métriques fictives.",
   },
   {
     id: "feedback",
@@ -421,10 +422,97 @@ export const SA01_OPERATIONAL_SECTION_IDS: readonly SupabaseSuperAdminSectionId[
     (sec) => sec.id
   );
 
-export const SA01_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
+export const SA02_OPERATIONAL_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
+  SUPABASE_SUPER_ADMIN_SECTIONS.filter(
+    (sec) => sec.availability === "operational_sa01" || sec.availability === "operational_sa02"
+  ).map((sec) => sec.id);
+
+export const SA02_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
   SUPABASE_SUPER_ADMIN_SECTIONS.filter((sec) => sec.availability === "pending_development").map(
     (sec) => sec.id
   );
+
+export const SA01_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
+  SA02_PENDING_DEVELOPMENT_SECTION_IDS;
+
+export const SA02_PROFILE_ROLES = [
+  "super_admin",
+  "admin",
+  "client",
+  "guest",
+  "demo",
+] as const;
+
+export type Sa02ProfileRole = (typeof SA02_PROFILE_ROLES)[number];
+
+export const SA02_MUTABLE_PROFILE_ROLES = ["admin", "client", "guest", "demo"] as const;
+
+export type Sa02MutableProfileRole = (typeof SA02_MUTABLE_PROFILE_ROLES)[number];
+
+export const SA02_PROFILE_STATUSES = [
+  "active",
+  "suspended",
+  "pending_activation",
+  "disabled",
+  "revoked",
+] as const;
+
+export type Sa02ProfileStatus = (typeof SA02_PROFILE_STATUSES)[number];
+
+export const SA02_ALLOWED_PROFILE_STATUS_TRANSITIONS: Readonly<
+  Record<Sa02ProfileStatus, readonly Sa02ProfileStatus[]>
+> = {
+  pending_activation: ["active", "suspended", "disabled", "revoked"],
+  active: ["suspended", "disabled", "revoked"],
+  suspended: ["active", "disabled", "revoked"],
+  disabled: ["active", "suspended", "revoked"],
+  revoked: [],
+};
+
+export function isValidSa02ProfileRole(value: unknown): value is Sa02ProfileRole {
+  return typeof value === "string" && (SA02_PROFILE_ROLES as readonly string[]).includes(value);
+}
+
+export function isValidSa02ProfileStatus(value: unknown): value is Sa02ProfileStatus {
+  return typeof value === "string" && (SA02_PROFILE_STATUSES as readonly string[]).includes(value);
+}
+
+export function getAllowedProfileStatusTransitions(
+  currentStatus: string
+): readonly Sa02ProfileStatus[] {
+  if (!isValidSa02ProfileStatus(currentStatus)) {
+    return [];
+  }
+  return SA02_ALLOWED_PROFILE_STATUS_TRANSITIONS[currentStatus];
+}
+
+export function isAllowedProfileStatusTransition(
+  currentStatus: string,
+  nextStatus: string
+): boolean {
+  if (!isValidSa02ProfileStatus(currentStatus) || !isValidSa02ProfileStatus(nextStatus)) {
+    return false;
+  }
+  if (currentStatus === nextStatus) {
+    return false;
+  }
+  return SA02_ALLOWED_PROFILE_STATUS_TRANSITIONS[currentStatus].includes(nextStatus);
+}
+
+export function isProtectedSuperAdminProfile(target: {
+  id?: string | null;
+  email?: string | null;
+  role?: string | null;
+}): boolean {
+  const normalizedId = typeof target.id === "string" ? target.id.trim().toLowerCase() : "";
+  const normalizedEmail =
+    typeof target.email === "string" ? target.email.trim().toLowerCase() : "";
+  return (
+    normalizedId === SA01_PROTECTED_SUPER_ADMIN_UUID ||
+    normalizedEmail === SA01_PROTECTED_SUPER_ADMIN_EMAIL ||
+    target.role === SA01_REQUIRED_SUPER_ADMIN_ROLE
+  );
+}
 
 export function getSupabaseSuperAdminSection(
   sectionId: SupabaseSuperAdminSectionId
@@ -435,4 +523,5 @@ export function getSupabaseSuperAdminSection(
   }
   return found;
 }
+
 

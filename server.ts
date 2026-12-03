@@ -76,12 +76,18 @@ import {
   UploadRuntimeConfigError,
   type DeleteProjectFileResult,
 } from "./src/server/supabaseRepositories.js";
+import {
+  createSupabaseSuperAdminSa02Service,
+  SupabaseAdminSa02Error,
+  type SupabaseSuperAdminSa02Service,
+} from "./src/server/supabaseSuperAdminSa02Service.js";
 import { PDI_DEFAULT_COUNTRIES } from "./src/pdi/data/pdiGeoData.js";
 
 export interface PdiServerDependencies {
   requireAuthMiddleware?: express.RequestHandler;
   supabaseAdminClient?: SupabaseClient;
   supabaseAuthGateway?: SupabaseServerAuthGateway;
+  supabaseAdminSa02Service?: SupabaseSuperAdminSa02Service;
   pendingOrderRepository?: PendingOrderRepository;
   webhookIdempotencyRepository?: WebhookIdempotencyRepository;
   webhookAdminAuth?: WebhookAdminAuth;
@@ -157,6 +163,12 @@ function sendClassifiedServerError(
     });
   }
   if (err instanceof UploadRuntimeConfigError) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+    });
+  }
+  if (err instanceof SupabaseAdminSa02Error) {
     return res.status(err.statusCode).json({
       error: err.message,
       code: err.code,
@@ -400,6 +412,200 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           error: "Internal server error while loading Supabase Super Admin overview.",
           code: "server/supabase-admin-overview-failed",
         });
+      }
+    }
+  );
+
+  // =========================================================================
+  // 1-BIS. ROUTES SUPER ADMIN SA-02 (USERS & ACCOUNTS, LOGIN JOURNAL, USAGE)
+  // =========================================================================
+  const getSa02Service = (): SupabaseSuperAdminSa02Service =>
+    deps.supabaseAdminSa02Service ??
+    createSupabaseSuperAdminSa02Service(getSupabaseAdminClient());
+
+  app.get(
+    "/api/admin/supabase/users",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.profiles.read"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const q = req.query ?? {};
+        const payload = await getSa02Service().listUsers({
+          search: typeof q.search === "string" ? q.search : undefined,
+          role: typeof q.role === "string" ? q.role : undefined,
+          status: typeof q.status === "string" ? q.status : undefined,
+          sortBy: typeof q.sortBy === "string" ? q.sortBy : undefined,
+          sortDir: typeof q.sortDir === "string" ? q.sortDir : undefined,
+          page: typeof q.page === "string" ? Number(q.page) : undefined,
+          pageSize: typeof q.pageSize === "string" ? Number(q.pageSize) : undefined,
+        });
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load Super Admin users list.",
+          "admin/users-list-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/supabase/users/:userId",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.profiles.read"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const userId = String(req.params.userId ?? "").trim();
+        const detail = await getSa02Service().getUserDetail(userId);
+        return res.json({ ok: true, ...detail });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load Super Admin user details.",
+          "admin/user-detail-failed"
+        );
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/supabase/users/:userId/status",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.accounts.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({ error: "Unauthorized", code: "auth/missing-session" });
+        }
+        const userId = String(req.params.userId ?? "").trim();
+        const result = await getSa02Service().updateUserStatus({
+          actorSession: session,
+          targetUserId: userId,
+          nextStatus: req.body?.status,
+          reason: req.body?.reason,
+          forbiddenClientActorOverride:
+            req.body?.actorUserId ?? req.body?.actor_user_id ?? req.headers["x-pdi-actor-id"],
+        });
+        return res.json({ ok: true, ...result });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to update user account status.",
+          "admin/user-status-update-failed"
+        );
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/supabase/users/:userId/role",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.accounts.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({ error: "Unauthorized", code: "auth/missing-session" });
+        }
+        const userId = String(req.params.userId ?? "").trim();
+        const result = await getSa02Service().updateUserRole({
+          actorSession: session,
+          targetUserId: userId,
+          nextRole: req.body?.role,
+          reason: req.body?.reason,
+          forbiddenClientActorOverride:
+            req.body?.actorUserId ?? req.body?.actor_user_id ?? req.headers["x-pdi-actor-id"],
+        });
+        return res.json({ ok: true, ...result });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to update user account role.",
+          "admin/user-role-update-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/supabase/connection-logs",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.profiles.read"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const q = req.query ?? {};
+        const payload = await getSa02Service().listConnectionLogs({
+          search: typeof q.search === "string" ? q.search : undefined,
+          status: typeof q.status === "string" ? q.status : undefined,
+          role: typeof q.role === "string" ? q.role : undefined,
+          userId: typeof q.userId === "string" ? q.userId : undefined,
+          from: typeof q.from === "string" ? q.from : undefined,
+          to: typeof q.to === "string" ? q.to : undefined,
+          sortDir: typeof q.sortDir === "string" ? q.sortDir : undefined,
+          page: typeof q.page === "string" ? Number(q.page) : undefined,
+          pageSize: typeof q.pageSize === "string" ? Number(q.pageSize) : undefined,
+        });
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load connection logs.",
+          "admin/connection-logs-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/supabase/subscriber-usage",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.profiles.read"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const q = req.query ?? {};
+        const payload = await getSa02Service().listSubscriberUsage({
+          search: typeof q.search === "string" ? q.search : undefined,
+          module: typeof q.module === "string" ? q.module : undefined,
+          userId: typeof q.userId === "string" ? q.userId : undefined,
+          from: typeof q.from === "string" ? q.from : undefined,
+          to: typeof q.to === "string" ? q.to : undefined,
+          sortDir: typeof q.sortDir === "string" ? q.sortDir : undefined,
+          page: typeof q.page === "string" ? Number(q.page) : undefined,
+          pageSize: typeof q.pageSize === "string" ? Number(q.pageSize) : undefined,
+        });
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load subscriber usage.",
+          "admin/subscriber-usage-failed"
+        );
       }
     }
   );
