@@ -728,7 +728,8 @@ export function validateUploadedFileContentAndMime(
 
 export type ServerDatabaseErrorCode =
   | "server/supabase-unconfigured"
-  | "server/supabase-database-unavailable";
+  | "server/supabase-database-unavailable"
+  | "admin/audit-write-failed";
 
 export class ServerDatabaseUnavailableError extends Error {
   public readonly code: ServerDatabaseErrorCode;
@@ -3808,6 +3809,20 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
         };
       }
 
+      // SA-01 Section 3 : Interdiction absolue de créer un deuxième Super Admin
+      if (
+        targetUid !== PROTECTED_PRIMARY_SUPER_ADMIN_UUID &&
+        input.role === "super_admin"
+      ) {
+        return {
+          ok: false as const,
+          statusCode: 403,
+          code: "auth/multiple-super-admins-forbidden",
+          error:
+            "La création ou la promotion d'un second Super Administrateur est strictement interdite.",
+        };
+      }
+
       if (input.actorUserId === targetUid && input.role !== "super_admin") {
         return {
           ok: false as const,
@@ -3842,15 +3857,33 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
         };
       }
 
-      await adminClient.from("audit_logs").insert({
+      const auditRes = await adminClient.from("audit_logs").insert({
         actor_user_id: input.actorUserId,
         target_user_id: targetUid,
         event_type: "admin_role_updated",
         resource_type: "profiles",
         resource_id: targetUid,
         severity: input.role === "super_admin" ? "critical" : "warning",
-        metadata: { newRole: input.role },
+        metadata: {
+          outcome: "success",
+          capability: "admin.accounts.manage",
+          newRole: input.role,
+        },
       });
+
+      if (
+        auditRes === null ||
+        auditRes === undefined ||
+        typeof auditRes !== "object" ||
+        Array.isArray(auditRes) ||
+        !("error" in auditRes) ||
+        (auditRes.error !== null && auditRes.error !== undefined)
+      ) {
+        throw new ServerDatabaseUnavailableError(
+          "admin/audit-write-failed",
+          "L'écriture obligatoire dans le journal d'audit administratif (public.audit_logs) a échoué."
+        );
+      }
 
       return {
         ok: true as const,

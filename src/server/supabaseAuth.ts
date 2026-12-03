@@ -41,6 +41,14 @@ import {
   type SupabaseProfileRole,
   type SupabaseProfileStatus,
 } from "./supabaseSuperAdminBootstrap.js";
+import {
+  hasSupabaseAdminCapability,
+  isValidSupabaseAdminCapability,
+  resolveGrantedSupabaseAdminCapabilities,
+  type SupabaseAdminCapability,
+} from "../pdi/superadmin/supabaseSuperAdminFoundation.js";
+
+export type { SupabaseAdminCapability };
 
 export interface SupabaseVerifiedProfilePayload {
   id: string;
@@ -103,6 +111,7 @@ export interface SupabaseAdminOverviewPayload {
     email: string;
     emailConfirmedAt: string;
   };
+  capabilities?: SupabaseAdminCapability[];
   counts: {
     profiles: number;
     activeProfiles: number;
@@ -113,7 +122,6 @@ export interface SupabaseAdminOverviewPayload {
   };
   profiles: SupabaseAdminOverviewProfileSummary[];
   recentAuditLogs: SupabaseAdminOverviewAuditLog[];
-  legacyFirestoreModulesPendingMigration: string[];
 }
 
 export interface SupabaseServerAuthGateway {
@@ -208,8 +216,6 @@ const ALLOWED_JWT_ALGORITHMS = new Set([
   "ES512",
   "EdDSA",
 ]);
-
-export const LEGACY_FIRESTORE_MODULES_PENDING_MIGRATION: readonly string[] = [] as const;
 
 function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
   if (!segment || !JWT_SEGMENT_REGEX.test(segment)) {
@@ -720,6 +726,7 @@ export function createSupabaseServerAuthGateway(
           email: verifiedSession.email,
           emailConfirmedAt: verifiedSession.emailConfirmedAt ?? "",
         },
+        capabilities: resolveGrantedSupabaseAdminCapabilities(verifiedSession),
         counts: {
           profiles: profiles.length,
           activeProfiles: profiles.filter((p) => p.status === "active").length,
@@ -731,7 +738,6 @@ export function createSupabaseServerAuthGateway(
         },
         profiles,
         recentAuditLogs,
-        legacyFirestoreModulesPendingMigration: [...LEGACY_FIRESTORE_MODULES_PENDING_MIGRATION],
       };
     },
   };
@@ -867,6 +873,65 @@ export function createRequireSupabaseAuth(
 }
 
 /**
+ * Détecte toute tentative cliente de falsifier un rôle administrateur, des capacités
+ * ou l'identité de l'acteur via en-têtes HTTP, paramètres de requête ou corps JSON.
+ */
+export function detectForbiddenClientAdminOverride(req: Request): string | null {
+  const headers = req.headers ?? {};
+  const forbiddenHeaders = [
+    "x-pdi-admin-role",
+    "x-pdi-capabilities",
+    "x-pdi-actor-id",
+    "x-pdi-is-super-admin",
+    "x-supabase-admin-override",
+  ] as const;
+
+  for (const h of forbiddenHeaders) {
+    const val = headers[h];
+    if (val !== undefined && String(val).trim().length > 0) {
+      return `header:${h}`;
+    }
+  }
+
+  const query =
+    req.query && typeof req.query === "object" ? (req.query as Record<string, unknown>) : {};
+  const forbiddenQueryKeys = [
+    "isSuperAdmin",
+    "adminRole",
+    "grantedCapabilities",
+    "actorUserId",
+    "actor_user_id",
+  ] as const;
+  for (const qk of forbiddenQueryKeys) {
+    if (query[qk] !== undefined && String(query[qk]).trim().length > 0) {
+      return `query:${qk}`;
+    }
+  }
+
+  const body =
+    req.body && typeof req.body === "object" && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+  const forbiddenBodyKeys = [
+    "isSuperAdmin",
+    "adminRole",
+    "grantedCapabilities",
+    "capabilities",
+    "actorUserId",
+    "actor_user_id",
+    "actorEmail",
+    "actor_email",
+  ] as const;
+  for (const bk of forbiddenBodyKeys) {
+    if (body[bk] !== undefined && body[bk] !== null && String(body[bk]).trim().length > 0) {
+      return `body:${bk}`;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Middleware Express : autorise UNIQUEMENT un Super Admin Supabase vérifié côté serveur
  * (`public.profiles.role === 'super_admin'`, `status === 'active'`, `email_confirmed_at IS NOT NULL`).
  * Rejette toute tentative de fourniture de rôle administrateur par le client.
@@ -884,6 +949,14 @@ export function requireSupabaseSuperAdmin(
     });
   }
 
+  const overrideSource = detectForbiddenClientAdminOverride(req);
+  if (overrideSource) {
+    return res.status(403).json({
+      error: `Forbidden: Client-supplied administrative authority or actor override (${overrideSource}) is strictly prohibited.`,
+      code: "admin/forbidden-permission-bypass",
+    });
+  }
+
   if (
     session.isSuperAdmin !== true ||
     session.role !== "super_admin" ||
@@ -898,4 +971,41 @@ export function requireSupabaseSuperAdmin(
   }
 
   next();
+}
+
+/**
+ * Middleware Express (SA-01 Section 6) : applique côté serveur le contrôle d'accès
+ * par capacité administrative typée (`SupabaseAdminCapability`).
+ */
+export function requireSupabaseAdminCapability(capability: SupabaseAdminCapability) {
+  return (req: SupabaseAuthRequest, res: Response, next: NextFunction) => {
+    const session = req.supabaseSession;
+    if (!session) {
+      return res.status(401).json({
+        error: "Unauthorized: Verified Supabase session required.",
+        code: "auth/missing-token",
+      });
+    }
+
+    const overrideSource = detectForbiddenClientAdminOverride(req);
+    if (overrideSource) {
+      return res.status(403).json({
+        error: `Forbidden: Client-supplied administrative authority or actor override (${overrideSource}) is strictly prohibited.`,
+        code: "admin/forbidden-permission-bypass",
+      });
+    }
+
+    if (
+      !isValidSupabaseAdminCapability(capability) ||
+      !hasSupabaseAdminCapability(session, capability)
+    ) {
+      return res.status(403).json({
+        error: `Forbidden: Administrative capability '${capability}' is not granted for this session.`,
+        code: "admin/capability-denied",
+        requiredCapability: capability,
+      });
+    }
+
+    next();
+  };
 }

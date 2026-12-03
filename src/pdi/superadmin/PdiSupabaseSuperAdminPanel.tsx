@@ -8,21 +8,32 @@ import {
   FolderKanban,
   KeyRound,
   FileClock,
-  AlertTriangle,
   Lock,
   WifiOff,
   Loader2,
+  Clock,
+  CheckCircle2,
 } from "lucide-react";
 import {
   fetchSupabaseSuperAdminOverview,
   PdiSupabaseAuthError,
   type SupabaseAdminOverviewData,
 } from "../../lib/supabaseAuth";
+import {
+  ALL_SUPABASE_ADMIN_CAPABILITIES,
+  isValidSupabaseAdminCapability,
+  SUPABASE_ADMIN_CAPABILITY_CATALOG,
+  SUPABASE_SUPER_ADMIN_SECTIONS,
+  type SupabaseAdminCapability,
+  type SupabaseSuperAdminSectionDefinition,
+  type SupabaseSuperAdminSectionId,
+} from "./supabaseSuperAdminFoundation";
 
 export interface PdiSupabaseSuperAdminPanelProps {
   currentUserEmail?: string;
   onSwitchModule?: (mod: string) => void;
   fetchOverview?: () => Promise<SupabaseAdminOverviewData>;
+  initialSection?: SupabaseSuperAdminSectionId;
 }
 
 export type SupabaseSuperAdminPanelErrorKind =
@@ -50,17 +61,40 @@ export interface PdiSupabaseSuperAdminPanelViewProps {
   currentUserEmail?: string;
   onRefresh: () => void;
   onSwitchModule?: (mod: string) => void;
+  activeSection?: SupabaseSuperAdminSectionId;
+  onSelectSection?: (sectionId: SupabaseSuperAdminSectionId) => void;
 }
 
-function isValidOverviewPayload(data: unknown): data is SupabaseAdminOverviewData {
-  if (!data || typeof data !== "object") {
+const ALLOWED_OVERVIEW_KEYS: ReadonlySet<string> = new Set<string>([
+  "generatedAt",
+  "verifiedSuperAdmin",
+  "capabilities",
+  "counts",
+  "profiles",
+  "recentAuditLogs",
+]);
+
+export function isValidOverviewPayload(data: unknown): data is SupabaseAdminOverviewData {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
     return false;
   }
-  const candidate = data as Partial<SupabaseAdminOverviewData>;
+  const candidate = data as Partial<SupabaseAdminOverviewData> & Record<string, unknown>;
+  if (!Object.keys(candidate).every((key) => ALLOWED_OVERVIEW_KEYS.has(key))) {
+    return false;
+  }
+  if (
+    candidate.capabilities !== undefined &&
+    (!Array.isArray(candidate.capabilities) ||
+      !candidate.capabilities.every((cap) => isValidSupabaseAdminCapability(cap)))
+  ) {
+    return false;
+  }
   return Boolean(
     candidate.verifiedSuperAdmin &&
       typeof candidate.verifiedSuperAdmin.email === "string" &&
+      candidate.verifiedSuperAdmin.email.trim().length > 0 &&
       typeof candidate.verifiedSuperAdmin.userId === "string" &&
+      candidate.verifiedSuperAdmin.userId.trim().length > 0 &&
       candidate.counts &&
       typeof candidate.counts.profiles === "number" &&
       typeof candidate.counts.activeProfiles === "number" &&
@@ -69,9 +103,12 @@ function isValidOverviewPayload(data: unknown): data is SupabaseAdminOverviewDat
       typeof candidate.counts.licenseKeys === "number" &&
       typeof candidate.counts.auditLogs === "number" &&
       Array.isArray(candidate.profiles) &&
-      Array.isArray(candidate.recentAuditLogs) &&
-      Array.isArray(candidate.legacyFirestoreModulesPendingMigration)
+      Array.isArray(candidate.recentAuditLogs)
   );
+}
+
+export function validateOverviewPayload(data: unknown): SupabaseAdminOverviewData | null {
+  return isValidOverviewPayload(data) ? data : null;
 }
 
 /**
@@ -82,14 +119,14 @@ export function classifySuperAdminPanelError(err: unknown): SupabaseSuperAdminPa
     err instanceof PdiSupabaseAuthError
       ? err.status
       : typeof (err as { status?: unknown })?.status === "number"
-        ? ((err as { status: number }).status)
+        ? (err as { status: number }).status
         : null;
 
   const code =
     err instanceof PdiSupabaseAuthError
       ? err.code
       : typeof (err as { code?: unknown })?.code === "string"
-        ? ((err as { code: string }).code)
+        ? (err as { code: string }).code
         : null;
 
   const rawMessage =
@@ -195,13 +232,218 @@ function formatIsoDateFr(value?: string | null): string {
   return date.toLocaleString("fr-FR");
 }
 
+function resolveSectionDefinition(
+  sectionId: SupabaseSuperAdminSectionId | undefined
+): SupabaseSuperAdminSectionDefinition {
+  const found = SUPABASE_SUPER_ADMIN_SECTIONS.find((sec) => sec.id === sectionId);
+  return found ?? SUPABASE_SUPER_ADMIN_SECTIONS[0];
+}
+
+function renderProfilesSection(overview: SupabaseAdminOverviewData) {
+  return (
+    <section
+      data-testid="supabase-admin-profiles"
+      style={{
+        padding: 18,
+        borderRadius: 14,
+        background: "rgba(15, 23, 42, 0.9)",
+        border: "1px solid rgba(148, 163, 184, 0.2)",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          marginBottom: 12,
+        }}
+      >
+        <h2 style={{ margin: 0, fontSize: 14, fontWeight: 900, color: "#F8FAFC" }}>
+          Utilisateurs Supabase (public.profiles)
+        </h2>
+        <span
+          style={{
+            fontSize: 11,
+            fontWeight: 800,
+            color: "#38BDF8",
+            padding: "2px 8px",
+            borderRadius: 6,
+            background: "rgba(56, 189, 248, 0.12)",
+            border: "1px solid rgba(56, 189, 248, 0.3)",
+          }}
+        >
+          {overview.profiles.length} profil(s)
+        </span>
+      </div>
+      {overview.profiles.length === 0 ? (
+        <p
+          data-testid="supabase-admin-profiles-empty"
+          style={{ fontSize: 12, color: "#94A3B8", margin: 0 }}
+        >
+          Aucun profil trouvé.
+        </p>
+      ) : (
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+            <thead>
+              <tr
+                style={{
+                  textAlign: "left",
+                  color: "#94A3B8",
+                  borderBottom: "1px solid rgba(148,163,184,0.2)",
+                }}
+              >
+                <th style={{ padding: "8px 6px" }}>Email</th>
+                <th style={{ padding: "8px 6px" }}>Rôle</th>
+                <th style={{ padding: "8px 6px" }}>Statut</th>
+                <th style={{ padding: "8px 6px" }}>Offre</th>
+              </tr>
+            </thead>
+            <tbody>
+              {overview.profiles.map((p) => (
+                <tr
+                  key={p.id}
+                  style={{ borderBottom: "1px solid rgba(148,163,184,0.1)" }}
+                >
+                  <td style={{ padding: "8px 6px", color: "#F8FAFC", fontWeight: 700 }}>
+                    {p.email}
+                  </td>
+                  <td
+                    style={{
+                      padding: "8px 6px",
+                      color: p.role === "super_admin" ? "#34D399" : "#CBD5E1",
+                      fontWeight: 800,
+                    }}
+                  >
+                    {p.role}
+                  </td>
+                  <td
+                    style={{
+                      padding: "8px 6px",
+                      color: p.status === "active" ? "#86EFAC" : "#FCA5A5",
+                    }}
+                  >
+                    {p.status}
+                  </td>
+                  <td style={{ padding: "8px 6px", color: "#94A3B8" }}>
+                    {p.accountType}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function renderAuditLogsSection(overview: SupabaseAdminOverviewData) {
+  return (
+    <section
+      data-testid="supabase-admin-audit-logs"
+      style={{
+        padding: 18,
+        borderRadius: 14,
+        background: "rgba(15, 23, 42, 0.9)",
+        border: "1px solid rgba(148, 163, 184, 0.2)",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          marginBottom: 12,
+        }}
+      >
+        <h2 style={{ margin: 0, fontSize: 14, fontWeight: 900, color: "#F8FAFC" }}>
+          Journaux d&apos;audit récents (public.audit_logs)
+        </h2>
+        <span
+          style={{
+            fontSize: 11,
+            fontWeight: 800,
+            color: "#C084FC",
+            padding: "2px 8px",
+            borderRadius: 6,
+            background: "rgba(192, 132, 252, 0.12)",
+            border: "1px solid rgba(192, 132, 252, 0.3)",
+          }}
+        >
+          {overview.recentAuditLogs.length} entrée(s)
+        </span>
+      </div>
+      {overview.recentAuditLogs.length === 0 ? (
+        <p
+          data-testid="supabase-admin-audit-logs-empty"
+          style={{ fontSize: 12, color: "#94A3B8", margin: 0 }}
+        >
+          Aucun événement d&apos;audit enregistré.
+        </p>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {overview.recentAuditLogs.map((log) => (
+            <div
+              key={log.id}
+              style={{
+                padding: "10px 12px",
+                borderRadius: 10,
+                background: "rgba(2, 6, 23, 0.6)",
+                border: "1px solid rgba(148, 163, 184, 0.14)",
+                fontSize: 11.5,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                <strong style={{ color: "#E2E8F0" }}>{log.eventType}</strong>
+                <span
+                  style={{
+                    color:
+                      log.severity === "critical"
+                        ? "#FCA5A5"
+                        : log.severity === "warning"
+                          ? "#FDE68A"
+                          : "#7DD3FC",
+                    fontWeight: 800,
+                    textTransform: "uppercase",
+                    fontSize: 10,
+                  }}
+                >
+                  {log.severity}
+                </span>
+              </div>
+              <div style={{ color: "#64748B", marginTop: 4 }}>
+                {log.resourceType}
+                {log.resourceId ? ` (${log.resourceId})` : ""}
+                {log.createdAt ? ` · ${formatIsoDateFr(log.createdAt)}` : ""}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanelViewProps> = ({
   state,
   currentUserEmail,
   onRefresh,
   onSwitchModule,
+  activeSection = "overview",
+  onSelectSection,
 }) => {
   const { loading, overview, error } = state;
+  const currentSectionDef = resolveSectionDefinition(activeSection);
+  const grantedCapabilities: readonly SupabaseAdminCapability[] =
+    overview && Array.isArray(overview.capabilities)
+      ? overview.capabilities
+      : overview
+        ? ALL_SUPABASE_ADMIN_CAPABILITIES
+        : [];
+  const grantedCapabilitySet = new Set<SupabaseAdminCapability>(grantedCapabilities);
 
   return (
     <div
@@ -210,7 +452,7 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
         padding: "24px",
         color: "#E5EDF8",
         fontFamily: "Inter, ui-sans-serif, system-ui, sans-serif",
-        maxWidth: 1240,
+        maxWidth: 1280,
         margin: "0 auto",
       }}
     >
@@ -227,7 +469,7 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
           background:
             "linear-gradient(135deg, rgba(14, 165, 233, 0.14), rgba(15, 23, 42, 0.96))",
           border: "1px solid rgba(56, 189, 248, 0.35)",
-          marginBottom: 20,
+          marginBottom: 18,
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
@@ -275,6 +517,10 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
                   {overview.verifiedSuperAdmin.email}
                 </strong>{" "}
                 · ID : <code style={{ color: "#CBD5E1" }}>{overview.verifiedSuperAdmin.userId}</code>
+                {" "}
+                · Rôle : <strong style={{ color: "#34D399" }}>super_admin</strong>
+                {" "}
+                · Statut : <strong style={{ color: "#86EFAC" }}>active</strong>
                 {overview.verifiedSuperAdmin.emailConfirmedAt ? (
                   <span>
                     {" "}
@@ -431,268 +677,337 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
       {/* Données administratives réelles (uniquement après confirmation serveur sans erreur) */}
       {overview && !error ? (
         <div data-testid="supabase-admin-data">
-          {/* Compteurs réels PostgreSQL Supabase */}
-          <div
-            data-testid="supabase-admin-counts"
+          {/* Navigation complète des 14 sections fonctionnelles Super Admin (SA-01 Section 8) */}
+          <nav
+            data-testid="supabase-admin-navigation"
+            aria-label="Sections Super Administrateur"
             style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))",
-              gap: 14,
-              marginBottom: 20,
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 8,
+              padding: "12px 14px",
+              borderRadius: 14,
+              background: "rgba(15, 23, 42, 0.92)",
+              border: "1px solid rgba(148, 163, 184, 0.22)",
+              marginBottom: 18,
             }}
           >
-            {[
-              {
-                key: "profiles",
-                label: "Nombre de profils",
-                value: String(overview.counts.profiles),
-                sub: "Table public.profiles",
-                icon: <Users size={18} color="#38BDF8" />,
-              },
-              {
-                key: "activeProfiles",
-                label: "Profils actifs",
-                value: String(overview.counts.activeProfiles),
-                sub: "Statut active",
-                icon: <UserCheck size={18} color="#34D399" />,
-              },
-              {
-                key: "superAdmins",
-                label: "Super Admin",
-                value: String(overview.counts.superAdmins),
-                sub: "Rôle super_admin actif",
-                icon: <Shield size={18} color="#10B981" />,
-              },
-              {
-                key: "projects",
-                label: "Projets",
-                value: String(overview.counts.projects),
-                sub: "Table public.projects (RLS)",
-                icon: <FolderKanban size={18} color="#60A5FA" />,
-              },
-              {
-                key: "licenseKeys",
-                label: "Clés de licence",
-                value: String(overview.counts.licenseKeys),
-                sub: "Table public.license_keys",
-                icon: <KeyRound size={18} color="#FBBF24" />,
-              },
-              {
-                key: "auditLogs",
-                label: "Journaux d'audit",
-                value: String(overview.counts.auditLogs),
-                sub: "Table public.audit_logs",
-                icon: <FileClock size={18} color="#C084FC" />,
-              },
-            ].map((card) => (
+            {SUPABASE_SUPER_ADMIN_SECTIONS.map((sec) => {
+              const isSelected = sec.id === currentSectionDef.id;
+              const isOperational = sec.availability === "operational_sa01";
+              return (
+                <button
+                  key={sec.id}
+                  type="button"
+                  data-testid={`supabase-admin-nav-${sec.id}`}
+                  data-section-availability={sec.availability}
+                  aria-current={isSelected ? "page" : undefined}
+                  onClick={() => onSelectSection?.(sec.id)}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    padding: "7px 11px",
+                    borderRadius: 8,
+                    border: isSelected
+                      ? "1px solid rgba(56, 189, 248, 0.65)"
+                      : "1px solid rgba(148, 163, 184, 0.2)",
+                    background: isSelected
+                      ? "rgba(2, 132, 199, 0.25)"
+                      : "rgba(2, 6, 23, 0.55)",
+                    color: isSelected ? "#F8FAFC" : "#CBD5E1",
+                    fontSize: 11.5,
+                    fontWeight: isSelected ? 900 : 700,
+                    cursor: "pointer",
+                  }}
+                >
+                  <span>{sec.label}</span>
+                  <span
+                    style={{
+                      fontSize: 9.5,
+                      fontWeight: 800,
+                      padding: "1px 5px",
+                      borderRadius: 4,
+                      background: isOperational
+                        ? "rgba(16, 185, 129, 0.18)"
+                        : "rgba(148, 163, 184, 0.16)",
+                      color: isOperational ? "#34D399" : "#94A3B8",
+                    }}
+                  >
+                    {isOperational ? "SA-01" : "À développer"}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Capacités administratives vérifiées par le serveur (SA-01 Section 6) */}
+          <section
+            data-testid="supabase-admin-capabilities"
+            style={{
+              padding: "14px 16px",
+              borderRadius: 12,
+              background: "rgba(15, 23, 42, 0.88)",
+              border: "1px solid rgba(56, 189, 248, 0.25)",
+              marginBottom: 18,
+            }}
+          >
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                marginBottom: 10,
+              }}
+            >
+              <div style={{ fontSize: 12, fontWeight: 900, color: "#E2E8F0" }}>
+                Capacités administratives vérifiées côté serveur ({grantedCapabilities.length}/
+                {SUPABASE_ADMIN_CAPABILITY_CATALOG.length})
+              </div>
+              <div style={{ fontSize: 11, color: "#94A3B8" }}>
+                Synchronisation serveur : {formatIsoDateFr(overview.generatedAt)}
+              </div>
+            </div>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
+              {SUPABASE_ADMIN_CAPABILITY_CATALOG.map((cap) => {
+                const isGranted = grantedCapabilitySet.has(cap.id);
+                return (
+                  <div
+                    key={cap.id}
+                    data-testid={`supabase-admin-capability-${cap.id}`}
+                    data-capability-granted={isGranted ? "true" : "false"}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      padding: "4px 9px",
+                      borderRadius: 6,
+                      background: isGranted
+                        ? "rgba(16, 185, 129, 0.12)"
+                        : "rgba(148, 163, 184, 0.1)",
+                      border: isGranted
+                        ? "1px solid rgba(16, 185, 129, 0.35)"
+                        : "1px solid rgba(148, 163, 184, 0.2)",
+                      fontSize: 11,
+                      color: isGranted ? "#A7F3D0" : "#94A3B8",
+                    }}
+                  >
+                    <CheckCircle2 size={12} color={isGranted ? "#34D399" : "#64748B"} />
+                    <strong>{cap.label}</strong>
+                    <code style={{ fontSize: 10, color: "#7DD3FC" }}>({cap.id})</code>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Contenu selon la section active */}
+          {currentSectionDef.id === "overview" ? (
+            <>
+              {/* Compteurs réels PostgreSQL Supabase */}
               <div
-                key={card.key}
-                data-testid={`supabase-admin-count-${card.key}`}
+                data-testid="supabase-admin-counts"
                 style={{
-                  padding: "16px 18px",
-                  borderRadius: 14,
-                  background: "rgba(15, 23, 42, 0.9)",
-                  border: "1px solid rgba(148, 163, 184, 0.2)",
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))",
+                  gap: 14,
+                  marginBottom: 20,
+                }}
+              >
+                {[
+                  {
+                    key: "profiles",
+                    label: "Nombre de profils",
+                    value: String(overview.counts.profiles),
+                    sub: "Table public.profiles",
+                    icon: <Users size={18} color="#38BDF8" />,
+                  },
+                  {
+                    key: "activeProfiles",
+                    label: "Profils actifs",
+                    value: String(overview.counts.activeProfiles),
+                    sub: "Statut active",
+                    icon: <UserCheck size={18} color="#34D399" />,
+                  },
+                  {
+                    key: "superAdmins",
+                    label: "Super Admin",
+                    value: String(overview.counts.superAdmins),
+                    sub: "Rôle super_admin actif",
+                    icon: <Shield size={18} color="#10B981" />,
+                  },
+                  {
+                    key: "projects",
+                    label: "Projets",
+                    value: String(overview.counts.projects),
+                    sub: "Table public.projects (RLS)",
+                    icon: <FolderKanban size={18} color="#60A5FA" />,
+                  },
+                  {
+                    key: "licenseKeys",
+                    label: "Clés de licence",
+                    value: String(overview.counts.licenseKeys),
+                    sub: "Table public.license_keys",
+                    icon: <KeyRound size={18} color="#FBBF24" />,
+                  },
+                  {
+                    key: "auditLogs",
+                    label: "Journaux d'audit",
+                    value: String(overview.counts.auditLogs),
+                    sub: "Table public.audit_logs",
+                    icon: <FileClock size={18} color="#C084FC" />,
+                  },
+                ].map((card) => (
+                  <div
+                    key={card.key}
+                    data-testid={`supabase-admin-count-${card.key}`}
+                    style={{
+                      padding: "16px 18px",
+                      borderRadius: 14,
+                      background: "rgba(15, 23, 42, 0.9)",
+                      border: "1px solid rgba(148, 163, 184, 0.2)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        marginBottom: 8,
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 800,
+                          color: "#94A3B8",
+                          textTransform: "uppercase",
+                        }}
+                      >
+                        {card.label}
+                      </span>
+                      {card.icon}
+                    </div>
+                    <div style={{ fontSize: 26, fontWeight: 900, color: "#F8FAFC" }}>
+                      {card.value}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "#64748B", marginTop: 4 }}>
+                      {card.sub}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Tables réelles : public.profiles & public.audit_logs */}
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))",
+                  gap: 16,
+                }}
+              >
+                {renderProfilesSection(overview)}
+                {renderAuditLogsSection(overview)}
+              </div>
+            </>
+          ) : currentSectionDef.id === "users_accounts" ? (
+            <div data-testid="supabase-admin-section-users_accounts">
+              {renderProfilesSection(overview)}
+            </div>
+          ) : currentSectionDef.id === "audit_logs" ? (
+            <div data-testid="supabase-admin-section-audit_logs">
+              {renderAuditLogsSection(overview)}
+            </div>
+          ) : (
+            /* État explicite « À développer » pour les modules hors périmètre SA-01 (zéro donnée fictive, zéro bouton simulé) */
+            <section
+              data-testid="supabase-admin-section-pending"
+              data-section-id={currentSectionDef.id}
+              style={{
+                padding: "24px 22px",
+                borderRadius: 14,
+                background: "rgba(15, 23, 42, 0.92)",
+                border: "1px solid rgba(148, 163, 184, 0.28)",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: 10,
+                  marginBottom: 12,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <Clock size={18} color="#38BDF8" />
+                  <h2 style={{ margin: 0, fontSize: 16, fontWeight: 900, color: "#F8FAFC" }}>
+                    {currentSectionDef.label} — {currentSectionDef.titleFr}
+                  </h2>
+                </div>
+                <span
+                  data-testid="supabase-admin-pending-badge"
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 900,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.06em",
+                    padding: "4px 10px",
+                    borderRadius: 6,
+                    background: "rgba(56, 189, 248, 0.14)",
+                    border: "1px solid rgba(56, 189, 248, 0.35)",
+                    color: "#7DD3FC",
+                  }}
+                >
+                  À développer
+                </span>
+              </div>
+              <p style={{ fontSize: 13, color: "#CBD5E1", lineHeight: 1.6, margin: "0 0 12px" }}>
+                {currentSectionDef.description}
+              </p>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+                  gap: 10,
+                  fontSize: 12,
+                  color: "#94A3B8",
                 }}
               >
                 <div
                   style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    marginBottom: 8,
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    background: "rgba(2, 6, 23, 0.6)",
+                    border: "1px solid rgba(148, 163, 184, 0.15)",
                   }}
                 >
-                  <span
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 800,
-                      color: "#94A3B8",
-                      textTransform: "uppercase",
-                    }}
-                  >
-                    {card.label}
-                  </span>
-                  {card.icon}
+                  Capacité serveur requise :{" "}
+                  <code style={{ color: "#7DD3FC" }}>{currentSectionDef.requiredCapability}</code>
                 </div>
-                <div style={{ fontSize: 26, fontWeight: 900, color: "#F8FAFC" }}>
-                  {card.value}
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    background: "rgba(2, 6, 23, 0.6)",
+                    border: "1px solid rgba(148, 163, 184, 0.15)",
+                  }}
+                >
+                  Source cible :{" "}
+                  <strong style={{ color: "#E2E8F0" }}>{currentSectionDef.dataSourceLabel}</strong>
                 </div>
-                <div style={{ fontSize: 11.5, color: "#64748B", marginTop: 4 }}>{card.sub}</div>
               </div>
-            ))}
-          </div>
-
-          {/* Modules Firestore restant à migrer (données réelles retournées par l'API) */}
-          <section
-            data-testid="supabase-admin-legacy-modules"
-            style={{
-              padding: "14px 16px",
-              borderRadius: 12,
-              background: "rgba(245, 158, 11, 0.08)",
-              border: "1px solid rgba(245, 158, 11, 0.35)",
-              marginBottom: 20,
-              display: "flex",
-              alignItems: "flex-start",
-              gap: 12,
-            }}
-          >
-            <AlertTriangle size={18} color="#FBBF24" style={{ flexShrink: 0, marginTop: 2 }} />
-            <div style={{ fontSize: 12, color: "#FDE68A", lineHeight: 1.5, flex: 1 }}>
-              <div style={{ fontWeight: 900, marginBottom: 6 }}>
-                Modules Firestore restant à migrer (non interrogés avec un JWT Supabase) :
-              </div>
-              {overview.legacyFirestoreModulesPendingMigration.length === 0 ? (
-                <div>Aucun module Firestore en attente de migration.</div>
-              ) : (
-                <ul style={{ margin: 0, paddingLeft: 18 }}>
-                  {overview.legacyFirestoreModulesPendingMigration.map((mod) => (
-                    <li key={mod} style={{ marginBottom: 2 }}>
-                      {mod}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              <div style={{ fontSize: 11, color: "#FCD34D", marginTop: 6, opacity: 0.85 }}>
-                Dernière synchronisation serveur : {formatIsoDateFr(overview.generatedAt)}
-              </div>
-            </div>
-          </section>
-
-          {/* Tables réelles : public.profiles & public.audit_logs */}
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))",
-              gap: 16,
-            }}
-          >
-            <section
-              data-testid="supabase-admin-profiles"
-              style={{
-                padding: 18,
-                borderRadius: 14,
-                background: "rgba(15, 23, 42, 0.9)",
-                border: "1px solid rgba(148, 163, 184, 0.2)",
-              }}
-            >
-              <h2 style={{ margin: "0 0 12px", fontSize: 14, fontWeight: 900, color: "#F8FAFC" }}>
-                Utilisateurs Supabase (public.profiles)
-              </h2>
-              {overview.profiles.length === 0 ? (
-                <p style={{ fontSize: 12, color: "#94A3B8" }}>Aucun profil trouvé.</p>
-              ) : (
-                <div style={{ overflowX: "auto" }}>
-                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-                    <thead>
-                      <tr
-                        style={{
-                          textAlign: "left",
-                          color: "#94A3B8",
-                          borderBottom: "1px solid rgba(148,163,184,0.2)",
-                        }}
-                      >
-                        <th style={{ padding: "8px 6px" }}>Email</th>
-                        <th style={{ padding: "8px 6px" }}>Rôle</th>
-                        <th style={{ padding: "8px 6px" }}>Statut</th>
-                        <th style={{ padding: "8px 6px" }}>Offre</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {overview.profiles.map((p) => (
-                        <tr
-                          key={p.id}
-                          style={{ borderBottom: "1px solid rgba(148,163,184,0.1)" }}
-                        >
-                          <td style={{ padding: "8px 6px", color: "#F8FAFC", fontWeight: 700 }}>
-                            {p.email}
-                          </td>
-                          <td
-                            style={{
-                              padding: "8px 6px",
-                              color: p.role === "super_admin" ? "#34D399" : "#CBD5E1",
-                              fontWeight: 800,
-                            }}
-                          >
-                            {p.role}
-                          </td>
-                          <td
-                            style={{
-                              padding: "8px 6px",
-                              color: p.status === "active" ? "#86EFAC" : "#FCA5A5",
-                            }}
-                          >
-                            {p.status}
-                          </td>
-                          <td style={{ padding: "8px 6px", color: "#94A3B8" }}>
-                            {p.accountType}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
             </section>
-
-            <section
-              data-testid="supabase-admin-audit-logs"
-              style={{
-                padding: 18,
-                borderRadius: 14,
-                background: "rgba(15, 23, 42, 0.9)",
-                border: "1px solid rgba(148, 163, 184, 0.2)",
-              }}
-            >
-              <h2 style={{ margin: "0 0 12px", fontSize: 14, fontWeight: 900, color: "#F8FAFC" }}>
-                Journaux d&apos;audit récents (public.audit_logs)
-              </h2>
-              {overview.recentAuditLogs.length === 0 ? (
-                <p style={{ fontSize: 12, color: "#94A3B8" }}>
-                  Aucun événement d&apos;audit enregistré.
-                </p>
-              ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {overview.recentAuditLogs.map((log) => (
-                    <div
-                      key={log.id}
-                      style={{
-                        padding: "10px 12px",
-                        borderRadius: 10,
-                        background: "rgba(2, 6, 23, 0.6)",
-                        border: "1px solid rgba(148, 163, 184, 0.14)",
-                        fontSize: 11.5,
-                      }}
-                    >
-                      <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                        <strong style={{ color: "#E2E8F0" }}>{log.eventType}</strong>
-                        <span
-                          style={{
-                            color:
-                              log.severity === "critical"
-                                ? "#FCA5A5"
-                                : log.severity === "warning"
-                                  ? "#FDE68A"
-                                  : "#7DD3FC",
-                            fontWeight: 800,
-                            textTransform: "uppercase",
-                            fontSize: 10,
-                          }}
-                        >
-                          {log.severity}
-                        </span>
-                      </div>
-                      <div style={{ color: "#64748B", marginTop: 4 }}>
-                        {log.resourceType}
-                        {log.resourceId ? ` (${log.resourceId})` : ""}
-                        {log.createdAt ? ` · ${formatIsoDateFr(log.createdAt)}` : ""}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-          </div>
+          )}
         </div>
       ) : null}
     </div>
@@ -703,12 +1018,15 @@ export const PdiSupabaseSuperAdminPanel: React.FC<PdiSupabaseSuperAdminPanelProp
   currentUserEmail,
   onSwitchModule,
   fetchOverview = fetchSupabaseSuperAdminOverview,
+  initialSection = "overview",
 }) => {
   const [state, setState] = useState<SupabaseSuperAdminPanelState>({
     loading: true,
     overview: null,
     error: null,
   });
+  const [activeSection, setActiveSection] =
+    useState<SupabaseSuperAdminSectionId>(initialSection);
   const isMountedRef = useRef(true);
   const requestSeqRef = useRef(0);
 
@@ -744,6 +1062,8 @@ export const PdiSupabaseSuperAdminPanel: React.FC<PdiSupabaseSuperAdminPanelProp
       currentUserEmail={currentUserEmail}
       onRefresh={() => void loadOverview()}
       onSwitchModule={onSwitchModule}
+      activeSection={activeSection}
+      onSelectSection={setActiveSection}
     />
   );
 };

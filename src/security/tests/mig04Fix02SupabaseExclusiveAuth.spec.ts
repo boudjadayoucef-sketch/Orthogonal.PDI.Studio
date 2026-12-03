@@ -292,10 +292,6 @@ function createPGliteAuthGateway(db: PGlite): SupabaseServerAuthGateway {
           targetUserId: a.target_user_id,
           createdAt: a.created_at,
         })),
-        legacyFirestoreModulesPendingMigration: [
-          "payments_and_webhooks_ledger (Firestore pending_orders / payment_transactions)",
-          "country_restrictions (Firestore settings/country_restrictions)",
-        ],
       };
     },
   };

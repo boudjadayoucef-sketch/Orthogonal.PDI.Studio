@@ -265,7 +265,6 @@ function createPGliteSupabaseAuthGateway(
           targetUserId: a.target_user_id,
           createdAt: a.created_at instanceof Date ? a.created_at.toISOString() : a.created_at,
         })),
-        legacyFirestoreModulesPendingMigration: ["payments_and_webhooks_ledger"],
       };
     },
   };

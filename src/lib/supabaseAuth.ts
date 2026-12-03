@@ -16,6 +16,7 @@
  */
 
 import type { AuthChangeEvent, Session, SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseAdminCapability } from "../pdi/superadmin/supabaseSuperAdminFoundation";
 import type {
   PdiAccountType,
   PdiAuthDenialReason,
@@ -86,6 +87,7 @@ export interface SupabaseAdminOverviewData {
     email: string;
     emailConfirmedAt: string;
   };
+  capabilities?: SupabaseAdminCapability[];
   counts: {
     profiles: number;
     activeProfiles: number;
@@ -115,7 +117,6 @@ export interface SupabaseAdminOverviewData {
     targetUserId: string | null;
     createdAt: string | null;
   }>;
-  legacyFirestoreModulesPendingMigration: string[];
 }
 
 export class PdiSupabaseAuthError extends Error {

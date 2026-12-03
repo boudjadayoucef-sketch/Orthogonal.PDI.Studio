@@ -74,10 +74,6 @@ const SAMPLE_OVERVIEW: SupabaseAdminOverviewData = {
       createdAt: "2026-11-24T10:14:00.000Z",
     },
   ],
-  legacyFirestoreModulesPendingMigration: [
-    "payments_and_webhooks_ledger (Firestore pending_orders / payment_transactions)",
-    "country_restrictions (Firestore settings/country_restrictions)",
-  ],
 };
 
 function createFakeSupabaseClient(accessToken = "valid.supabase.jwt") {
@@ -180,10 +176,10 @@ describe("MIG-04-AUTH-01-FIX-01 — PdiSupabaseSuperAdminPanel", () => {
     expect(html).toContain("super_admin.overview.accessed");
     expect(html).toContain("admin_console");
 
-    // Modules Firestore restant à migrer
-    expect(html).toContain('data-testid="supabase-admin-legacy-modules"');
-    expect(html).toContain("payments_and_webhooks_ledger");
-    expect(html).toContain("country_restrictions");
+    // Navigation 14 sections & capacités vérifiées (zéro logique de migration Firebase)
+    expect(html).toContain('data-testid="supabase-admin-navigation"');
+    expect(html).toContain('data-testid="supabase-admin-capabilities"');
+    expect(html).not.toContain('data-testid="supabase-admin-legacy-modules"');
   });
 
   it("3. gère proprement une erreur réseau sans afficher aucune donnée administrative fictive", async () => {

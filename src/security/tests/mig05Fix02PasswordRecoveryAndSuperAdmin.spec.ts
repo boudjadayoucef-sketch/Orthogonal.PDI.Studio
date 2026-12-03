@@ -441,7 +441,6 @@ describe("MIG-05-FIX-02 — Récupération du mot de passe et accès SaaS Super 
           },
         ],
         recentAuditLogs: [],
-        legacyFirestoreModulesPendingMigration: [],
       })),
     };
 

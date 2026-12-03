@@ -35,7 +35,6 @@ import {
   PROTECTED_PRIMARY_SUPER_ADMIN_UUID,
 } from "../../server/supabaseRepositories";
 import {
-  LEGACY_FIRESTORE_MODULES_PENDING_MIGRATION,
   type SupabaseServerAuthGateway,
 } from "../../server/supabaseAuth";
 import { startServer } from "../../../server";
@@ -153,7 +152,6 @@ describe("MIG-06 — 1. Audit statique : Élimination complète de Firebase & Fi
     expect(googleAuthSrc).toContain("VITE_GOOGLE_CLIENT_ID");
     expect(googleAuthSrc).toContain("accounts.google.com");
     expect(googleAuthSrc).not.toContain("firebase");
-    expect(LEGACY_FIRESTORE_MODULES_PENDING_MIGRATION).toEqual([]);
   });
 
   it("buildSafeUserStoragePath confine strictement les chemins sous {userId}/ et bloque tout path traversal", () => {
@@ -573,7 +571,6 @@ describe("MIG-06 — 3. Serveur Express HTTP réel (100 % Supabase, Protection S
       },
       profiles: [],
       recentAuditLogs: [],
-      legacyFirestoreModulesPendingMigration: [...LEGACY_FIRESTORE_MODULES_PENDING_MIGRATION],
     }),
   };
 
@@ -756,7 +753,7 @@ describe("MIG-06 — 3. Serveur Express HTTP réel (100 % Supabase, Protection S
       });
       expect(overviewRes.status).toBe(200);
       const overviewJson = (await overviewRes.json()) as any;
-      expect(overviewJson.overview.legacyFirestoreModulesPendingMigration).toEqual([]);
+      expect("legacyFirestoreModulesPendingMigration" in overviewJson.overview).toBe(false);
 
       // 2. Protection absolue : impossible de rétrograder le Super Admin principal (403)
       const demotePrimaryRes = await fetch(`${base}/api/admin/set-user-role`, {

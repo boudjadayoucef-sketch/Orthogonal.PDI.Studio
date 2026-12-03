@@ -48,6 +48,7 @@ import {
 } from "./src/server/supabaseAdmin.js";
 import {
   createRequireSupabaseAuth,
+  requireSupabaseAdminCapability,
   requireSupabaseSuperAdmin,
   resolveSupabaseServerAuthGateway,
   verifySupabaseSessionFromBearerToken,
@@ -372,6 +373,7 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     sandboxGuard,
     supabaseAuthMiddleware,
     requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.dashboard.read"),
     async (req: SupabaseAuthRequest, res) => {
       res.setHeader("Cache-Control", "no-store");
       try {
@@ -616,6 +618,7 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     sandboxGuard,
     supabaseAuthMiddleware,
     requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.accounts.manage"),
     async (req: SupabaseAuthRequest, res) => {
       try {
         const session = req.supabaseSession;
@@ -1472,6 +1475,7 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     sandboxGuard,
     supabaseAuthMiddleware,
     requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.settings.manage"),
     async (req: SupabaseAuthRequest, res) => {
       res.setHeader("Cache-Control", "no-store");
       try {
