@@ -40,8 +40,9 @@ BEGIN
 
   IF to_regprocedure('public.is_admin_or_super_admin()') IS NULL
      OR to_regprocedure('public.is_super_admin()') IS NULL
-     OR to_regprocedure('public.is_service_role()') IS NULL THEN
-    RAISE EXCEPTION 'MIG-06 FIX-03 PRECHECK FAILED: required security helper functions (is_admin_or_super_admin / is_super_admin / is_service_role) are missing.'
+     OR to_regprocedure('auth.uid()') IS NULL
+     OR to_regprocedure('auth.role()') IS NULL THEN
+    RAISE EXCEPTION 'MIG-06 FIX-03 PRECHECK FAILED: required auth/security helper functions (is_admin_or_super_admin / is_super_admin / auth.uid / auth.role) are missing.'
       USING ERRCODE = '55000';
   END IF;
 
@@ -77,10 +78,15 @@ $$;
 --   `is_admin_or_super_admin()` ouvrirait un accès direct plus large à la table
 --   `public.profiles` et à ses 6 colonnes sensibles.
 --   La fonction `public.list_support_accessible_profiles()` :
---     1. Ne projette physiquement que les 16 colonnes non sensibles ;
---     2. Applique elle-même le filtre `p.id = auth.uid() OR
---        public.is_admin_or_super_admin() OR public.is_service_role()` ;
---     3. Est appelée par `public.support_profiles_view` configurée avec
+--     1. Demeure `SECURITY DEFINER` (`STABLE`, `SET search_path = pg_catalog, public, auth`)
+--        pour lire uniquement les 16 colonnes non sensibles de `public.profiles` ;
+--     2. N'utilise jamais `current_user` (qui vaut le propriétaire sous
+--        `SECURITY DEFINER`) ni `public.is_service_role()` ;
+--     3. Applique elle-même le filtre strict :
+--          `p.id = auth.uid()`
+--          `OR public.is_admin_or_super_admin()`
+--          `OR (auth.role() = 'service_role' AND COALESCE(NULLIF(btrim(current_setting('role', true)), ''), 'none') NOT IN ('authenticated', 'anon'))` ;
+--     4. Est appelée par `public.support_profiles_view` configurée avec
 --        `WITH (security_invoker = true, security_barrier = true)`.
 -- ----------------------------------------------------------------------------
 
@@ -128,7 +134,10 @@ AS $$
   FROM public.profiles AS p
   WHERE p.id = auth.uid()
      OR public.is_admin_or_super_admin()
-     OR public.is_service_role();
+     OR (
+       auth.role() = 'service_role'
+       AND COALESCE(NULLIF(btrim(current_setting('role', true)), ''), 'none') NOT IN ('authenticated', 'anon')
+     );
 $$;
 
 REVOKE ALL ON FUNCTION public.list_support_accessible_profiles() FROM PUBLIC, anon, authenticated;
@@ -161,7 +170,10 @@ SELECT
 FROM public.list_support_accessible_profiles() AS p
 WHERE p.id = auth.uid()
    OR public.is_admin_or_super_admin()
-   OR public.is_service_role();
+   OR (
+     auth.role() = 'service_role'
+     AND COALESCE(NULLIF(btrim(current_setting('role', true)), ''), 'none') NOT IN ('authenticated', 'anon')
+   );
 
 REVOKE ALL ON TABLE public.support_profiles_view FROM PUBLIC, anon, authenticated;
 GRANT SELECT ON TABLE public.support_profiles_view TO authenticated, service_role;
@@ -179,6 +191,8 @@ DECLARE
   v_fn_secdef boolean;
   v_fn_volatile "char";
   v_fn_config text[];
+  v_fn_def text;
+  v_view_def text;
   v_profiles_policies text[];
 BEGIN
   -- 4.1 Vérifier que support_profiles_view possède security_invoker=true ET security_barrier=true
@@ -305,14 +319,15 @@ BEGIN
   END IF;
 
   -- 4.5 Vérifier le durcissement de public.list_support_accessible_profiles()
+  --     et l'absence totale d'appel à is_service_role() ou current_user
   v_fn_oid := to_regprocedure('public.list_support_accessible_profiles()');
   IF v_fn_oid IS NULL THEN
     RAISE EXCEPTION 'MIG-06 FIX-03 VERIFICATION FAILED: function public.list_support_accessible_profiles() is missing.'
       USING ERRCODE = '55000';
   END IF;
 
-  SELECT p.prosecdef, p.provolatile, coalesce(p.proconfig, ARRAY[]::text[])
-    INTO v_fn_secdef, v_fn_volatile, v_fn_config
+  SELECT p.prosecdef, p.provolatile, coalesce(p.proconfig, ARRAY[]::text[]), pg_catalog.pg_get_functiondef(p.oid)
+    INTO v_fn_secdef, v_fn_volatile, v_fn_config, v_fn_def
   FROM pg_catalog.pg_proc p
   WHERE p.oid = v_fn_oid;
 
@@ -321,6 +336,22 @@ BEGIN
      OR NOT ('search_path=pg_catalog, public, auth' = ANY(v_fn_config)) THEN
     RAISE EXCEPTION 'MIG-06 FIX-03 VERIFICATION FAILED: public.list_support_accessible_profiles() invalid security attributes (secdef=%, volatile=%, config=%).',
       v_fn_secdef, v_fn_volatile, v_fn_config
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF lower(v_fn_def) ~ '\mis_service_role\M' OR lower(v_fn_def) ~ '\mcurrent_user\M' THEN
+    RAISE EXCEPTION 'MIG-06 FIX-03 VERIFICATION FAILED: public.list_support_accessible_profiles() references is_service_role() or current_user.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF lower(v_fn_def) !~ 'auth\.role\(\)\s*=\s*''service_role''' THEN
+    RAISE EXCEPTION 'MIG-06 FIX-03 VERIFICATION FAILED: public.list_support_accessible_profiles() lacks explicit auth.role() = ''service_role'' guard.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  v_view_def := pg_catalog.pg_get_viewdef('public.support_profiles_view'::regclass, true);
+  IF lower(v_view_def) ~ '\mis_service_role\M' OR lower(v_view_def) ~ '\mcurrent_user\M' THEN
+    RAISE EXCEPTION 'MIG-06 FIX-03 VERIFICATION FAILED: public.support_profiles_view references is_service_role() or current_user.'
       USING ERRCODE = '55000';
   END IF;
 
