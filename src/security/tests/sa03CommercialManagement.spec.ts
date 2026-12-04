@@ -1,0 +1,1511 @@
+/**
+ * ============================================================================
+ * ORTHOGONAL PD&I STUDIO — SA-03 (WORKFLOW 4.3)
+ * SUITE DE TESTS COMPLÈTE — GESTION COMMERCIALE SUPABASE :
+ *   A. Contrats métier, génération CSPRNG, UI React SSR (4 sections), i18n EN/FR & isolation navigateur
+ *   B. Intégration HTTP Express réelle sur les 9 endpoints SA-03 + webhooks/activation
+ *   C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-06 + SQL optionnel proposé)
+ * ============================================================================
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { PGlite } from "@electric-sql/pglite";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  isAllowedLicenseKeyStatusTransition,
+  isAllowedSubscriptionStatusTransition,
+  SA01_PROTECTED_SUPER_ADMIN_EMAIL,
+  SA01_PROTECTED_SUPER_ADMIN_UUID,
+  SA03_OPERATIONAL_SECTION_IDS,
+  SA03_PENDING_DEVELOPMENT_SECTION_IDS,
+} from "../../pdi/superadmin/supabaseSuperAdminFoundation";
+import {
+  SUPER_ADMIN_TRANSLATIONS_EN,
+  SUPER_ADMIN_TRANSLATIONS_FR,
+  tAdmin,
+} from "../../pdi/superadmin/i18n";
+import { PdiSupabaseSuperAdminPanelView } from "../../pdi/superadmin/PdiSupabaseSuperAdminPanel";
+import { Sa03PaymentsSection } from "../../pdi/superadmin/Sa03PaymentsSection";
+import { Sa03SubscriptionsSection } from "../../pdi/superadmin/Sa03SubscriptionsSection";
+import { Sa03LicenseKeysSection } from "../../pdi/superadmin/Sa03LicenseKeysSection";
+import { Sa03CommercialVisitsSection } from "../../pdi/superadmin/Sa03CommercialVisitsSection";
+import {
+  createSupabaseSuperAdminSa03Service,
+  generateCryptographicLicenseCode,
+  hashLicenseCodeSha256,
+  maskLicenseCodeForDisplay,
+} from "../../server/supabaseSuperAdminSa03Service";
+import type { SupabaseServerAuthGateway } from "../../server/supabaseAuth";
+import { MIG06_MIGRATION_FILES } from "../../db/supabaseSchema";
+import { startServer } from "../../../server";
+
+const ROOT = process.cwd();
+const TEST_SUPABASE_URL = "https://ffskadagffdiwsdaszxu.supabase.co";
+
+const SUPER_ADMIN_UUID = SA01_PROTECTED_SUPER_ADMIN_UUID;
+const SUPER_ADMIN_EMAIL = SA01_PROTECTED_SUPER_ADMIN_EMAIL;
+const CLIENT_UUID = "11111111-1111-4111-8111-111111111111";
+const CLIENT_TWO_UUID = "22222222-2222-4222-8222-222222222222";
+const ADMIN_STAFF_UUID = "33333333-3333-4333-8333-333333333333";
+const UNCONFIRMED_SA_UUID = "44444444-4444-4444-8444-444444444444";
+
+const PAY_COMPLETED_UUID = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1";
+const PAY_PENDING_UUID = "aaaaaaaa-2222-4222-8222-aaaaaaaaaaa2";
+const PAY_FAILED_UUID = "aaaaaaaa-3333-4333-8333-aaaaaaaaaaa3";
+
+const SUB_ACTIVE_UUID = "bbbbbbbb-1111-4111-8111-bbbbbbbbbbb1";
+const SUB_PENDING_FREE_UUID = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbb2";
+const SUB_PAST_PERIOD_UUID = "bbbbbbbb-3333-4333-8333-bbbbbbbbbbb3";
+const SUB_REVOKED_UUID = "bbbbbbbb-4444-4444-8444-bbbbbbbbbbb4";
+
+const LIC_GENERATED_UUID = "cccccccc-1111-4111-8111-ccccccccccc1";
+const LIC_ACTIVE_UUID = "cccccccc-2222-4222-8222-ccccccccccc2";
+
+function b64url(input: string): string {
+  return Buffer.from(input, "utf8")
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+function makeSupabaseJwt(
+  userId: string,
+  email: string,
+  extraClaims: Record<string, unknown> = {}
+): string {
+  const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const payload = b64url(
+    JSON.stringify({
+      iss: `${TEST_SUPABASE_URL}/auth/v1`,
+      sub: userId,
+      email,
+      aud: "authenticated",
+      role: "authenticated",
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      ...extraClaims,
+    })
+  );
+  return `${header}.${payload}.sa03_test_sig`;
+}
+
+function createInMemorySupabaseSa03Client(seed: {
+  profiles: Array<Record<string, any>>;
+  payments: Array<Record<string, any>>;
+  payment_webhook_events: Array<Record<string, any>>;
+  subscriptions: Array<Record<string, any>>;
+  license_keys: Array<Record<string, any>>;
+  commercial_visits: Array<Record<string, any>>;
+  audit_logs?: Array<Record<string, any>>;
+  failAuditInsert?: boolean;
+}) {
+  const db: Record<string, Array<Record<string, any>>> = {
+    profiles: seed.profiles.map((r) => ({ ...r })),
+    payments: seed.payments.map((r) => ({ ...r })),
+    payment_webhook_events: seed.payment_webhook_events.map((r) => ({ ...r })),
+    subscriptions: seed.subscriptions.map((r) => ({ ...r })),
+    license_keys: seed.license_keys.map((r) => ({ ...r })),
+    commercial_visits: seed.commercial_visits.map((r) => ({ ...r })),
+    audit_logs: (seed.audit_logs ?? []).map((r) => ({ ...r })),
+  };
+
+  let failAuditFlag = Boolean(seed.failAuditInsert);
+
+  function makeQueryBuilder(table: string) {
+    let filters: Array<(row: Record<string, any>) => boolean> = [];
+    let orderCol: string | null = null;
+    let orderAsc = true;
+    let rangeFrom: number | null = null;
+    let rangeTo: number | null = null;
+    let limitCount: number | null = null;
+    let wantCount = false;
+    let pendingUpdate: Record<string, any> | null = null;
+    let pendingDelete = false;
+    let wantSingle = false;
+    let selectedCols: string | null = null;
+
+    const projectRow = (row: Record<string, any>) => {
+      if (!selectedCols || selectedCols === "*") return { ...row };
+      const cols = selectedCols
+        .split(",")
+        .map((c) => c.trim())
+        .filter(Boolean);
+      const out: Record<string, any> = {};
+      for (const col of cols) {
+        if (col in row) out[col] = row[col];
+      }
+      return out;
+    };
+
+    const execute = async () => {
+      const rows = db[table] ?? [];
+
+      if (pendingDelete) {
+        const remaining: Array<Record<string, any>> = [];
+        const deleted: Array<Record<string, any>> = [];
+        for (const r of rows) {
+          if (filters.every((fn) => fn(r))) deleted.push({ ...r });
+          else remaining.push(r);
+        }
+        db[table] = remaining;
+        return { data: deleted, error: null, count: deleted.length };
+      }
+
+      if (pendingUpdate) {
+        const matched = rows.filter((r) => filters.every((fn) => fn(r)));
+        for (const m of matched) {
+          Object.assign(m, pendingUpdate);
+        }
+        const cloned = matched.map(projectRow);
+        if (wantSingle) return { data: cloned[0] ?? null, error: null };
+        return { data: cloned, error: null, count: cloned.length };
+      }
+
+      let result = rows.filter((r) => filters.every((fn) => fn(r)));
+      const totalCount = result.length;
+
+      if (orderCol) {
+        const col = orderCol;
+        result = [...result].sort((a, b) => {
+          const av = a[col] ?? "";
+          const bv = b[col] ?? "";
+          if (av < bv) return orderAsc ? -1 : 1;
+          if (av > bv) return orderAsc ? 1 : -1;
+          return 0;
+        });
+      }
+
+      if (rangeFrom !== null && rangeTo !== null) {
+        result = result.slice(rangeFrom, rangeTo + 1);
+      } else if (limitCount !== null) {
+        result = result.slice(0, limitCount);
+      }
+
+      const cloned = result.map(projectRow);
+      if (wantSingle) return { data: cloned[0] ?? null, error: null };
+      return {
+        data: cloned,
+        error: null,
+        ...(wantCount ? { count: totalCount } : {}),
+      };
+    };
+
+    const builder: any = {
+      select(cols?: string, opts?: { count?: string }) {
+        if (typeof cols === "string") selectedCols = cols;
+        if (opts?.count === "exact") wantCount = true;
+        return builder;
+      },
+      eq(col: string, val: unknown) {
+        filters.push((row) => row[col] === val);
+        return builder;
+      },
+      in(col: string, vals: readonly unknown[]) {
+        const set = new Set(vals);
+        filters.push((row) => set.has(row[col]));
+        return builder;
+      },
+      gte(col: string, val: string) {
+        filters.push((row) => String(row[col] ?? "") >= val);
+        return builder;
+      },
+      lte(col: string, val: string) {
+        filters.push((row) => String(row[col] ?? "") <= val);
+        return builder;
+      },
+      or(expr: string) {
+        const parts = expr.split(",");
+        filters.push((row) =>
+          parts.some((p) => {
+            const match = /^([a-zA-Z0-9_]+)\.ilike\.%(.*)%$/.exec(p.trim());
+            if (!match) return false;
+            const [, col, needle] = match;
+            return String(row[col] ?? "")
+              .toLowerCase()
+              .includes(needle.toLowerCase());
+          })
+        );
+        return builder;
+      },
+      order(col: string, opts?: { ascending?: boolean }) {
+        orderCol = col;
+        orderAsc = opts?.ascending !== false;
+        return builder;
+      },
+      range(from: number, to: number) {
+        rangeFrom = from;
+        rangeTo = to;
+        return builder;
+      },
+      limit(count: number) {
+        limitCount = count;
+        return builder;
+      },
+      update(patch: Record<string, any>) {
+        pendingUpdate = { ...patch };
+        return builder;
+      },
+      delete() {
+        pendingDelete = true;
+        return builder;
+      },
+      insert(row: Record<string, any>) {
+        if (table === "audit_logs" && failAuditFlag) {
+          return {
+            select: () => ({
+              single: async () => ({
+                data: null,
+                error: { message: "simulated audit_logs failure" },
+              }),
+            }),
+            then: (onFulfilled: any, onRejected: any) =>
+              Promise.resolve({
+                data: null,
+                error: { message: "simulated audit_logs failure" },
+              }).then(onFulfilled, onRejected),
+          };
+        }
+        const record = {
+          id: row.id ?? crypto.randomUUID(),
+          created_at: row.created_at ?? new Date().toISOString(),
+          ...row,
+        };
+        db[table].push(record);
+        return {
+          select: (cols?: string) => {
+            selectedCols = cols ?? null;
+            return {
+              single: async () => ({ data: projectRow(record), error: null }),
+            };
+          },
+          then: (onFulfilled: any, onRejected: any) =>
+            Promise.resolve({ data: projectRow(record), error: null }).then(
+              onFulfilled,
+              onRejected
+            ),
+        };
+      },
+      maybeSingle() {
+        wantSingle = true;
+        return execute();
+      },
+      single() {
+        wantSingle = true;
+        return execute();
+      },
+      then(onFulfilled: any, onRejected: any) {
+        return execute().then(onFulfilled, onRejected);
+      },
+    };
+    return builder;
+  }
+
+  return {
+    db,
+    setFailAuditInsert(flag: boolean) {
+      failAuditFlag = flag;
+    },
+    from(table: string) {
+      return makeQueryBuilder(table);
+    },
+  };
+}
+
+// ============================================================================
+// SECTION A — TESTS UNITAIRES, UI REACT SSR, I18N EN/FR & ISOLATION NAVIGATEUR
+// ============================================================================
+
+describe("SA-03 — A. Contrats commerciaux, CSPRNG, UI React SSR (4 sections) & i18n EN/FR", () => {
+  it("A1. valide les 9 sections opérationnelles (dont 4 SA-03), les transitions métier et la génération CSPRNG de clés", () => {
+    expect(SA03_OPERATIONAL_SECTION_IDS).toEqual([
+      "overview",
+      "users_accounts",
+      "login_journal",
+      "payments",
+      "subscriptions",
+      "license_keys",
+      "commercial_visits",
+      "subscriber_usage",
+      "audit_logs",
+    ]);
+    expect(SA03_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
+      "country_restrictions",
+      "feedback",
+      "sanity_cms",
+      "clarity",
+      "settings",
+    ]);
+
+    // Machine à états abonnements
+    expect(isAllowedSubscriptionStatusTransition("pending_activation", "active")).toBe(true);
+    expect(isAllowedSubscriptionStatusTransition("active", "suspended")).toBe(true);
+    expect(isAllowedSubscriptionStatusTransition("suspended", "active")).toBe(true);
+    expect(isAllowedSubscriptionStatusTransition("expired", "active")).toBe(false);
+    expect(isAllowedSubscriptionStatusTransition("revoked", "active")).toBe(false);
+    expect(isAllowedSubscriptionStatusTransition("revoked", "suspended")).toBe(false);
+
+    // Machine à états clés de licence
+    expect(isAllowedLicenseKeyStatusTransition("generated", "revoked")).toBe(true);
+    expect(isAllowedLicenseKeyStatusTransition("active", "expired")).toBe(true);
+    expect(isAllowedLicenseKeyStatusTransition("revoked", "active")).toBe(false);
+    expect(isAllowedLicenseKeyStatusTransition("expired", "active")).toBe(false);
+
+    // CSPRNG + hash + masquage
+    const generated = new Set<string>();
+    for (let i = 0; i < 30; i++) {
+      const code = generateCryptographicLicenseCode("pro");
+      expect(code).toMatch(/^PDI-PRO-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/);
+      generated.add(code);
+      const masked = maskLicenseCodeForDisplay(code);
+      expect(masked).toContain("****");
+      expect(masked).not.toBe(code);
+      expect(hashLicenseCodeSha256(code)).toHaveLength(64);
+    }
+    expect(generated.size).toBe(30);
+  });
+
+  it("A2. vérifie la parité EN/FR de toutes les clés SA-03 et le rendu UI SSR des états vide, chargement, erreur et données réelles", () => {
+    const enKeys = Object.keys(SUPER_ADMIN_TRANSLATIONS_EN) as Array<
+      keyof typeof SUPER_ADMIN_TRANSLATIONS_EN
+    >;
+    for (const k of enKeys) {
+      expect(typeof SUPER_ADMIN_TRANSLATIONS_FR[k]).toBe("string");
+      expect(SUPER_ADMIN_TRANSLATIONS_FR[k].trim().length).toBeGreaterThan(0);
+    }
+
+    expect(tAdmin("en", "section.sa03Badge")).toBe("SA-03");
+    expect(tAdmin("fr", "payments.title")).toContain("Transactions");
+
+    // États vides explicites sans faux KPIs
+    const emptyPaymentsHtml = renderToStaticMarkup(
+      React.createElement(Sa03PaymentsSection, {
+        locale: "en",
+        initialData: {
+          hasData: false,
+          items: [],
+          total: 0,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+          aggregations: null,
+          capabilities: {
+            refundSupported: false,
+            manualConfirmSupported: false,
+            slickPayWebhookActive: false,
+          },
+        },
+      })
+    );
+    expect(emptyPaymentsHtml).toContain('data-testid="sa03-payments-empty"');
+    expect(emptyPaymentsHtml).toContain('data-testid="sa03-payments-unavailable-notice"');
+    expect(emptyPaymentsHtml).not.toContain('data-testid="sa03-payments-kpis"');
+
+    const emptySubsHtml = renderToStaticMarkup(
+      React.createElement(Sa03SubscriptionsSection, {
+        locale: "fr",
+        initialData: {
+          hasData: false,
+          items: [],
+          total: 0,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+        },
+      })
+    );
+    expect(emptySubsHtml).toContain('data-testid="sa03-subscriptions-empty"');
+
+    const emptyLicensesHtml = renderToStaticMarkup(
+      React.createElement(Sa03LicenseKeysSection, {
+        locale: "en",
+        initialData: {
+          hasData: false,
+          items: [],
+          total: 0,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+        },
+      })
+    );
+    expect(emptyLicensesHtml).toContain('data-testid="sa03-licenses-empty"');
+
+    const emptyVisitsHtml = renderToStaticMarkup(
+      React.createElement(Sa03CommercialVisitsSection, {
+        locale: "en",
+        initialData: {
+          hasData: false,
+          items: [],
+          total: 0,
+          page: 1,
+          pageSize: 20,
+          totalPages: 1,
+          aggregations: null,
+        },
+      })
+    );
+    expect(emptyVisitsHtml).toContain('data-testid="sa03-visits-empty"');
+    expect(emptyVisitsHtml).not.toContain('data-testid="sa03-visits-kpis"');
+
+    // États loading et erreur explicite
+    const loadingVisitsHtml = renderToStaticMarkup(
+      React.createElement(Sa03CommercialVisitsSection, {
+        locale: "en",
+        initialLoading: true,
+      })
+    );
+    expect(loadingVisitsHtml).toContain('data-testid="sa03-visits-loading"');
+
+    const errorPaymentsHtml = renderToStaticMarkup(
+      React.createElement(Sa03PaymentsSection, {
+        locale: "fr",
+        initialError: "Forbidden (403)",
+      })
+    );
+    expect(errorPaymentsHtml).toContain('data-testid="sa03-payments-error"');
+    expect(errorPaymentsHtml).toContain("Forbidden (403)");
+
+    // Navigation panel affiche le badge operational_sa03 sur les 4 modules commerciaux
+    const panelHtml = renderToStaticMarkup(
+      React.createElement(PdiSupabaseSuperAdminPanelView, {
+        state: {
+          loading: false,
+          overview: {
+            generatedAt: "2026-12-04T10:00:00.000Z",
+            verifiedSuperAdmin: {
+              userId: SUPER_ADMIN_UUID,
+              email: SUPER_ADMIN_EMAIL,
+              emailConfirmedAt: "2026-11-20T08:00:00.000Z",
+            },
+            capabilities: ["admin.dashboard.read", "admin.commercial.manage"],
+            counts: {
+              profiles: 1,
+              activeProfiles: 1,
+              superAdmins: 1,
+              projects: 0,
+              licenseKeys: 0,
+              auditLogs: 0,
+            },
+            profiles: [],
+            recentAuditLogs: [],
+          },
+          error: null,
+        },
+        activeSection: "overview",
+        locale: "en",
+        onRefresh: () => {},
+      })
+    );
+    expect(panelHtml).toContain('data-section-availability="operational_sa03"');
+    expect(panelHtml).toContain("SA-03");
+  });
+
+  it("A3. garantit l'isolation stricte navigateur des modules SA-03 (zéro supabaseAdmin, zéro import serveur, zéro localStorage)", () => {
+    const frontendFiles = [
+      path.join(ROOT, "src/lib/supabaseSuperAdminSa03Api.ts"),
+      path.join(ROOT, "src/pdi/superadmin/Sa03PaymentsSection.tsx"),
+      path.join(ROOT, "src/pdi/superadmin/Sa03SubscriptionsSection.tsx"),
+      path.join(ROOT, "src/pdi/superadmin/Sa03LicenseKeysSection.tsx"),
+      path.join(ROOT, "src/pdi/superadmin/Sa03CommercialVisitsSection.tsx"),
+    ];
+
+    const secretPrefix = ["sb", "_secret_"].join("");
+    const adminTokenRef = ["supabase", "Admin"].join("");
+
+    for (const filePath of frontendFiles) {
+      const content = fs.readFileSync(filePath, "utf8");
+      expect(content).not.toContain(adminTokenRef);
+      expect(content).not.toContain("src/server");
+      expect(content).not.toContain("localStorage");
+      expect(content).not.toContain("SUPABASE_SECRET_KEY");
+      expect(content).not.toContain("service_role");
+      expect(content).not.toContain(secretPrefix);
+    }
+  });
+});
+
+// ============================================================================
+// SECTION B — TESTS D'INTÉGRATION HTTP EXPRESS RÉELS (9 ENDPOINTS SA-03)
+// ============================================================================
+
+describe("SA-03 — B. Intégration HTTP Express : Autorisation, Paiements, Abonnements, Licences & Visites", () => {
+  let baseUrl = "";
+  let closeServer: (() => Promise<void>) | null = null;
+  let mockClient: ReturnType<typeof createInMemorySupabaseSa03Client>;
+
+  const superAdminToken = makeSupabaseJwt(SUPER_ADMIN_UUID, SUPER_ADMIN_EMAIL);
+  const clientToken = makeSupabaseJwt(CLIENT_UUID, "client1@orthogonal.dz", {
+    user_metadata: { role: "super_admin" },
+    app_metadata: { role: "super_admin" },
+  });
+  const adminStaffToken = makeSupabaseJwt(ADMIN_STAFF_UUID, "staff@orthogonal.dz");
+  const unconfirmedSaToken = makeSupabaseJwt(
+    UNCONFIRMED_SA_UUID,
+    "unconfirmed-sa@orthogonal.dz"
+  );
+
+  const syntheticLeakToken = [
+    "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+    "eyJzdWIiOiJ0ZXN0In0",
+    "secretSig",
+  ].join(".");
+
+  beforeAll(async () => {
+    const now = Date.now();
+    const pastIso = new Date(now - 5 * 86_400_000).toISOString();
+    const futureIso = new Date(now + 20 * 86_400_000).toISOString();
+    const veryFutureIso = new Date(now + 365 * 86_400_000).toISOString();
+
+    mockClient = createInMemorySupabaseSa03Client({
+      profiles: [
+        {
+          id: SUPER_ADMIN_UUID,
+          email: SUPER_ADMIN_EMAIL,
+          name: "Primary Super Admin",
+          role: "super_admin",
+          status: "active",
+          account_type: "enterprise",
+          subscription_plan: "lifetime",
+          created_at: pastIso,
+        },
+        {
+          id: CLIENT_UUID,
+          email: "client1@orthogonal.dz",
+          name: "Client One",
+          company: "Sonatrach Piping",
+          role: "client",
+          status: "active",
+          account_type: "pro",
+          subscription_plan: "yearly",
+          created_at: pastIso,
+        },
+        {
+          id: CLIENT_TWO_UUID,
+          email: "client2@orthogonal.dz",
+          name: "Client Two",
+          company: "EPC Engineering",
+          role: "client",
+          status: "active",
+          account_type: "basic",
+          subscription_plan: "monthly",
+          created_at: pastIso,
+        },
+        {
+          id: ADMIN_STAFF_UUID,
+          email: "staff@orthogonal.dz",
+          name: "Staff Admin",
+          role: "admin",
+          status: "active",
+          account_type: "team",
+          subscription_plan: "monthly",
+          created_at: pastIso,
+        },
+      ],
+      payments: [
+        {
+          id: PAY_COMPLETED_UUID,
+          order_id: "ORD_PADDLE_1001",
+          user_id: CLIENT_UUID,
+          subscription_id: SUB_ACTIVE_UUID,
+          legacy_firebase_uid: "fb_legacy_secret_uid_001",
+          user_email: "client1@orthogonal.dz",
+          user_name: "Client One",
+          company: "Sonatrach Piping",
+          country: "Algeria",
+          country_code: "DZ",
+          city: "Algiers",
+          plan: "pro",
+          billing_cycle: "yearly",
+          amount: "499.00",
+          currency: "EUR",
+          provider: "paddle",
+          status: "completed",
+          association_status: "associated",
+          provider_transaction_id: "txn_paddle_001",
+          last_event_id: "evt_paddle_001",
+          last_event_type: "transaction.completed",
+          associated_at: pastIso,
+          provider_metadata: {
+            checkoutId: "chk_123",
+            clientToken: "must_be_redacted_secret",
+          },
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+        {
+          id: PAY_PENDING_UUID,
+          order_id: "ORD_SLICKPAY_2001",
+          user_id: CLIENT_TWO_UUID,
+          subscription_id: SUB_PENDING_FREE_UUID,
+          user_email: "client2@orthogonal.dz",
+          user_name: "Client Two",
+          plan: "basic",
+          billing_cycle: "monthly",
+          amount: "9500.00",
+          currency: "DZD",
+          provider: "slickpay_baridimob",
+          status: "pending",
+          association_status: "unassociated",
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+        {
+          id: PAY_FAILED_UUID,
+          order_id: "ORD_PADDLE_1002",
+          user_id: CLIENT_TWO_UUID,
+          subscription_id: SUB_PAST_PERIOD_UUID,
+          user_email: "client2@orthogonal.dz",
+          user_name: "Client Two",
+          plan: "basic",
+          billing_cycle: "monthly",
+          amount: "49.00",
+          currency: "USD",
+          provider: "paddle",
+          status: "failed",
+          association_status: "associated",
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+      ],
+      payment_webhook_events: [
+        {
+          document_id: "paddle__evt_paddle_001",
+          provider: "paddle",
+          event_id: "evt_paddle_001",
+          event_type: "transaction.completed",
+          status: "completed",
+          attempt_count: 1,
+          lease_token: "TOP_SECRET_LEASE_TOKEN_DO_NOT_EXPOSE",
+          lease_expires_at: futureIso,
+          completed_at: pastIso,
+          last_error_code: null,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+      ],
+      subscriptions: [
+        {
+          id: SUB_ACTIVE_UUID,
+          user_id: CLIENT_UUID,
+          plan: "pro",
+          billing_cycle: "yearly",
+          status: "active",
+          provider: "paddle",
+          provider_subscription_id: "sub_paddle_001",
+          license_key_id: null,
+          current_period_start: pastIso,
+          current_period_end: futureIso,
+          canceled_at: null,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+        {
+          id: SUB_PENDING_FREE_UUID,
+          user_id: CLIENT_TWO_UUID,
+          plan: "basic",
+          billing_cycle: "monthly",
+          status: "pending_activation",
+          provider: "slickpay_baridimob",
+          provider_subscription_id: null,
+          license_key_id: null,
+          current_period_start: pastIso,
+          current_period_end: futureIso,
+          canceled_at: null,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+        {
+          id: SUB_PAST_PERIOD_UUID,
+          user_id: CLIENT_TWO_UUID,
+          plan: "basic",
+          billing_cycle: "monthly",
+          status: "past_due",
+          provider: "paddle",
+          provider_subscription_id: "sub_paddle_002",
+          license_key_id: null,
+          current_period_start: new Date(now - 35 * 86_400_000).toISOString(),
+          current_period_end: pastIso,
+          canceled_at: null,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+        {
+          id: SUB_REVOKED_UUID,
+          user_id: CLIENT_TWO_UUID,
+          plan: "basic",
+          billing_cycle: "monthly",
+          status: "revoked",
+          provider: "manual_admin",
+          provider_subscription_id: null,
+          license_key_id: null,
+          current_period_start: pastIso,
+          current_period_end: futureIso,
+          canceled_at: pastIso,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+      ],
+      license_keys: [
+        {
+          id: LIC_GENERATED_UUID,
+          code: "PDI-PRO-AABB-CCDD-EEFF-1122",
+          type: "PRO_YEAR",
+          plan: "pro",
+          status: "generated",
+          assigned_to_email: null,
+          assigned_user_id: null,
+          activated_by_email: null,
+          activated_by_user_id: null,
+          activated_at: null,
+          expires_at: veryFutureIso,
+          max_users: 1,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+        {
+          id: LIC_ACTIVE_UUID,
+          code: "PDI-TEAM-9988-7766-5544-3322",
+          type: "TEAM_YEAR",
+          plan: "team",
+          status: "active",
+          assigned_to_email: "client1@orthogonal.dz",
+          assigned_user_id: CLIENT_UUID,
+          activated_by_email: "client1@orthogonal.dz",
+          activated_by_user_id: CLIENT_UUID,
+          activated_at: pastIso,
+          expires_at: veryFutureIso,
+          max_users: 5,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+      ],
+      commercial_visits: [
+        {
+          id: "dddddddd-1111-4111-8111-ddddddddddd1",
+          visitor_user_id: CLIENT_UUID,
+          visitor_email: "client1@orthogonal.dz",
+          country: "Algeria",
+          country_code: "DZ",
+          city: "Oran",
+          source: "linkedin",
+          page_path: "/pricing",
+          user_agent: `Mozilla/5.0 ${syntheticLeakToken}`,
+          created_at: pastIso,
+        },
+        {
+          id: "dddddddd-2222-4222-8222-ddddddddddd2",
+          visitor_user_id: null,
+          visitor_email: "prospect@epc.eu",
+          country: "France",
+          country_code: "FR",
+          city: "Lyon",
+          source: "direct",
+          page_path: "/enterprise",
+          user_agent: "Chrome/130.0",
+          created_at: new Date(now - 2 * 86_400_000).toISOString(),
+        },
+      ],
+    });
+
+    const gateway: SupabaseServerAuthGateway = {
+      async verifyAccessTokenAndGetUser(token: string) {
+        if (token === superAdminToken) {
+          return {
+            id: SUPER_ADMIN_UUID,
+            email: SUPER_ADMIN_EMAIL,
+            email_confirmed_at: "2026-11-20T08:00:00.000Z",
+          };
+        }
+        if (token === clientToken) {
+          return {
+            id: CLIENT_UUID,
+            email: "client1@orthogonal.dz",
+            email_confirmed_at: "2026-11-20T08:00:00.000Z",
+          };
+        }
+        if (token === adminStaffToken) {
+          return {
+            id: ADMIN_STAFF_UUID,
+            email: "staff@orthogonal.dz",
+            email_confirmed_at: "2026-11-20T08:00:00.000Z",
+          };
+        }
+        if (token === unconfirmedSaToken) {
+          return {
+            id: UNCONFIRMED_SA_UUID,
+            email: "unconfirmed-sa@orthogonal.dz",
+            email_confirmed_at: null,
+          };
+        }
+        return null;
+      },
+      async findProfileByUserId(userId: string) {
+        const found = mockClient.db.profiles.find((p) => p.id === userId);
+        if (found) return found as any;
+        if (userId === UNCONFIRMED_SA_UUID) {
+          return {
+            id: UNCONFIRMED_SA_UUID,
+            email: "unconfirmed-sa@orthogonal.dz",
+            name: "Unconfirmed SA",
+            role: "super_admin",
+            status: "active",
+            account_type: "enterprise",
+            subscription_plan: "monthly",
+          };
+        }
+        return null;
+      },
+    };
+
+    const sa03Service = createSupabaseSuperAdminSa03Service(mockClient as any);
+    const started = await startServer({
+      host: "127.0.0.1",
+      port: 0,
+      attachFrontend: false,
+      env: {
+        NODE_ENV: "test",
+        SUPABASE_URL: TEST_SUPABASE_URL,
+      },
+      dependencies: {
+        supabaseAuthGateway: gateway,
+        supabaseAdminClient: mockClient as any,
+        supabaseAdminSa03Service: sa03Service,
+      },
+    });
+
+    baseUrl = `http://127.0.0.1:${started.port}`;
+    closeServer = started.close;
+  });
+
+  afterAll(async () => {
+    if (closeServer) {
+      await closeServer();
+    }
+  });
+
+  it("B1. refuse 401/403 sur les 9 endpoints SA-03 pour anonyme, client usurpant les metadata, admin non super_admin et super_admin non confirmé", async () => {
+    const routes: Array<{ method: "GET" | "POST"; path: string; body?: unknown }> = [
+      { method: "GET", path: "/api/admin/supabase/commercial/payments" },
+      {
+        method: "GET",
+        path: `/api/admin/supabase/commercial/payments/${PAY_COMPLETED_UUID}`,
+      },
+      { method: "GET", path: "/api/admin/supabase/commercial/subscriptions" },
+      {
+        method: "GET",
+        path: `/api/admin/supabase/commercial/subscriptions/${SUB_ACTIVE_UUID}`,
+      },
+      {
+        method: "POST",
+        path: `/api/admin/supabase/commercial/subscriptions/${SUB_ACTIVE_UUID}/action`,
+        body: { action: "suspend" },
+      },
+      { method: "GET", path: "/api/admin/supabase/commercial/license-keys" },
+      {
+        method: "POST",
+        path: "/api/admin/supabase/commercial/license-keys",
+        body: {
+          plan: "pro",
+          type: "PRO_YEAR",
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        },
+      },
+      {
+        method: "POST",
+        path: `/api/admin/supabase/commercial/license-keys/${LIC_GENERATED_UUID}/action`,
+        body: { action: "revoke" },
+      },
+      { method: "GET", path: "/api/admin/supabase/commercial/visits" },
+    ];
+
+    for (const r of routes) {
+      const anonRes = await fetch(`${baseUrl}${r.path}`, {
+        method: r.method,
+        headers: r.body ? { "Content-Type": "application/json" } : undefined,
+        body: r.body ? JSON.stringify(r.body) : undefined,
+      });
+      expect(anonRes.status).toBe(401);
+
+      for (const badToken of [clientToken, adminStaffToken, unconfirmedSaToken]) {
+        const res = await fetch(`${baseUrl}${r.path}`, {
+          method: r.method,
+          headers: {
+            Authorization: `Bearer ${badToken}`,
+            ...(r.body ? { "Content-Type": "application/json" } : {}),
+          },
+          body: r.body ? JSON.stringify(r.body) : undefined,
+        });
+        expect(res.status).toBe(403);
+      }
+    }
+
+    // Rejet d'usurpation acteur côté client
+    const overrideRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/subscriptions/${SUB_ACTIVE_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          action: "suspend",
+          actorUserId: CLIENT_UUID,
+        }),
+      }
+    );
+    expect(overrideRes.status).toBe(403);
+    const overrideJson = await overrideRes.json();
+    expect([
+      "admin/forbidden-permission-bypass",
+      "admin/forbidden-client-actor-override",
+    ]).toContain(overrideJson.code);
+  });
+
+  it("B2. supervise les paiements et webhooks sans exposer lease_token, legacy_firebase_uid ni remboursement/confirmation fictifs", async () => {
+    const listRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/payments?provider=paddle`,
+      {
+        headers: { Authorization: `Bearer ${superAdminToken}` },
+      }
+    );
+    expect(listRes.status).toBe(200);
+    expect(listRes.headers.get("cache-control")).toBe("no-store");
+    const listJson = await listRes.json();
+    expect(listJson.ok).toBe(true);
+    expect(listJson.hasData).toBe(true);
+    expect(listJson.total).toBe(2);
+    expect(listJson.capabilities).toEqual({
+      refundSupported: false,
+      manualConfirmSupported: false,
+      slickPayWebhookActive: false,
+    });
+    expect(JSON.stringify(listJson)).not.toContain("fb_legacy_secret_uid_001");
+    expect(JSON.stringify(listJson)).not.toContain("must_be_redacted_secret");
+
+    const detailRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/payments/${PAY_COMPLETED_UUID}`,
+      {
+        headers: { Authorization: `Bearer ${superAdminToken}` },
+      }
+    );
+    expect(detailRes.status).toBe(200);
+    const detailJson = await detailRes.json();
+    expect(detailJson.payment.orderId).toBe("ORD_PADDLE_1001");
+    expect(detailJson.subscription.id).toBe(SUB_ACTIVE_UUID);
+    expect(detailJson.webhookEvents).toHaveLength(1);
+    expect(detailJson.webhookEvents[0].eventId).toBe("evt_paddle_001");
+    expect(JSON.stringify(detailJson)).not.toContain(
+      "TOP_SECRET_LEASE_TOKEN_DO_NOT_EXPOSE"
+    );
+    expect(detailJson.webhookEvents[0].leaseToken).toBeUndefined();
+  });
+
+  it("B3. applique les garde-fous d'abonnements : blocage activation sans paiement confirmé, renouvellement idempotent, expiration réelle, rollback audit, rôle intact", async () => {
+    // 1. Activation gratuite interdite (pending_activation avec paiement pending uniquement)
+    const freeActivateRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/subscriptions/${SUB_PENDING_FREE_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "reactivate" }),
+      }
+    );
+    expect(freeActivateRes.status).toBe(409);
+    const freeJson = await freeActivateRes.json();
+    expect(freeJson.code).toBe("commercial/confirmed-payment-required");
+
+    // 2. Montée en gamme (basic -> enterprise) bloquée sans paiement confirmé enterprise
+    const freeUpgradeRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/subscriptions/${SUB_PENDING_FREE_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "change_plan", plan: "enterprise" }),
+      }
+    );
+    expect(freeUpgradeRes.status).toBe(409);
+    expect((await freeUpgradeRes.json()).code).toBe(
+      "commercial/confirmed-payment-required"
+    );
+
+    // 3. Expiration bloquée si la date d'échéance est dans le futur
+    const prematureExpireRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/subscriptions/${SUB_ACTIVE_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "expire" }),
+      }
+    );
+    expect(prematureExpireRes.status).toBe(409);
+    expect((await prematureExpireRes.json()).code).toBe(
+      "commercial/subscription-period-still-valid"
+    );
+
+    // 4. Expiration autorisée si current_period_end <= now
+    const realExpireRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/subscriptions/${SUB_PAST_PERIOD_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "expire", reason: "Period elapsed" }),
+      }
+    );
+    expect(realExpireRes.status).toBe(200);
+    expect((await realExpireRes.json()).subscription.status).toBe("expired");
+
+    // 5. Abonnement révoqué reste terminal
+    const revokedRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/subscriptions/${SUB_REVOKED_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "suspend" }),
+      }
+    );
+    expect(revokedRes.status).toBe(409);
+    expect((await revokedRes.json()).code).toBe(
+      "commercial/subscription-revoked-terminal"
+    );
+
+    // 6. Renouvellement idempotent sur SUB_ACTIVE_UUID (paiement completed vérifié)
+    const beforePeriodEnd = mockClient.db.subscriptions.find(
+      (s) => s.id === SUB_ACTIVE_UUID
+    )?.current_period_end;
+    const idempKey = "renew_sa03_test_key_001";
+
+    const renew1 = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/subscriptions/${SUB_ACTIVE_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "renew", idempotencyKey: idempKey }),
+      }
+    );
+    expect(renew1.status).toBe(200);
+    const renew1Json = await renew1.json();
+    expect(renew1Json.idempotentReplay).toBe(false);
+    const afterFirstPeriodEnd = renew1Json.subscription.currentPeriodEnd;
+    expect(Date.parse(afterFirstPeriodEnd)).toBeGreaterThan(
+      Date.parse(beforePeriodEnd)
+    );
+
+    const renew2 = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/subscriptions/${SUB_ACTIVE_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "renew", idempotencyKey: idempKey }),
+      }
+    );
+    expect(renew2.status).toBe(200);
+    const renew2Json = await renew2.json();
+    expect(renew2Json.idempotentReplay).toBe(true);
+    expect(renew2Json.subscription.currentPeriodEnd).toBe(afterFirstPeriodEnd);
+
+    // 7. Rollback compensatoire si public.audit_logs échoue
+    mockClient.setFailAuditInsert(true);
+    const auditFailRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/subscriptions/${SUB_ACTIVE_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "suspend" }),
+      }
+    );
+    expect(auditFailRes.status).toBe(503);
+    expect((await auditFailRes.json()).code).toBe("admin/audit-write-failed");
+    mockClient.setFailAuditInsert(false);
+    // Vérifie rollback effectif -> toujours active
+    expect(
+      mockClient.db.subscriptions.find((s) => s.id === SUB_ACTIVE_UUID)?.status
+    ).toBe("active");
+
+    // 8. Identité & rôle profils strictement intacts
+    expect(
+      mockClient.db.profiles.find((p) => p.id === SUPER_ADMIN_UUID)?.role
+    ).toBe("super_admin");
+    expect(
+      mockClient.db.profiles.find((p) => p.id === CLIENT_UUID)?.role
+    ).toBe("client");
+    expect(
+      mockClient.db.profiles.find((p) => p.id === CLIENT_TWO_UUID)?.role
+    ).toBe("client");
+  });
+
+  it("B4. gère les clés de licence (création CSPRNG + hash audit sans fuite, attribution, révocation irréversible, rollback)", async () => {
+    const futureExpiry = new Date(Date.now() + 90 * 86_400_000).toISOString();
+    const createRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/license-keys`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          plan: "pro",
+          type: "PRO_YEAR",
+          expiresAt: futureExpiry,
+          maxUsers: 2,
+          assignedToEmail: "client1@orthogonal.dz",
+        }),
+      }
+    );
+    expect(createRes.status).toBe(201);
+    const createJson = await createRes.json();
+    expect(createJson.issuedCode).toMatch(/^PDI-PRO-/);
+    expect(createJson.licenseKey.codeMasked).toContain("****");
+    expect(createJson.licenseKey.assignedUserId).toBe(CLIENT_UUID);
+
+    // L'audit ne contient JAMAIS la clé en clair
+    const latestAudit =
+      mockClient.db.audit_logs[mockClient.db.audit_logs.length - 1];
+    expect(latestAudit.event_type).toBe("commercial_license_key_generated");
+    expect(JSON.stringify(latestAudit)).not.toContain(createJson.issuedCode);
+    expect(latestAudit.metadata.codeHash).toBe(
+      hashLicenseCodeSha256(createJson.issuedCode)
+    );
+
+    // La liste masque les codes complets
+    const listRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/license-keys`,
+      {
+        headers: { Authorization: `Bearer ${superAdminToken}` },
+      }
+    );
+    expect(listRes.status).toBe(200);
+    const listJson = await listRes.json();
+    expect(JSON.stringify(listJson)).not.toContain(createJson.issuedCode);
+
+    // Attribution + Révocation sur LIC_GENERATED_UUID
+    const assignRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/license-keys/${LIC_GENERATED_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          action: "assign",
+          assignedToEmail: "client2@orthogonal.dz",
+        }),
+      }
+    );
+    expect(assignRes.status).toBe(200);
+    expect((await assignRes.json()).licenseKey.assignedUserId).toBe(
+      CLIENT_TWO_UUID
+    );
+
+    const revokeRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/license-keys/${LIC_GENERATED_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ action: "revoke", reason: "Compromised" }),
+      }
+    );
+    expect(revokeRes.status).toBe(200);
+    expect((await revokeRes.json()).licenseKey.status).toBe("revoked");
+
+    // Tentative de réattribution d'une clé révoquée -> 409
+    const reuseRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/license-keys/${LIC_GENERATED_UUID}/action`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          action: "assign",
+          assignedToEmail: "client1@orthogonal.dz",
+        }),
+      }
+    );
+    expect(reuseRes.status).toBe(409);
+    expect((await reuseRes.json()).code).toBe("commercial/license-terminal-state");
+
+    // Rollback création si audit échoue
+    const countBefore = mockClient.db.license_keys.length;
+    mockClient.setFailAuditInsert(true);
+    const failCreate = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/license-keys`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          plan: "basic",
+          type: "TRIAL_7",
+          expiresAt: futureExpiry,
+        }),
+      }
+    );
+    expect(failCreate.status).toBe(503);
+    expect(mockClient.db.license_keys.length).toBe(countBefore);
+    mockClient.setFailAuditInsert(false);
+  });
+
+  it("B5. consulte les visites commerciales avec filtres, assainissement user_agent et zéro fausse conversion ou KPI vide", async () => {
+    const res = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/visits`,
+      {
+        headers: { Authorization: `Bearer ${superAdminToken}` },
+      }
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.hasData).toBe(true);
+    expect(json.total).toBe(2);
+    expect(json.aggregations.totalVisits).toBe(2);
+    expect(json.aggregations.linkedProfileVisitsCount).toBe(1);
+    expect(json.aggregations.distinctCountries).toBe(2);
+    expect(JSON.stringify(json)).not.toContain("secretSig");
+
+    // Filtre vide -> hasData: false, aggregations: null
+    const emptyRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/visits?countryCode=JP`,
+      {
+        headers: { Authorization: `Bearer ${superAdminToken}` },
+      }
+    );
+    expect(emptyRes.status).toBe(200);
+    const emptyJson = await emptyRes.json();
+    expect(emptyJson.hasData).toBe(false);
+    expect(emptyJson.items).toEqual([]);
+    expect(emptyJson.aggregations).toBeNull();
+  });
+});
+
+// ============================================================================
+// SECTION C — SIMULATION SQL POSTGRESQL LOCALE PGLITE (RLS + SQL PROPOSÉ)
+// ============================================================================
+
+describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-06 & SQL optionnel)", () => {
+  let db: PGlite;
+
+  async function setSession(
+    role: "anon" | "authenticated" | "service_role",
+    uid: string | null
+  ) {
+    await db.query("SELECT set_config('request.jwt.claim.role', $1, false)", [role]);
+    await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [
+      uid ?? "",
+    ]);
+    if (role === "service_role") {
+      await db.exec("RESET ROLE;");
+    } else if (role === "authenticated") {
+      await db.exec("SET ROLE authenticated;");
+    } else {
+      await db.exec("SET ROLE anon;");
+    }
+  }
+
+  beforeAll(async () => {
+    db = new PGlite();
+    await db.exec(`
+      CREATE ROLE anon NOLOGIN;
+      CREATE ROLE authenticated NOLOGIN;
+      CREATE ROLE service_role NOLOGIN BYPASSRLS;
+
+      CREATE SCHEMA IF NOT EXISTS auth;
+      CREATE TABLE auth.users (
+        id uuid PRIMARY KEY,
+        email text UNIQUE,
+        email_confirmed_at timestamptz
+      );
+      CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+        SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+      $$;
+      CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$
+        SELECT COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), 'anon');
+      $$;
+
+      CREATE SCHEMA IF NOT EXISTS storage;
+      CREATE TABLE storage.buckets (
+        id text PRIMARY KEY,
+        name text NOT NULL,
+        public boolean NOT NULL DEFAULT false,
+        file_size_limit bigint,
+        allowed_mime_types text[]
+      );
+      CREATE TABLE storage.objects (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        bucket_id text NOT NULL REFERENCES storage.buckets(id),
+        name text NOT NULL,
+        owner uuid,
+        created_at timestamptz DEFAULT now()
+      );
+      ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+      CREATE OR REPLACE FUNCTION storage.foldername(name text) RETURNS text[] LANGUAGE sql IMMUTABLE AS $$
+        SELECT string_to_array(name, '/');
+      $$;
+
+      GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+      GRANT USAGE ON SCHEMA storage TO authenticated, service_role;
+
+      CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+      RETURNS event_trigger
+      LANGUAGE plpgsql
+      SECURITY DEFINER
+      SET search_path = pg_catalog
+      AS $rls$
+      DECLARE
+        cmd record;
+      BEGIN
+        FOR cmd IN
+          SELECT *
+          FROM pg_event_trigger_ddl_commands()
+          WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+            AND object_type IN ('table', 'partitioned table')
+        LOOP
+          IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+            BEGIN
+              EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+            EXCEPTION
+              WHEN OTHERS THEN NULL;
+            END;
+          END IF;
+        END LOOP;
+      END;
+      $rls$;
+      GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+      CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
+    `);
+
+    for (const rel of MIG06_MIGRATION_FILES) {
+      const sql = fs.readFileSync(path.join(ROOT, rel), "utf8");
+      await db.exec(sql);
+    }
+
+    await setSession("service_role", null);
+    await db.exec(`
+      INSERT INTO auth.users (id, email, email_confirmed_at)
+      VALUES
+        ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', now()),
+        ('${CLIENT_UUID}', 'c1@pdi.dz', now()),
+        ('${CLIENT_TWO_UUID}', 'c2@pdi.dz', now());
+
+      INSERT INTO public.profiles (id, email, name, role, status, account_type, subscription_plan)
+      VALUES
+        ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', 'Super Admin', 'super_admin', 'active', 'enterprise', 'lifetime'),
+        ('${CLIENT_UUID}', 'c1@pdi.dz', 'Client One', 'client', 'active', 'pro', 'yearly'),
+        ('${CLIENT_TWO_UUID}', 'c2@pdi.dz', 'Client Two', 'client', 'active', 'basic', 'monthly');
+
+      INSERT INTO public.license_keys (id, code, type, plan, status, assigned_user_id, assigned_to_email, expires_at)
+      VALUES
+        ('${LIC_GENERATED_UUID}', 'PDI-PRO-AAA1-BBB2-CCC3-DDD4', 'YEARLY', 'pro', 'active', '${CLIENT_UUID}', 'c1@pdi.dz', now() + interval '180 days'),
+        ('${LIC_ACTIVE_UUID}', 'PDI-BAS-EEE5-FFF6-GGG7-HHH8', 'MONTHLY', 'basic', 'generated', '${CLIENT_TWO_UUID}', 'c2@pdi.dz', now() + interval '30 days');
+
+      INSERT INTO public.subscriptions (id, user_id, plan, billing_cycle, status, provider, current_period_start, current_period_end)
+      VALUES
+        ('${SUB_ACTIVE_UUID}', '${CLIENT_UUID}', 'pro', 'yearly', 'active', 'paddle', now() - interval '1 day', now() + interval '300 days'),
+        ('${SUB_PENDING_FREE_UUID}', '${CLIENT_TWO_UUID}', 'basic', 'monthly', 'pending_activation', 'slickpay_baridimob', now() - interval '1 day', now() + interval '29 days');
+
+      INSERT INTO public.payments (id, order_id, user_id, subscription_id, user_email, plan, billing_cycle, amount, currency, provider, status)
+      VALUES
+        ('${PAY_COMPLETED_UUID}', 'ORD_PADDLE_RLS_1', '${CLIENT_UUID}', '${SUB_ACTIVE_UUID}', 'c1@pdi.dz', 'pro', 'yearly', 499.00, 'EUR', 'paddle', 'completed'),
+        ('${PAY_PENDING_UUID}', 'ORD_SLICKPAY_RLS_2', '${CLIENT_TWO_UUID}', '${SUB_PENDING_FREE_UUID}', 'c2@pdi.dz', 'basic', 'monthly', 9500.00, 'DZD', 'slickpay_baridimob', 'pending');
+
+      INSERT INTO public.payment_webhook_events (document_id, provider, event_id, event_type, status, lease_token)
+      VALUES ('paddle__evt_rls_1', 'paddle', 'evt_rls_1', 'transaction.completed', 'completed', 'secret_lease_val');
+
+      INSERT INTO public.commercial_visits (visitor_user_id, visitor_email, country, country_code, source, page_path)
+      VALUES
+        ('${CLIENT_UUID}', 'c1@pdi.dz', 'Algeria', 'DZ', 'linkedin', '/pricing'),
+        (NULL, 'prospect@epc.eu', 'France', 'FR', 'direct', '/');
+    `);
+  }, 30_000);
+
+  afterAll(async () => {
+    await db?.close();
+  });
+
+  it("C1. isole strictement payments, payment_webhook_events, subscriptions, license_keys et commercial_visits entre client, anon et super_admin", async () => {
+    await setSession("anon", null);
+    await expect(db.query("SELECT id FROM public.payments")).rejects.toThrow(/permission denied/i);
+    await expect(db.query("SELECT id FROM public.subscriptions")).rejects.toThrow(/permission denied/i);
+    await expect(db.query("SELECT document_id FROM public.payment_webhook_events")).rejects.toThrow(/permission denied/i);
+    await expect(db.query("SELECT id FROM public.commercial_visits")).rejects.toThrow(/permission denied/i);
+
+    // Client 1 ne voit que ses propres paiements, abonnements et licences ; zéro accès aux webhooks ni aux visites commerciales
+    await setSession("authenticated", CLIENT_UUID);
+    const c1Payments = await db.query<{ id: string }>(
+      "SELECT id FROM public.payments"
+    );
+    expect(c1Payments.rows.map((r) => r.id)).toEqual([PAY_COMPLETED_UUID]);
+
+    const c1Subs = await db.query<{ id: string }>(
+      "SELECT id FROM public.subscriptions"
+    );
+    expect(c1Subs.rows.map((r) => r.id)).toEqual([SUB_ACTIVE_UUID]);
+
+    const c1Licenses = await db.query<{ id: string }>(
+      "SELECT id FROM public.license_keys"
+    );
+    expect(c1Licenses.rows.map((r) => r.id)).toEqual([LIC_GENERATED_UUID]);
+
+    const c1Webhooks = await db.query(
+      "SELECT document_id FROM public.payment_webhook_events"
+    );
+    expect(c1Webhooks.rows).toHaveLength(0);
+
+    const c1Visits = await db.query("SELECT id FROM public.commercial_visits");
+    expect(c1Visits.rows).toHaveLength(0);
+
+    // Super Admin lit toutes les tables commerciales
+    await setSession("authenticated", SUPER_ADMIN_UUID);
+    const saPayments = await db.query("SELECT id FROM public.payments");
+    expect(saPayments.rows).toHaveLength(2);
+    const saWebhooks = await db.query("SELECT document_id FROM public.payment_webhook_events");
+    expect(saWebhooks.rows).toHaveLength(1);
+    const saVisits = await db.query("SELECT id FROM public.commercial_visits");
+    expect(saVisits.rows).toHaveLength(2);
+    await setSession("service_role", null);
+  });
+
+  it("C2. vérifie que la proposition SQL optionnelle SA-03 (hors supabase/migrations/) s'exécute sans erreur sur PGlite", async () => {
+    await setSession("service_role", null);
+    const proposedSql = fs.readFileSync(
+      path.join(ROOT, "docs/migrations/SA-03_PROPOSED_OPTIONAL_COMMERCIAL.sql"),
+      "utf8"
+    );
+    await expect(db.exec(proposedSql)).resolves.not.toThrow();
+  });
+});

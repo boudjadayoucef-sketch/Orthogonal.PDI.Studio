@@ -33,6 +33,7 @@ export type SupabaseAdminCapability =
 
 export type SupabaseAdminCapabilityLotStatus =
   | "operational_sa01"
+  | "operational_sa03"
   | "contract_ready_next_lots";
 
 export interface SupabaseAdminCapabilityDescriptor {
@@ -86,8 +87,8 @@ const CAPABILITY_LIST: readonly SupabaseAdminCapabilityDescriptor[] = [
     label: "Gestion commerciale",
     category: "gestion",
     description:
-      "Contrats de supervision des paiements, abonnements, clés de licence et visites commerciales (opérations métier prévues aux lots suivants).",
-    lotStatus: "contract_ready_next_lots",
+      "Supervision autoritative des paiements, cycle de vie des abonnements, clés de licence et visites commerciales (public.payments, public.subscriptions, public.license_keys, public.commercial_visits).",
+    lotStatus: "operational_sa03",
     allowedRoles: ["super_admin"],
   },
   {
@@ -247,6 +248,7 @@ export type SupabaseSuperAdminSectionId =
 export type SupabaseSuperAdminSectionAvailability =
   | "operational_sa01"
   | "operational_sa02"
+  | "operational_sa03"
   | "pending_development";
 
 export interface SupabaseSuperAdminSectionDefinition {
@@ -310,44 +312,48 @@ export const SUPABASE_SUPER_ADMIN_SECTIONS: readonly SupabaseSuperAdminSectionDe
     order: 5,
     label: "Payments",
     titleFr: "Transactions & Paiements",
-    availability: "pending_development",
+    availability: "operational_sa03",
     requiredCapability: "admin.commercial.manage",
-    dataSourceLabel: "Tables public.payments & public.payment_webhook_events",
+    dataSourceLabel:
+      "Tables public.payments & public.payment_webhook_events (via GET /api/admin/supabase/commercial/payments)",
     description:
-      "Module de supervision des commandes et paiements Paddle / Slick-Pay (public.payments) prévu dans un lot ultérieur.",
+      "Supervision autoritative des commandes et paiements Paddle / Slick-Pay (public.payments) et événements webhook vérifiés (public.payment_webhook_events), sans confirmation manuelle ni remboursement simulé.",
   },
   {
     id: "subscriptions",
     order: 6,
     label: "Subscriptions",
     titleFr: "Abonnements",
-    availability: "pending_development",
+    availability: "operational_sa03",
     requiredCapability: "admin.commercial.manage",
-    dataSourceLabel: "Table public.subscriptions",
+    dataSourceLabel:
+      "Table public.subscriptions (via /api/admin/supabase/commercial/subscriptions)",
     description:
-      "Module de gestion du cycle de vie des abonnements (public.subscriptions) prévu dans un lot ultérieur.",
+      "Gestion contrôlée du cycle de vie des abonnements (public.subscriptions) avec preuve de paiement confirmé ou licence active avant activation, renouvellement idempotent et audit fail-closed.",
   },
   {
     id: "license_keys",
     order: 7,
     label: "License Keys",
     titleFr: "Clés de licence",
-    availability: "pending_development",
+    availability: "operational_sa03",
     requiredCapability: "admin.commercial.manage",
-    dataSourceLabel: "Table public.license_keys",
+    dataSourceLabel:
+      "Table public.license_keys (via /api/admin/supabase/commercial/license-keys)",
     description:
-      "Module de génération, attribution et révocation des clés de licence (public.license_keys) prévu dans un lot ultérieur.",
+      "Génération cryptographique CSPRNG, attribution contrôlée, suivi d'activation, expiration et révocation irréversible des clés de licence (public.license_keys).",
   },
   {
     id: "commercial_visits",
     order: 8,
     label: "Commercial Visits",
     titleFr: "Visites commerciales",
-    availability: "pending_development",
+    availability: "operational_sa03",
     requiredCapability: "admin.commercial.manage",
-    dataSourceLabel: "Table public.commercial_visits",
+    dataSourceLabel:
+      "Table public.commercial_visits (via GET /api/admin/supabase/commercial/visits)",
     description:
-      "Module de suivi des visites et prospections commerciales (public.commercial_visits) prévu dans un lot ultérieur.",
+      "Consultation vérifiée des visites commerciales (public.commercial_visits) avec agrégations calculées uniquement sur données réelles, sans conversion fictive.",
   },
   {
     id: "subscriber_usage",
@@ -427,13 +433,24 @@ export const SA02_OPERATIONAL_SECTION_IDS: readonly SupabaseSuperAdminSectionId[
     (sec) => sec.availability === "operational_sa01" || sec.availability === "operational_sa02"
   ).map((sec) => sec.id);
 
-export const SA02_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
+export const SA03_OPERATIONAL_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
+  SUPABASE_SUPER_ADMIN_SECTIONS.filter(
+    (sec) =>
+      sec.availability === "operational_sa01" ||
+      sec.availability === "operational_sa02" ||
+      sec.availability === "operational_sa03"
+  ).map((sec) => sec.id);
+
+export const SA03_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
   SUPABASE_SUPER_ADMIN_SECTIONS.filter((sec) => sec.availability === "pending_development").map(
     (sec) => sec.id
   );
 
+export const SA02_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
+  SA03_PENDING_DEVELOPMENT_SECTION_IDS;
+
 export const SA01_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
-  SA02_PENDING_DEVELOPMENT_SECTION_IDS;
+  SA03_PENDING_DEVELOPMENT_SECTION_IDS;
 
 export const SA02_PROFILE_ROLES = [
   "super_admin",
@@ -524,4 +541,164 @@ export function getSupabaseSuperAdminSection(
   return found;
 }
 
+// ============================================================================
+// CONTRATS MÉTIER SA-03 (ALIGNÉS SUR LES CONTRAINTES POSTGRESQL MIG-02 / MIG-06)
+// ============================================================================
 
+export const SA03_PAYMENT_STATUSES = [
+  "pending",
+  "completed",
+  "failed",
+  "refunded",
+] as const;
+
+export type Sa03PaymentStatus = (typeof SA03_PAYMENT_STATUSES)[number];
+
+export const SA03_PAYMENT_PROVIDERS = ["paddle", "slickpay_baridimob"] as const;
+
+export type Sa03PaymentProvider = (typeof SA03_PAYMENT_PROVIDERS)[number];
+
+export const SA03_PAYMENT_ASSOCIATION_STATUSES = [
+  "unassociated",
+  "associated",
+] as const;
+
+export type Sa03PaymentAssociationStatus =
+  (typeof SA03_PAYMENT_ASSOCIATION_STATUSES)[number];
+
+export const SA03_CURRENCIES = ["DZD", "EUR", "USD"] as const;
+
+export type Sa03Currency = (typeof SA03_CURRENCIES)[number];
+
+export const SA03_SUBSCRIPTION_PLANS = [
+  "basic",
+  "pro",
+  "team",
+  "enterprise",
+] as const;
+
+export type Sa03SubscriptionPlan = (typeof SA03_SUBSCRIPTION_PLANS)[number];
+
+export const SA03_BILLING_CYCLES = [
+  "monthly",
+  "yearly",
+  "trial",
+  "lifetime",
+] as const;
+
+export type Sa03BillingCycle = (typeof SA03_BILLING_CYCLES)[number];
+
+export const SA03_SUBSCRIPTION_STATUSES = [
+  "active",
+  "pending_activation",
+  "past_due",
+  "canceled",
+  "suspended",
+  "expired",
+  "revoked",
+] as const;
+
+export type Sa03SubscriptionStatus = (typeof SA03_SUBSCRIPTION_STATUSES)[number];
+
+export const SA03_SUBSCRIPTION_PROVIDERS = [
+  "paddle",
+  "slickpay_baridimob",
+  "license_key",
+  "manual_admin",
+] as const;
+
+export type Sa03SubscriptionProvider =
+  (typeof SA03_SUBSCRIPTION_PROVIDERS)[number];
+
+export const SA03_ALLOWED_SUBSCRIPTION_STATUS_TRANSITIONS: Readonly<
+  Record<Sa03SubscriptionStatus, readonly Sa03SubscriptionStatus[]>
+> = {
+  pending_activation: ["active", "suspended", "canceled", "expired", "revoked"],
+  active: ["suspended", "canceled", "expired", "revoked"],
+  past_due: ["active", "suspended", "canceled", "expired", "revoked"],
+  suspended: ["active", "canceled", "expired", "revoked"],
+  canceled: ["active", "expired", "revoked"],
+  expired: ["revoked"],
+  revoked: [],
+};
+
+export const SA03_LICENSE_KEY_STATUSES = [
+  "generated",
+  "active",
+  "revoked",
+  "expired",
+] as const;
+
+export type Sa03LicenseKeyStatus = (typeof SA03_LICENSE_KEY_STATUSES)[number];
+
+export const SA03_ALLOWED_LICENSE_STATUS_TRANSITIONS: Readonly<
+  Record<Sa03LicenseKeyStatus, readonly Sa03LicenseKeyStatus[]>
+> = {
+  generated: ["revoked", "expired"],
+  active: ["revoked", "expired"],
+  expired: ["revoked"],
+  revoked: [],
+};
+
+export function isValidSa03SubscriptionPlan(
+  value: unknown
+): value is Sa03SubscriptionPlan {
+  return (
+    typeof value === "string" &&
+    (SA03_SUBSCRIPTION_PLANS as readonly string[]).includes(value)
+  );
+}
+
+export function isValidSa03SubscriptionStatus(
+  value: unknown
+): value is Sa03SubscriptionStatus {
+  return (
+    typeof value === "string" &&
+    (SA03_SUBSCRIPTION_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isAllowedSubscriptionStatusTransition(
+  currentStatus: string,
+  nextStatus: string
+): boolean {
+  if (
+    !isValidSa03SubscriptionStatus(currentStatus) ||
+    !isValidSa03SubscriptionStatus(nextStatus)
+  ) {
+    return false;
+  }
+  if (currentStatus === nextStatus) {
+    return false;
+  }
+  return SA03_ALLOWED_SUBSCRIPTION_STATUS_TRANSITIONS[currentStatus].includes(
+    nextStatus
+  );
+}
+
+export function isValidSa03LicenseKeyStatus(
+  value: unknown
+): value is Sa03LicenseKeyStatus {
+  return (
+    typeof value === "string" &&
+    (SA03_LICENSE_KEY_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isAllowedLicenseKeyStatusTransition(
+  currentStatus: string,
+  nextStatus: string
+): boolean {
+  if (
+    !isValidSa03LicenseKeyStatus(currentStatus) ||
+    !isValidSa03LicenseKeyStatus(nextStatus)
+  ) {
+    return false;
+  }
+  if (currentStatus === nextStatus) {
+    return false;
+  }
+  return SA03_ALLOWED_LICENSE_STATUS_TRANSITIONS[currentStatus].includes(
+    nextStatus
+  );
+}

@@ -35,6 +35,10 @@ import {
 import { Sa02UsersAccountsSection } from "./Sa02UsersAccountsSection";
 import { Sa02LoginJournalSection } from "./Sa02LoginJournalSection";
 import { Sa02SubscriberUsageSection } from "./Sa02SubscriberUsageSection";
+import { Sa03PaymentsSection } from "./Sa03PaymentsSection";
+import { Sa03SubscriptionsSection } from "./Sa03SubscriptionsSection";
+import { Sa03LicenseKeysSection } from "./Sa03LicenseKeysSection";
+import { Sa03CommercialVisitsSection } from "./Sa03CommercialVisitsSection";
 
 export interface PdiSupabaseSuperAdminPanelProps {
   currentUserEmail?: string;
@@ -744,7 +748,8 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
               const isSelected = sec.id === currentSectionDef.id;
               const isSa01 = sec.availability === "operational_sa01";
               const isSa02 = sec.availability === "operational_sa02";
-              const isOperational = isSa01 || isSa02;
+              const isSa03 = sec.availability === "operational_sa03";
+              const isOperational = isSa01 || isSa02 || isSa03;
               return (
                 <button
                   key={sec.id}
@@ -788,7 +793,9 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
                       ? tAdmin(locale, "section.sa01Badge")
                       : isSa02
                         ? tAdmin(locale, "section.sa02Badge")
-                        : tAdmin(locale, "section.pendingBadge")}
+                        : isSa03
+                          ? tAdmin(locale, "section.sa03Badge")
+                          : tAdmin(locale, "section.pendingBadge")}
                   </span>
                 </button>
               );
@@ -980,6 +987,22 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
             />
           ) : currentSectionDef.id === "login_journal" ? (
             <Sa02LoginJournalSection locale={locale} />
+          ) : currentSectionDef.id === "payments" ? (
+            <Sa03PaymentsSection locale={locale} />
+          ) : currentSectionDef.id === "subscriptions" ? (
+            <Sa03SubscriptionsSection
+              locale={locale}
+              canManageCommercial={grantedCapabilitySet.has("admin.commercial.manage")}
+              onSubscriptionMutated={onRefresh}
+            />
+          ) : currentSectionDef.id === "license_keys" ? (
+            <Sa03LicenseKeysSection
+              locale={locale}
+              canManageCommercial={grantedCapabilitySet.has("admin.commercial.manage")}
+              onLicenseMutated={onRefresh}
+            />
+          ) : currentSectionDef.id === "commercial_visits" ? (
+            <Sa03CommercialVisitsSection locale={locale} />
           ) : currentSectionDef.id === "subscriber_usage" ? (
             <Sa02SubscriberUsageSection locale={locale} />
           ) : currentSectionDef.id === "audit_logs" ? (

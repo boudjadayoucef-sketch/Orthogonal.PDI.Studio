@@ -172,7 +172,7 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     }
   });
 
-  it("A3. vérifie la structure des 14 sections de la console (3 SA-01 + 2 SA-02 opérationnelles + 9 « À développer »)", () => {
+  it("A3. vérifie la structure des 14 sections de la console (3 SA-01 + 2 SA-02 + 4 SA-03 opérationnelles + 5 « À développer »)", () => {
     expect(SUPABASE_SUPER_ADMIN_SECTIONS).toHaveLength(14);
     expect(SA01_OPERATIONAL_SECTION_IDS).toEqual(["overview", "users_accounts", "audit_logs"]);
     expect(SA02_OPERATIONAL_SECTION_IDS).toEqual([
@@ -184,10 +184,6 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     ]);
     expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
       "country_restrictions",
-      "payments",
-      "subscriptions",
-      "license_keys",
-      "commercial_visits",
       "feedback",
       "sanity_cms",
       "clarity",
@@ -199,6 +195,10 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     }
     expect(getSupabaseSuperAdminSection("login_journal").availability).toBe("operational_sa02");
     expect(getSupabaseSuperAdminSection("subscriber_usage").availability).toBe("operational_sa02");
+    expect(getSupabaseSuperAdminSection("payments").availability).toBe("operational_sa03");
+    expect(getSupabaseSuperAdminSection("subscriptions").availability).toBe("operational_sa03");
+    expect(getSupabaseSuperAdminSection("license_keys").availability).toBe("operational_sa03");
+    expect(getSupabaseSuperAdminSection("commercial_visits").availability).toBe("operational_sa03");
     for (const id of SA01_PENDING_DEVELOPMENT_SECTION_IDS) {
       expect(getSupabaseSuperAdminSection(id).availability).toBe("pending_development");
     }

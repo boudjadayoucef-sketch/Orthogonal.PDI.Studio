@@ -81,6 +81,11 @@ import {
   SupabaseAdminSa02Error,
   type SupabaseSuperAdminSa02Service,
 } from "./src/server/supabaseSuperAdminSa02Service.js";
+import {
+  createSupabaseSuperAdminSa03Service,
+  SupabaseAdminSa03Error,
+  type SupabaseSuperAdminSa03Service,
+} from "./src/server/supabaseSuperAdminSa03Service.js";
 import { PDI_DEFAULT_COUNTRIES } from "./src/pdi/data/pdiGeoData.js";
 
 export interface PdiServerDependencies {
@@ -88,6 +93,7 @@ export interface PdiServerDependencies {
   supabaseAdminClient?: SupabaseClient;
   supabaseAuthGateway?: SupabaseServerAuthGateway;
   supabaseAdminSa02Service?: SupabaseSuperAdminSa02Service;
+  supabaseAdminSa03Service?: SupabaseSuperAdminSa03Service;
   pendingOrderRepository?: PendingOrderRepository;
   webhookIdempotencyRepository?: WebhookIdempotencyRepository;
   webhookAdminAuth?: WebhookAdminAuth;
@@ -169,6 +175,12 @@ function sendClassifiedServerError(
     });
   }
   if (err instanceof SupabaseAdminSa02Error) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+    });
+  }
+  if (err instanceof SupabaseAdminSa03Error) {
     return res.status(err.statusCode).json({
       error: err.message,
       code: err.code,
@@ -605,6 +617,327 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           err,
           "Failed to load subscriber usage.",
           "admin/subscriber-usage-failed"
+        );
+      }
+    }
+  );
+
+  // =========================================================================
+  // 1-TER. ROUTES SUPER ADMIN SA-03 (PAYMENTS, SUBSCRIPTIONS, LICENSES, VISITS)
+  // =========================================================================
+  const getSa03Service = (): SupabaseSuperAdminSa03Service =>
+    deps.supabaseAdminSa03Service ??
+    createSupabaseSuperAdminSa03Service(getSupabaseAdminClient());
+
+  app.get(
+    "/api/admin/supabase/commercial/payments",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.commercial.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const q = req.query ?? {};
+        const payload = await getSa03Service().listPayments({
+          search: typeof q.search === "string" ? q.search : undefined,
+          status: typeof q.status === "string" ? q.status : undefined,
+          provider: typeof q.provider === "string" ? q.provider : undefined,
+          currency: typeof q.currency === "string" ? q.currency : undefined,
+          associationStatus:
+            typeof q.associationStatus === "string" ? q.associationStatus : undefined,
+          from: typeof q.from === "string" ? q.from : undefined,
+          to: typeof q.to === "string" ? q.to : undefined,
+          sortDir: typeof q.sortDir === "string" ? q.sortDir : undefined,
+          page: typeof q.page === "string" ? Number(q.page) : undefined,
+          pageSize: typeof q.pageSize === "string" ? Number(q.pageSize) : undefined,
+        });
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load commercial payments.",
+          "commercial/payments-list-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/supabase/commercial/payments/:paymentId",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.commercial.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const paymentId = String(req.params.paymentId ?? "").trim();
+        const detail = await getSa03Service().getPaymentDetail(paymentId);
+        return res.json({ ok: true, ...detail });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load payment details.",
+          "commercial/payment-detail-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/supabase/commercial/subscriptions",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.commercial.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const q = req.query ?? {};
+        const payload = await getSa03Service().listSubscriptions({
+          search: typeof q.search === "string" ? q.search : undefined,
+          status: typeof q.status === "string" ? q.status : undefined,
+          plan: typeof q.plan === "string" ? q.plan : undefined,
+          billingCycle:
+            typeof q.billingCycle === "string" ? q.billingCycle : undefined,
+          provider: typeof q.provider === "string" ? q.provider : undefined,
+          sortDir: typeof q.sortDir === "string" ? q.sortDir : undefined,
+          page: typeof q.page === "string" ? Number(q.page) : undefined,
+          pageSize: typeof q.pageSize === "string" ? Number(q.pageSize) : undefined,
+        });
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load subscriptions.",
+          "commercial/subscriptions-list-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/supabase/commercial/subscriptions/:subscriptionId",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.commercial.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const subscriptionId = String(req.params.subscriptionId ?? "").trim();
+        const detail = await getSa03Service().getSubscriptionDetail(
+          subscriptionId
+        );
+        return res.json({ ok: true, ...detail });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load subscription details.",
+          "commercial/subscription-detail-failed"
+        );
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/supabase/commercial/subscriptions/:subscriptionId/action",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.commercial.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({
+            error: "Unauthorized",
+            code: "auth/missing-session",
+          });
+        }
+        const subscriptionId = String(req.params.subscriptionId ?? "").trim();
+        const actorOverrideRaw =
+          req.body?.actorUserId ??
+          req.body?.actor_user_id ??
+          req.body?.actorEmail ??
+          req.body?.actor_email ??
+          req.headers["x-pdi-actor-id"];
+        const result = await getSa03Service().mutateSubscription({
+          actorSession: session,
+          subscriptionId,
+          action: req.body?.action,
+          plan: req.body?.plan,
+          idempotencyKey: req.body?.idempotencyKey,
+          reason: req.body?.reason,
+          forbiddenClientActorOverride:
+            typeof actorOverrideRaw === "string" ? actorOverrideRaw : undefined,
+        });
+        return res.json({ ok: true, ...result });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to mutate subscription.",
+          "commercial/subscription-mutation-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/supabase/commercial/license-keys",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.commercial.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const q = req.query ?? {};
+        const payload = await getSa03Service().listLicenseKeys({
+          search: typeof q.search === "string" ? q.search : undefined,
+          status: typeof q.status === "string" ? q.status : undefined,
+          plan: typeof q.plan === "string" ? q.plan : undefined,
+          sortDir: typeof q.sortDir === "string" ? q.sortDir : undefined,
+          page: typeof q.page === "string" ? Number(q.page) : undefined,
+          pageSize: typeof q.pageSize === "string" ? Number(q.pageSize) : undefined,
+        });
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load license keys.",
+          "commercial/license-keys-list-failed"
+        );
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/supabase/commercial/license-keys",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.commercial.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({
+            error: "Unauthorized",
+            code: "auth/missing-session",
+          });
+        }
+        const actorOverrideRaw =
+          req.body?.actorUserId ??
+          req.body?.actor_user_id ??
+          req.body?.actorEmail ??
+          req.body?.actor_email ??
+          req.headers["x-pdi-actor-id"];
+        const result = await getSa03Service().createLicenseKey({
+          actorSession: session,
+          plan: req.body?.plan,
+          type: req.body?.type,
+          expiresAt: req.body?.expiresAt,
+          maxUsers:
+            req.body?.maxUsers !== undefined ? Number(req.body.maxUsers) : undefined,
+          assignedToEmail: req.body?.assignedToEmail,
+          reason: req.body?.reason,
+          forbiddenClientActorOverride:
+            typeof actorOverrideRaw === "string" ? actorOverrideRaw : undefined,
+        });
+        return res.status(201).json({ ok: true, ...result });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to create license key.",
+          "commercial/license-key-create-failed"
+        );
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/supabase/commercial/license-keys/:licenseId/action",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.commercial.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({
+            error: "Unauthorized",
+            code: "auth/missing-session",
+          });
+        }
+        const licenseId = String(req.params.licenseId ?? "").trim();
+        const actorOverrideRaw =
+          req.body?.actorUserId ??
+          req.body?.actor_user_id ??
+          req.body?.actorEmail ??
+          req.body?.actor_email ??
+          req.headers["x-pdi-actor-id"];
+        const result = await getSa03Service().mutateLicenseKey({
+          actorSession: session,
+          licenseId,
+          action: req.body?.action,
+          assignedToEmail: req.body?.assignedToEmail,
+          reason: req.body?.reason,
+          forbiddenClientActorOverride:
+            typeof actorOverrideRaw === "string" ? actorOverrideRaw : undefined,
+        });
+        return res.json({ ok: true, ...result });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to update license key.",
+          "commercial/license-key-mutation-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/supabase/commercial/visits",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.commercial.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const q = req.query ?? {};
+        const payload = await getSa03Service().listCommercialVisits({
+          search: typeof q.search === "string" ? q.search : undefined,
+          countryCode:
+            typeof q.countryCode === "string" ? q.countryCode : undefined,
+          source: typeof q.source === "string" ? q.source : undefined,
+          from: typeof q.from === "string" ? q.from : undefined,
+          to: typeof q.to === "string" ? q.to : undefined,
+          sortDir: typeof q.sortDir === "string" ? q.sortDir : undefined,
+          page: typeof q.page === "string" ? Number(q.page) : undefined,
+          pageSize: typeof q.pageSize === "string" ? Number(q.pageSize) : undefined,
+        });
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load commercial visits.",
+          "commercial/visits-list-failed"
         );
       }
     }
