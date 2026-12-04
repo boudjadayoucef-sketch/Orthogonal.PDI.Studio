@@ -56,7 +56,9 @@ import {
 import type { SupabaseServerAuthGateway } from "./supabaseAuth.js";
 import {
   hashLicenseCodeSha256,
+  isRawLicenseHashInput,
   maskStoredLicenseCodeForDisplay,
+  normalizeLicenseCodeForHash,
   toHashedLicenseStorageCode,
 } from "./supabaseSuperAdminSa03Service.js";
 import { PDI_DEFAULT_COUNTRIES, type PdiCountryConfig } from "../pdi/data/pdiGeoData.js";
@@ -3903,49 +3905,27 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
       licenseCode: string;
     }) {
       const cleanCode = typeof input.licenseCode === "string" ? input.licenseCode.trim() : "";
-      if (cleanCode.length < 6 || cleanCode.length > 64) {
+      if (
+        cleanCode.length < 6 ||
+        cleanCode.length > 64 ||
+        isRawLicenseHashInput(cleanCode)
+      ) {
         return {
           ok: false,
           statusCode: 400,
           code: "license/invalid-code",
-          error: "Code de licence invalide (format compris entre 6 et 64 caractères requis).",
+          error: "Code de licence invalide (format brut compris entre 6 et 64 caractères requis).",
         };
       }
 
-      // Résolution hash-first : toute nouvelle clé SA-03 est stockée sous forme SHA256:<HEX> ;
-      // compatibilité ascendante maintenue uniquement pour les clés historiques non encore migrées.
-      let resolvedCodeForRpc = cleanCode;
-      const hashedUpper = toHashedLicenseStorageCode(cleanCode);
-      const hashedLower = `sha256:${hashLicenseCodeSha256(cleanCode)}`;
-      const licenseTable = adminClient.from("license_keys") as unknown as {
-        select?: (cols: string) => {
-          eq?: (col: string, val: string) => {
-            maybeSingle?: () => Promise<{
-              data: { id?: string; code?: string } | null;
-              error: unknown;
-            }>;
-          };
-        };
-      };
-
-      if (typeof licenseTable?.select === "function") {
-        for (const candidate of [hashedUpper, hashedLower]) {
-          const selectBuilder = licenseTable.select("id, code");
-          const eqBuilder = selectBuilder?.eq?.("code", candidate);
-          if (typeof eqBuilder?.maybeSingle === "function") {
-            const { data: hashedRow } = await eqBuilder.maybeSingle();
-            if (hashedRow && typeof hashedRow.code === "string" && hashedRow.code.trim()) {
-              resolvedCodeForRpc = hashedRow.code.trim();
-              break;
-            }
-          }
-        }
-      }
+      // Sécurité anti-pass-the-hash : transmettre uniquement le code utilisateur normalisé au moteur SQL
+      // afin que le hash SHA-256 soit calculé côté PostgreSQL (aucune pré-substitution hash côté JS).
+      const normalizedCode = normalizeLicenseCodeForHash(cleanCode);
 
       const { data, error } = await adminClient.rpc("activate_license_key_atomic", {
         p_user_id: input.userId,
         p_user_email: input.userEmail,
-        p_license_code: resolvedCodeForRpc,
+        p_license_code: normalizedCode,
       });
 
       if (error || !data) {
@@ -4020,18 +4000,23 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
       // CORRECTION A-02 : La clé est vérifiée en LECTURE SEULE avant toute création de compte Auth,
       // et n'est JAMAIS consommée ni activée tant que l'adresse email n'a pas été confirmée (`email_confirmed_at IS NOT NULL`).
       if (rawActivationKey.length > 0) {
-        if (rawActivationKey.length < 6 || rawActivationKey.length > 64) {
+        if (
+          rawActivationKey.length < 6 ||
+          rawActivationKey.length > 64 ||
+          isRawLicenseHashInput(rawActivationKey)
+        ) {
           return {
             ok: false as const,
             statusCode: 400,
             code: "license/invalid-code",
-            error: "La clé de licence fournie est invalide (format 6 à 64 caractères requis).",
+            error: "La clé de licence fournie est invalide (format brut 6 à 64 caractères requis).",
           };
         }
 
-        const normalizedKey = rawActivationKey.toUpperCase();
+        const normalizedKey = normalizeLicenseCodeForHash(rawActivationKey);
+        const canonicalHash = hashLicenseCodeSha256(rawActivationKey);
         const hashedUpper = toHashedLicenseStorageCode(rawActivationKey);
-        const hashedLower = `sha256:${hashLicenseCodeSha256(rawActivationKey)}`;
+        const hashedLower = `sha256:${canonicalHash}`;
         const licenseTable = adminClient.from("license_keys") as unknown as {
           select?: (cols: string) => {
             eq?: (col: string, val: string) => {
@@ -4039,6 +4024,7 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
                 data: {
                   id?: string;
                   code?: string;
+                  code_hash?: string;
                   plan?: string;
                   status?: string;
                   assigned_to_email?: string | null;
@@ -4054,6 +4040,7 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
           type LicensePrecheckRow = {
             id?: string;
             code?: string;
+            code_hash?: string;
             plan?: string;
             status?: string;
             assigned_to_email?: string | null;
@@ -4063,21 +4050,42 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
           let keyErr: unknown = null;
           let precheckExecuted = false;
 
-          for (const candidate of [hashedUpper, hashedLower, normalizedKey]) {
-            const selectBuilder = licenseTable.select(
-              "id, code, plan, status, assigned_to_email, expires_at"
-            );
-            const eqBuilder = selectBuilder?.eq?.("code", candidate);
-            if (typeof eqBuilder?.maybeSingle === "function") {
-              precheckExecuted = true;
-              const res = await eqBuilder.maybeSingle();
-              if (res.error) {
-                keyErr = res.error;
-                break;
+          // 1. Lookup canonique par code_hash (tolère 42703/PGRST204 avant migration SQL)
+          const hashSelect = licenseTable.select(
+            "id, code, code_hash, plan, status, assigned_to_email, expires_at"
+          );
+          const hashEq = hashSelect?.eq?.("code_hash", canonicalHash);
+          if (typeof hashEq?.maybeSingle === "function") {
+            precheckExecuted = true;
+            const hashRes = await hashEq.maybeSingle();
+            if (hashRes.error) {
+              const pgCode = String((hashRes.error as Record<string, unknown>)?.code ?? "");
+              if (pgCode !== "42703" && pgCode !== "PGRST204") {
+                keyErr = hashRes.error;
               }
-              if (res.data) {
-                keyRow = res.data;
-                break;
+            } else if (hashRes.data) {
+              keyRow = hashRes.data;
+            }
+          }
+
+          // 2. Fallback explicite de compatibilité (SHA256:<HEX>, sha256:<hex>, legacy plaintext)
+          if (!keyRow && !keyErr) {
+            for (const candidate of [hashedUpper, hashedLower, normalizedKey]) {
+              const selectBuilder = licenseTable.select(
+                "id, code, plan, status, assigned_to_email, expires_at"
+              );
+              const eqBuilder = selectBuilder?.eq?.("code", candidate);
+              if (typeof eqBuilder?.maybeSingle === "function") {
+                precheckExecuted = true;
+                const res = await eqBuilder.maybeSingle();
+                if (res.error) {
+                  keyErr = res.error;
+                  break;
+                }
+                if (res.data) {
+                  keyRow = res.data;
+                  break;
+                }
               }
             }
           }

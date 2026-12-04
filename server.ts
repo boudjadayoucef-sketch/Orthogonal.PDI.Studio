@@ -83,6 +83,7 @@ import {
 } from "./src/server/supabaseSuperAdminSa02Service.js";
 import {
   createSupabaseSuperAdminSa03Service,
+  isRawLicenseHashInput,
   SupabaseAdminSa03Error,
   type SupabaseSuperAdminSa03Service,
 } from "./src/server/supabaseSuperAdminSa03Service.js";
@@ -1069,7 +1070,12 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
             code: "auth/email-identity-mismatch",
           });
         }
-        if (!licenseCode || licenseCode.length < 6 || licenseCode.length > 64) {
+        if (
+          !licenseCode ||
+          licenseCode.length < 6 ||
+          licenseCode.length > 64 ||
+          isRawLicenseHashInput(licenseCode)
+        ) {
           return res.status(400).json({
             error: "Code de licence invalide.",
             code: "license/invalid-code",

@@ -78,6 +78,8 @@ export type Sa03ErrorCode =
   | "commercial/subscription-period-still-valid"
   | "commercial/subscription-revoked-terminal"
   | "commercial/idempotency-key-required"
+  | "commercial/idempotency-key-payload-mismatch"
+  | "commercial/atomic-idempotency-migration-required"
   | "commercial/invalid-plan"
   | "commercial/plan-unchanged"
   | "commercial/invalid-license-id"
@@ -637,10 +639,26 @@ function mapWebhookEventRow(row: Record<string, unknown>): Sa03WebhookEventSumma
   };
 }
 
+const LICENSE_KEYS_SAFE_ADMIN_COLUMNS =
+  "id, code, code_hash, code_masked, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at";
+
+export function normalizeLicenseCodeForHash(rawCode: string): string {
+  return rawCode.trim().toUpperCase();
+}
+
+export function isRawLicenseHashInput(rawCode: string): boolean {
+  const trimmed = rawCode.trim();
+  return /^sha256:/i.test(trimmed) || /^[0-9a-f]{64}$/i.test(trimmed);
+}
+
+export function isCanonicalLicenseCodeHash(value: unknown): boolean {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value.trim());
+}
+
 export function hashLicenseCodeSha256(rawCode: string): string {
   return crypto
     .createHash("sha256")
-    .update(rawCode.trim().toUpperCase(), "utf8")
+    .update(normalizeLicenseCodeForHash(rawCode), "utf8")
     .digest("hex");
 }
 
@@ -652,9 +670,28 @@ export function isHashedLicenseStorageCode(storedCode: string): boolean {
   return /^sha256:[0-9a-f]{64}$/i.test(storedCode.trim());
 }
 
+export function computeSubscriptionIdempotencyRequestHash(params: {
+  actorUserId: string;
+  scope: string;
+  resourceId: string;
+  action: string;
+  plan?: string | null;
+  reason?: string | null;
+}): string {
+  const canonical = [
+    params.actorUserId.trim().toLowerCase(),
+    params.scope.trim(),
+    params.resourceId.trim().toLowerCase(),
+    params.action.trim(),
+    (params.plan ?? "").trim(),
+    (params.reason ?? "").trim(),
+  ].join("\x1f");
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
 export function maskLicenseCodeForDisplay(rawCode: string): string {
   const normalized = rawCode.trim().toUpperCase();
-  if (isHashedLicenseStorageCode(normalized)) {
+  if (isHashedLicenseStorageCode(normalized) || /^[0-9A-F]{64}$/.test(normalized)) {
     return "PDI-****-****-****-****";
   }
   if (normalized.length <= 8) {
@@ -673,7 +710,7 @@ export function maskStoredLicenseCodeForDisplay(
   rowId?: string
 ): string {
   const normalized = storedCode.trim();
-  if (isHashedLicenseStorageCode(normalized)) {
+  if (isHashedLicenseStorageCode(normalized) || /^[0-9a-f]{64}$/i.test(normalized)) {
     const planTag =
       typeof plan === "string" && plan.trim()
         ? plan.trim().slice(0, 4).toUpperCase()
@@ -685,6 +722,14 @@ export function maskStoredLicenseCodeForDisplay(
     return `PDI-${planTag}-****-****-${idTag}`;
   }
   return maskLicenseCodeForDisplay(normalized);
+}
+
+export function deriveLicenseMaskedCode(
+  rawOrStoredCode: string,
+  plan?: string,
+  rowId?: string
+): string {
+  return maskStoredLicenseCodeForDisplay(rawOrStoredCode, plan, rowId);
 }
 
 export function generateCryptographicLicenseCode(plan: Sa03SubscriptionPlan): string {
@@ -748,7 +793,7 @@ function mapLicenseKeyRow(
   };
 }
 
-function computeNextRenewalPeriodEnd(
+export function computeNextRenewalPeriodEnd(
   baseIso: string,
   billingCycle: string
 ): string {
@@ -1491,9 +1536,7 @@ export function createSupabaseSuperAdminSa03Service(
       if (subscription.licenseKeyId) {
         const { data: licRow, error: licErr } = await adminClient
           .from("license_keys")
-          .select(
-            "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at"
-          )
+          .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
           .eq("id", subscription.licenseKeyId)
           .maybeSingle();
         if (licErr) {
@@ -1542,15 +1585,28 @@ export function createSupabaseSuperAdminSa03Service(
       const safeReason = normalizeReason(input.reason);
 
       return withResourceLock(`subscription:${subId}`, async () => {
-        const cleanedKey =
-          action === "renew" ? String(input.idempotencyKey ?? "").trim() : "";
-        if (action === "renew" && !IDEMPOTENCY_KEY_REGEX.test(cleanedKey)) {
+        const rawKey =
+          typeof input.idempotencyKey === "string"
+            ? input.idempotencyKey.trim()
+            : input.idempotencyKey === undefined || input.idempotencyKey === null
+              ? ""
+              : String(input.idempotencyKey).trim();
+
+        if (action === "renew" && !IDEMPOTENCY_KEY_REGEX.test(rawKey)) {
           throw new SupabaseAdminSa03Error(
             "commercial/idempotency-key-required",
             400,
             "Une clé d'idempotence valide (8 à 128 caractères alphanumériques) est obligatoire pour renouveler un abonnement."
           );
         }
+        if (rawKey.length > 0 && !IDEMPOTENCY_KEY_REGEX.test(rawKey)) {
+          throw new SupabaseAdminSa03Error(
+            "commercial/idempotency-key-required",
+            400,
+            "Format de clé d'idempotence invalide (8 à 128 caractères autorisés : A-Z, a-z, 0-9, _, ., :, -)."
+          );
+        }
+        const cleanedKey = rawKey;
 
         const nextPlanInput =
           action === "change_plan" ? String(input.plan ?? "").trim() : null;
@@ -1562,13 +1618,15 @@ export function createSupabaseSuperAdminSa03Service(
           );
         }
 
-        // Chemin SQL atomique transactionnel (disponible si la migration optionnelle SA-03-FIX-01 est déployée)
+        // Chemin SQL atomique transactionnel (obligatoire pour `renew` et toute mutation idempotente)
         const rpcFn = (adminClient as unknown as {
           rpc?: (
             name: string,
             args: Record<string, unknown>
           ) => Promise<{ data: any; error: unknown }>;
         }).rpc;
+
+        let atomicRpcMissing = typeof rpcFn !== "function";
 
         if (typeof rpcFn === "function") {
           const { data: rpcData, error: rpcErr } = await rpcFn.call(
@@ -1604,11 +1662,32 @@ export function createSupabaseSuperAdminSa03Service(
           }
 
           if (rpcErr && !isMissingSqlRpcError(rpcErr)) {
+            const safeMsg = sanitizeSupabaseAdminError(rpcErr);
+            if (/audit/i.test(safeMsg)) {
+              throw new SupabaseAdminSa03Error(
+                "admin/audit-write-failed",
+                503,
+                `Transaction d'abonnement annulée par PostgreSQL : l'écriture dans public.audit_logs a échoué (${safeMsg}).`
+              );
+            }
             throwDatabaseError(
               rpcErr,
               "Échec de la RPC transactionnelle sa03_mutate_subscription_atomic"
             );
           }
+
+          if (rpcErr && isMissingSqlRpcError(rpcErr)) {
+            atomicRpcMissing = true;
+          }
+        }
+
+        // Fail-closed strict : aucune idempotence simulée par scan de `audit_logs`
+        if (atomicRpcMissing && (action === "renew" || cleanedKey.length > 0)) {
+          throw new SupabaseAdminSa03Error(
+            "commercial/atomic-idempotency-migration-required",
+            503,
+            "Idempotence atomique SQL indisponible : la RPC sa03_mutate_subscription_atomic (SA-03-FIX-01-R2) est requise pour cette mutation."
+          );
         }
 
         const { data: existing, error: fetchErr } = await adminClient
@@ -1646,32 +1725,10 @@ export function createSupabaseSuperAdminSa03Service(
           );
         }
 
-        const checkRenewalAuditReplay = async (): Promise<boolean> => {
-          const { data: priorAudits, error: auditLookupErr } = await adminClient
-            .from("audit_logs")
-            .select("id, metadata")
-            .eq("resource_type", "subscriptions")
-            .eq("resource_id", subId)
-            .eq("event_type", "commercial_subscription_renewed")
-            .order("created_at", { ascending: false })
-            .limit(500);
-
-          if (auditLookupErr) {
-            throwDatabaseError(
-              auditLookupErr,
-              "Impossible de vérifier l'idempotence du renouvellement"
-            );
-          }
-
-          return (priorAudits ?? []).some(
-            (a: any) => a?.metadata?.idempotencyKey === cleanedKey
-          );
-        };
-
         let updatePatch: Record<string, unknown> = {};
         let eventType = "";
         let auditSeverity: "info" | "warning" | "critical" = "warning";
-        let idempotencyKeyUsed: string | null = null;
+        const idempotencyKeyUsed: string | null = null;
 
         if (action === "suspend") {
           if (!isAllowedSubscriptionStatusTransition(prevStatus, "suspended")) {
@@ -1746,53 +1803,11 @@ export function createSupabaseSuperAdminSa03Service(
           eventType = "commercial_subscription_reactivated";
           auditSeverity = "info";
         } else if (action === "renew") {
-          if (
-            prevCycle === "lifetime" ||
-            !["active", "past_due", "expired"].includes(prevStatus)
-          ) {
-            throw new SupabaseAdminSa03Error(
-              "commercial/invalid-subscription-transition",
-              409,
-              `Renouvellement interdit pour un abonnement '${prevStatus}' (${prevCycle}).`
-            );
-          }
-
-          if (await checkRenewalAuditReplay()) {
-            const summary = await buildSubscriptionSummary(prevRow);
-            return {
-              subscription: summary,
-              auditRecorded: true,
-              idempotentReplay: true,
-            };
-          }
-
-          const entitlement = await resolveSubscriptionEntitlement(prevRow, prevPlan);
-          if (!entitlement.hasConfirmedPayment && !entitlement.hasActiveLicense) {
-            throw new SupabaseAdminSa03Error(
-              "commercial/confirmed-payment-required",
-              409,
-              "Renouvellement refusé : aucun paiement serveur confirmé (completed) ou licence active vérifiée."
-            );
-          }
-
-          const endMs = Date.parse(prevPeriodEnd);
-          const baseStartIso =
-            !Number.isNaN(endMs) && endMs > nowMs ? prevPeriodEnd : nowIso;
-          const nextPeriodEndIso = computeNextRenewalPeriodEnd(
-            baseStartIso,
-            prevCycle
+          throw new SupabaseAdminSa03Error(
+            "commercial/atomic-idempotency-migration-required",
+            503,
+            "Idempotence atomique SQL indisponible pour le renouvellement d'abonnement."
           );
-
-          updatePatch = {
-            status: "active",
-            current_period_start: baseStartIso,
-            current_period_end: nextPeriodEndIso,
-            canceled_at: null,
-            updated_at: nowIso,
-          };
-          eventType = "commercial_subscription_renewed";
-          auditSeverity = "info";
-          idempotencyKeyUsed = cleanedKey;
         } else if (action === "change_plan") {
           const nextPlan = String(nextPlanInput ?? "");
           if (!isValidSa03SubscriptionPlan(nextPlan)) {
@@ -1862,23 +1877,6 @@ export function createSupabaseSuperAdminSa03Service(
           throwDatabaseError(updErr, "Échec de mise à jour de public.subscriptions");
         }
         if (Array.isArray(updRows) && updRows.length === 0) {
-          if (action === "renew" && (await checkRenewalAuditReplay())) {
-            const { data: freshRow } = await adminClient
-              .from("subscriptions")
-              .select(
-                "id, user_id, plan, billing_cycle, status, provider, provider_subscription_id, license_key_id, current_period_start, current_period_end, canceled_at, created_at, updated_at"
-              )
-              .eq("id", subId)
-              .maybeSingle();
-            const summary = await buildSubscriptionSummary(
-              (freshRow as Record<string, unknown>) ?? prevRow
-            );
-            return {
-              subscription: summary,
-              auditRecorded: true,
-              idempotentReplay: true,
-            };
-          }
           throw new SupabaseAdminSa03Error(
             "commercial/concurrent-mutation-conflict",
             409,
@@ -2053,10 +2051,7 @@ export function createSupabaseSuperAdminSa03Service(
 
       let qb: any = adminClient
         .from("license_keys")
-        .select(
-          "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at",
-          { count: "exact" }
-        );
+        .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS, { count: "exact" });
 
       if (query.status && query.status !== "all") {
         qb = qb.eq("status", query.status);
@@ -2065,20 +2060,22 @@ export function createSupabaseSuperAdminSa03Service(
         qb = qb.eq("plan", query.plan);
       }
       if (safeSearch) {
-        // Recherche exacte par hash si l'opérateur saisit un code complet (zéro ilike sur le hash pour éviter tout oracle)
+        // Recherche exacte par hash si l'opérateur saisit un code complet (zéro ilike sur code/code_hash)
         const looksLikeFullCode =
           !/\s/.test(rawSearch) &&
           !rawSearch.includes("@") &&
           rawSearch.length >= 6 &&
           rawSearch.length <= 64 &&
-          !/^sha256:/i.test(rawSearch) &&
+          !isRawLicenseHashInput(rawSearch) &&
           !/^[0-9a-f]{32,}$/i.test(rawSearch);
 
         if (looksLikeFullCode) {
+          const canonicalHash = hashLicenseCodeSha256(rawSearch);
           const hashedUpper = toHashedLicenseStorageCode(rawSearch);
-          const hashedLower = `sha256:${hashLicenseCodeSha256(rawSearch)}`;
+          const hashedLower = `sha256:${canonicalHash}`;
           const legacyUpper = rawSearch.replace(/[^A-Za-z0-9_-]/g, "").toUpperCase();
           const codeFilters = [
+            `code_hash.eq.${canonicalHash}`,
             `code.eq.${hashedUpper}`,
             `code.eq.${hashedLower}`,
             ...(legacyUpper.length >= 6 ? [`code.eq.${legacyUpper}`] : []),
@@ -2204,6 +2201,7 @@ export function createSupabaseSuperAdminSa03Service(
 
       const safeReason = normalizeReason(input.reason);
       const generatedCode = generateCryptographicLicenseCode(plan);
+      const canonicalCodeHash = hashLicenseCodeSha256(generatedCode);
       const storedCodeHash = toHashedLicenseStorageCode(generatedCode);
       const safeMasked = maskLicenseCodeForDisplay(generatedCode);
       const nowIso = new Date().toISOString();
@@ -2212,6 +2210,8 @@ export function createSupabaseSuperAdminSa03Service(
         .from("license_keys")
         .insert({
           code: storedCodeHash,
+          code_hash: canonicalCodeHash,
+          code_masked: safeMasked,
           type,
           plan,
           status: "generated",
@@ -2222,9 +2222,7 @@ export function createSupabaseSuperAdminSa03Service(
           created_at: nowIso,
           updated_at: nowIso,
         })
-        .select(
-          "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at"
-        )
+        .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
         .single();
 
       if (insertErr) {
@@ -2238,7 +2236,7 @@ export function createSupabaseSuperAdminSa03Service(
         throwDatabaseError(insertErr, "Impossible de créer la clé de licence");
       }
 
-      const createdRow = inserted as Record<string, unknown>;
+      const createdRow = (inserted ?? {}) as Record<string, unknown>;
       const createdId = String(createdRow.id ?? "");
       if (!createdId) {
         throw new SupabaseAdminSa03Error(
@@ -2248,15 +2246,59 @@ export function createSupabaseSuperAdminSa03Service(
         );
       }
 
-      // Vérification post-écriture : la ligne en base ne doit jamais contenir le code en clair
+      const compensateCreatedLicenseRow = async (
+        reasonMessage: string,
+        failureError: SupabaseAdminSa03Error
+      ): Promise<never> => {
+        const { error: delErr } = await adminClient
+          .from("license_keys")
+          .delete()
+          .eq("id", createdId);
+        const { data: stillExists, error: readBackErr } = await adminClient
+          .from("license_keys")
+          .select("id")
+          .eq("id", createdId)
+          .maybeSingle();
+
+        if (delErr || readBackErr || Boolean(stillExists)) {
+          await emitReconciliationAlertBestEffort({
+            actorSession: input.actorSession,
+            targetUserId: assignedUserId ?? input.actorSession.userId,
+            resourceType: "license_keys",
+            resourceId: createdId,
+            operation: "license_key_create",
+            reasonMessage,
+          });
+          throw new SupabaseAdminSa03Error(
+            "admin/rollback-failed",
+            503,
+            "Échec critique : la suppression compensatoire de la clé de licence a échoué ; réconciliation requise."
+          );
+        }
+
+        throw failureError;
+      };
+
+      // Vérification post-écriture stricte des 3 colonnes canoniques (code, code_hash, code_masked)
+      const storedRowCode = String(createdRow.code ?? "");
+      const storedRowCodeHash = String(createdRow.code_hash ?? "");
+      const storedRowCodeMasked = String(createdRow.code_masked ?? "");
+
       if (
-        String(createdRow.code ?? "") !== storedCodeHash ||
-        String(createdRow.code ?? "") === generatedCode
+        storedRowCode !== storedCodeHash ||
+        storedRowCode === generatedCode ||
+        storedRowCodeHash !== canonicalCodeHash ||
+        !isCanonicalLicenseCodeHash(storedRowCodeHash) ||
+        storedRowCodeMasked !== safeMasked ||
+        !storedRowCodeMasked.includes("****")
       ) {
-        throw new SupabaseAdminSa03Error(
-          "admin/mutation-verification-failed",
-          503,
-          "Incohérence de sécurité : la clé stockée doit être strictement hachée."
+        return compensateCreatedLicenseRow(
+          "Compensating delete triggered after post-write canonical license storage verification failed",
+          new SupabaseAdminSa03Error(
+            "admin/mutation-verification-failed",
+            503,
+            "Incohérence de sécurité post-écriture : code, code_hash et code_masked doivent être tous renseignés sous forme hachée canonique."
+          )
         );
       }
 
@@ -2277,40 +2319,18 @@ export function createSupabaseSuperAdminSa03Service(
             codeMasked: safeMasked,
             hashAlgorithm: "sha256",
             keyStoredHashed: true,
+            canonicalHashStored: true,
             ...(safeReason ? { reason: safeReason } : {}),
           },
         });
       } catch {
-        const { error: delErr } = await adminClient
-          .from("license_keys")
-          .delete()
-          .eq("id", createdId);
-        const { data: stillExists, error: readBackErr } = await adminClient
-          .from("license_keys")
-          .select("id")
-          .eq("id", createdId)
-          .maybeSingle();
-
-        if (delErr || readBackErr || Boolean(stillExists)) {
-          await emitReconciliationAlertBestEffort({
-            actorSession: input.actorSession,
-            targetUserId: assignedUserId ?? input.actorSession.userId,
-            resourceType: "license_keys",
-            resourceId: createdId,
-            operation: "license_key_create",
-            reasonMessage: "Compensating delete verification failed after audit error",
-          });
-          throw new SupabaseAdminSa03Error(
-            "admin/rollback-failed",
+        return compensateCreatedLicenseRow(
+          "Compensating delete verification failed after audit error",
+          new SupabaseAdminSa03Error(
+            "admin/audit-write-failed",
             503,
-            "Échec critique : la suppression compensatoire de la clé de licence après erreur d'audit a échoué ; réconciliation requise."
-          );
-        }
-
-        throw new SupabaseAdminSa03Error(
-          "admin/audit-write-failed",
-          503,
-          "Création de clé annulée et supprimée : l'écriture obligatoire dans public.audit_logs a échoué."
+            "Création de clé annulée et supprimée : l'écriture obligatoire dans public.audit_logs a échoué."
+          )
         );
       }
 
@@ -2350,9 +2370,7 @@ export function createSupabaseSuperAdminSa03Service(
       return withResourceLock(`license:${licenseId}`, async () => {
         const { data: existing, error: fetchErr } = await adminClient
           .from("license_keys")
-          .select(
-            "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at"
-          )
+          .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
           .eq("id", licenseId)
           .maybeSingle();
 
@@ -2485,9 +2503,7 @@ export function createSupabaseSuperAdminSa03Service(
 
         const { data: verifiedRow, error: verifyErr } = await adminClient
           .from("license_keys")
-          .select(
-            "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at"
-          )
+          .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
           .eq("id", licenseId)
           .maybeSingle();
 
@@ -2511,11 +2527,15 @@ export function createSupabaseSuperAdminSa03Service(
         }
 
         const storedCode = String(verifiedRow.code ?? "");
-        const safeMasked = maskStoredLicenseCodeForDisplay(
-          storedCode,
-          String(verifiedRow.plan ?? ""),
-          licenseId
-        );
+        const safeMasked =
+          typeof verifiedRow.code_masked === "string" &&
+          verifiedRow.code_masked.trim().length > 0
+            ? verifiedRow.code_masked.trim()
+            : maskStoredLicenseCodeForDisplay(
+                storedCode,
+                String(verifiedRow.plan ?? ""),
+                licenseId
+              );
         try {
           await recordSupabaseAdminAuditEvent(adminClient, {
             actorSession: input.actorSession,
@@ -2530,7 +2550,9 @@ export function createSupabaseSuperAdminSa03Service(
               newStatus: verifiedRow.status,
               assignedToEmail: verifiedRow.assigned_to_email ?? null,
               codeMasked: safeMasked,
-              keyStoredHashed: isHashedLicenseStorageCode(storedCode),
+              keyStoredHashed:
+                isCanonicalLicenseCodeHash(verifiedRow.code_hash) ||
+                isHashedLicenseStorageCode(storedCode),
               ...(safeReason ? { reason: safeReason } : {}),
             },
           });
@@ -2596,7 +2618,11 @@ export function createSupabaseSuperAdminSa03Service(
     async validateLicenseKey(input) {
       const cleanCode =
         typeof input.licenseCode === "string" ? input.licenseCode.trim() : "";
-      if (cleanCode.length < 6 || cleanCode.length > 64) {
+      if (
+        cleanCode.length < 6 ||
+        cleanCode.length > 64 ||
+        isRawLicenseHashInput(cleanCode)
+      ) {
         return {
           valid: false,
           code: "license/invalid-code",
@@ -2604,29 +2630,54 @@ export function createSupabaseSuperAdminSa03Service(
         };
       }
 
+      const canonicalHash = hashLicenseCodeSha256(cleanCode);
       const hashedUpper = toHashedLicenseStorageCode(cleanCode);
-      const hashedLower = `sha256:${hashLicenseCodeSha256(cleanCode)}`;
-      const legacyPlain = cleanCode.toUpperCase();
-
-      const cols =
-        "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at";
+      const hashedLower = `sha256:${canonicalHash}`;
+      const legacyPlain = normalizeLicenseCodeForHash(cleanCode);
 
       let found: Record<string, unknown> | null = null;
-      for (const candidate of [hashedUpper, hashedLower, legacyPlain]) {
-        const { data, error } = await adminClient
-          .from("license_keys")
-          .select(cols)
-          .eq("code", candidate)
-          .maybeSingle();
-        if (error) {
+
+      // 1. Lookup canonique sur code_hash (tolère l'absence de colonne avant migration SQL)
+      const { data: canonicalRow, error: canonicalErr } = await adminClient
+        .from("license_keys")
+        .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
+        .eq("code_hash", canonicalHash)
+        .maybeSingle();
+
+      if (canonicalErr) {
+        const pgCode = String(
+          (canonicalErr as unknown as Record<string, unknown>)?.code ?? ""
+        );
+        if (pgCode !== "42703" && pgCode !== "PGRST204") {
           throwDatabaseError(
-            error,
+            canonicalErr,
             "Impossible de valider la clé de licence côté serveur"
           );
         }
-        if (data) {
-          found = data as Record<string, unknown>;
-          break;
+      } else if (canonicalRow) {
+        found = canonicalRow as Record<string, unknown>;
+      }
+
+      // 2. Compatibilité ascendante explicite sans réécriture silencieuse (SHA256:<HEX>, sha256:<hex>, legacy plaintext)
+      if (!found) {
+        const legacyCols =
+          "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at";
+        for (const candidate of [hashedUpper, hashedLower, legacyPlain]) {
+          const { data, error } = await adminClient
+            .from("license_keys")
+            .select(legacyCols)
+            .eq("code", candidate)
+            .maybeSingle();
+          if (error) {
+            throwDatabaseError(
+              error,
+              "Impossible de valider la clé de licence côté serveur"
+            );
+          }
+          if (data) {
+            found = data as Record<string, unknown>;
+            break;
+          }
         }
       }
 
@@ -2639,21 +2690,26 @@ export function createSupabaseSuperAdminSa03Service(
       }
 
       const summary = mapLicenseKeyRow(found);
-      if (summary.status !== "generated") {
+      if (summary.status === "revoked") {
         return {
           valid: false,
-          code:
-            summary.status === "revoked"
-              ? "commercial/license-terminal-state"
-              : "license/already-used",
+          code: "commercial/license-terminal-state",
           licenseKey: summary,
         };
       }
 
-      if (summary.isExpiredAtNow) {
+      if (summary.status === "expired" || summary.isExpiredAtNow) {
         return {
           valid: false,
           code: "license/expired",
+          licenseKey: summary,
+        };
+      }
+
+      if (summary.status !== "generated") {
+        return {
+          valid: false,
+          code: "license/already-used",
           licenseKey: summary,
         };
       }

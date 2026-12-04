@@ -34,10 +34,14 @@ import { Sa03SubscriptionsSection } from "../../pdi/superadmin/Sa03Subscriptions
 import { Sa03LicenseKeysSection } from "../../pdi/superadmin/Sa03LicenseKeysSection";
 import { Sa03CommercialVisitsSection } from "../../pdi/superadmin/Sa03CommercialVisitsSection";
 import {
+  computeNextRenewalPeriodEnd,
+  computeSubscriptionIdempotencyRequestHash,
   createSupabaseSuperAdminSa03Service,
   generateCryptographicLicenseCode,
   hashLicenseCodeSha256,
+  isCanonicalLicenseCodeHash,
   isHashedLicenseStorageCode,
+  isRawLicenseHashInput,
   maskLicenseCodeForDisplay,
   maskStoredLicenseCodeForDisplay,
   toHashedLicenseStorageCode,
@@ -105,6 +109,7 @@ function createInMemorySupabaseSa03Client(seed: {
   license_keys: Array<Record<string, any>>;
   commercial_visits: Array<Record<string, any>>;
   audit_logs?: Array<Record<string, any>>;
+  admin_idempotency_keys?: Array<Record<string, any>>;
   failAuditInsert?: boolean;
 }) {
   const db: Record<string, Array<Record<string, any>>> = {
@@ -115,12 +120,15 @@ function createInMemorySupabaseSa03Client(seed: {
     license_keys: seed.license_keys.map((r) => ({ ...r })),
     commercial_visits: seed.commercial_visits.map((r) => ({ ...r })),
     audit_logs: (seed.audit_logs ?? []).map((r) => ({ ...r })),
+    admin_idempotency_keys: (seed.admin_idempotency_keys ?? []).map((r) => ({ ...r })),
   };
 
   let failAuditFlag = Boolean(seed.failAuditInsert);
   let failRollbackAfterAuditFailure = false;
   let failNextRollbackWrite = false;
   let forceDuplicateLicenseInsertOnce = false;
+  let forceMissingCanonicalColumnsOnInsertOnce = false;
+  let atomicRpcEnabled = true;
 
   function makeQueryBuilder(table: string) {
     let filters: Array<(row: Record<string, any>) => boolean> = [];
@@ -313,11 +321,16 @@ function createInMemorySupabaseSa03Client(seed: {
               }).then(onFulfilled, onRejected),
           };
         }
-        const record = {
+        const record: Record<string, any> = {
           id: row.id ?? crypto.randomUUID(),
           created_at: row.created_at ?? new Date().toISOString(),
           ...row,
         };
+        if (table === "license_keys" && forceMissingCanonicalColumnsOnInsertOnce) {
+          forceMissingCanonicalColumnsOnInsertOnce = false;
+          delete record.code_hash;
+          delete record.code_masked;
+        }
         db[table].push(record);
         return {
           select: (cols?: string) => {
@@ -363,8 +376,379 @@ function createInMemorySupabaseSa03Client(seed: {
     armDuplicateLicenseInsertOnce() {
       forceDuplicateLicenseInsertOnce = true;
     },
+    armMissingCanonicalColumnsOnLicenseInsertOnce() {
+      forceMissingCanonicalColumnsOnInsertOnce = true;
+    },
+    setAtomicRpcEnabled(flag: boolean) {
+      atomicRpcEnabled = flag;
+    },
     from(table: string) {
       return makeQueryBuilder(table);
+    },
+    async rpc(fnName: string, args: Record<string, unknown>) {
+      if (fnName !== "sa03_mutate_subscription_atomic" || !atomicRpcEnabled) {
+        return {
+          data: null,
+          error: {
+            code: "42883",
+            message: `function public.${fnName} does not exist`,
+          },
+        };
+      }
+
+      const actorId = String(args.p_actor_user_id ?? "");
+      const subId = String(args.p_subscription_id ?? "");
+      const action = String(args.p_action ?? "").trim();
+      const planArg =
+        typeof args.p_plan === "string" && args.p_plan.trim()
+          ? args.p_plan.trim()
+          : null;
+      const reasonArg =
+        typeof args.p_reason === "string" && args.p_reason.trim()
+          ? args.p_reason.trim()
+          : null;
+      const idempKey =
+        typeof args.p_idempotency_key === "string"
+          ? args.p_idempotency_key.trim()
+          : "";
+
+      const actor = db.profiles.find((p) => p.id === actorId);
+      if (!actor || actor.role !== "super_admin" || actor.status !== "active") {
+        return {
+          data: {
+            ok: false,
+            statusCode: 403,
+            code: "admin/unverified-actor-session",
+            error: "Forbidden: Verified active super_admin session required.",
+          },
+          error: null,
+        };
+      }
+
+      const scope = `subscription_${action}`;
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const requestHash = computeSubscriptionIdempotencyRequestHash({
+        actorUserId: actorId,
+        scope,
+        resourceId: subId,
+        action,
+        plan: planArg,
+        reason: reasonArg,
+      });
+
+      if (idempKey) {
+        db.admin_idempotency_keys = db.admin_idempotency_keys.filter(
+          (k) =>
+            !(
+              k.actor_user_id === actorId &&
+              k.idempotency_key === idempKey &&
+              Date.parse(String(k.expires_at ?? "")) <= nowMs
+            )
+        );
+        const existingIdemp = db.admin_idempotency_keys.find(
+          (k) => k.actor_user_id === actorId && k.idempotency_key === idempKey
+        );
+        if (existingIdemp) {
+          if (
+            existingIdemp.scope !== scope ||
+            existingIdemp.resource_id !== subId ||
+            existingIdemp.request_hash !== requestHash
+          ) {
+            return {
+              data: {
+                ok: false,
+                statusCode: 409,
+                code: "commercial/idempotency-key-payload-mismatch",
+                error:
+                  "Conflit d'idempotence : cette clé a déjà été utilisée avec un autre payload ou une autre ressource.",
+              },
+              error: null,
+            };
+          }
+          return {
+            data: {
+              ok: true,
+              statusCode: 200,
+              idempotentReplay: true,
+              subscription: { ...(existingIdemp.result_snapshot?.subscription ?? {}) },
+            },
+            error: null,
+          };
+        }
+      }
+
+      const subIdx = db.subscriptions.findIndex((s) => s.id === subId);
+      if (subIdx === -1) {
+        return {
+          data: {
+            ok: false,
+            statusCode: 404,
+            code: "commercial/subscription-not-found",
+            error: "Abonnement introuvable.",
+          },
+          error: null,
+        };
+      }
+
+      const sub = db.subscriptions[subIdx];
+      const prevStatus = String(sub.status ?? "");
+      const prevPlan = String(sub.plan ?? "");
+      const prevCycle = String(sub.billing_cycle ?? "");
+      const prevEnd = String(sub.current_period_end ?? "");
+
+      if (prevStatus === "revoked") {
+        return {
+          data: {
+            ok: false,
+            statusCode: 409,
+            code: "commercial/subscription-revoked-terminal",
+            error: "Un abonnement révoqué est terminal.",
+          },
+          error: null,
+        };
+      }
+
+      const hasEntitlement = (requiredPlan: string) => {
+        const pay = db.payments.some(
+          (p) =>
+            p.user_id === sub.user_id &&
+            p.status === "completed" &&
+            (!p.subscription_id || p.subscription_id === sub.id) &&
+            p.plan === requiredPlan
+        );
+        const lic =
+          sub.license_key_id &&
+          db.license_keys.some(
+            (lk) =>
+              lk.id === sub.license_key_id &&
+              lk.status === "active" &&
+              Date.parse(String(lk.expires_at ?? "")) > nowMs &&
+              lk.plan === requiredPlan
+          );
+        return Boolean(pay || lic);
+      };
+
+      const nextSub: Record<string, unknown> = { ...sub, updated_at: nowIso };
+      let eventType = "";
+      let severity = "warning";
+
+      if (action === "suspend") {
+        if (!isAllowedSubscriptionStatusTransition(prevStatus, "suspended")) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/invalid-subscription-transition",
+              error: "Transition suspend interdite.",
+            },
+            error: null,
+          };
+        }
+        nextSub.status = "suspended";
+        eventType = "commercial_subscription_suspended";
+      } else if (action === "cancel") {
+        if (!isAllowedSubscriptionStatusTransition(prevStatus, "canceled")) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/invalid-subscription-transition",
+              error: "Transition cancel interdite.",
+            },
+            error: null,
+          };
+        }
+        nextSub.status = "canceled";
+        nextSub.canceled_at = nowIso;
+        eventType = "commercial_subscription_canceled";
+      } else if (action === "expire") {
+        if (!isAllowedSubscriptionStatusTransition(prevStatus, "expired")) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/invalid-subscription-transition",
+              error: "Transition expire interdite.",
+            },
+            error: null,
+          };
+        }
+        if (prevCycle === "lifetime" || (prevEnd && Date.parse(prevEnd) > nowMs)) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/subscription-period-still-valid",
+              error: "Échéance non atteinte.",
+            },
+            error: null,
+          };
+        }
+        nextSub.status = "expired";
+        eventType = "commercial_subscription_expired";
+      } else if (action === "reactivate") {
+        if (!isAllowedSubscriptionStatusTransition(prevStatus, "active")) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/invalid-subscription-transition",
+              error: "Transition reactivate interdite.",
+            },
+            error: null,
+          };
+        }
+        if (prevCycle !== "lifetime" && prevEnd && Date.parse(prevEnd) <= nowMs) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/invalid-subscription-transition",
+              error: "Période déjà échue.",
+            },
+            error: null,
+          };
+        }
+        if (!hasEntitlement(prevPlan)) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/confirmed-payment-required",
+              error: "Paiement confirmé ou licence active requis.",
+            },
+            error: null,
+          };
+        }
+        nextSub.status = "active";
+        nextSub.canceled_at = null;
+        eventType = "commercial_subscription_reactivated";
+        severity = "info";
+      } else if (action === "renew") {
+        if (prevCycle === "lifetime" || !["active", "past_due", "expired"].includes(prevStatus)) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/invalid-subscription-transition",
+              error: "Renouvellement interdit.",
+            },
+            error: null,
+          };
+        }
+        if (!hasEntitlement(prevPlan)) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/confirmed-payment-required",
+              error: "Paiement confirmé ou licence active requis.",
+            },
+            error: null,
+          };
+        }
+        const baseStart = prevEnd && Date.parse(prevEnd) > nowMs ? prevEnd : nowIso;
+        nextSub.status = "active";
+        nextSub.current_period_start = baseStart;
+        nextSub.current_period_end = computeNextRenewalPeriodEnd(baseStart, prevCycle);
+        nextSub.canceled_at = null;
+        eventType = "commercial_subscription_renewed";
+        severity = "info";
+      } else if (action === "change_plan") {
+        const nextPlan = planArg ?? "";
+        const ranks: Record<string, number> = { basic: 1, pro: 2, team: 3, enterprise: 4 };
+        if (!ranks[nextPlan]) {
+          return {
+            data: { ok: false, statusCode: 400, code: "commercial/invalid-plan", error: "Plan invalide." },
+            error: null,
+          };
+        }
+        if (nextPlan === prevPlan) {
+          return {
+            data: { ok: false, statusCode: 400, code: "commercial/plan-unchanged", error: "Plan inchangé." },
+            error: null,
+          };
+        }
+        if (prevStatus === "expired") {
+          return {
+            data: { ok: false, statusCode: 409, code: "commercial/invalid-subscription-transition", error: "Abonnement expiré." },
+            error: null,
+          };
+        }
+        if (ranks[nextPlan] > (ranks[prevPlan] ?? 0) && !hasEntitlement(nextPlan)) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "commercial/confirmed-payment-required",
+              error: "Montée en gamme refusée sans paiement confirmé.",
+            },
+            error: null,
+          };
+        }
+        nextSub.plan = nextPlan;
+        eventType = "commercial_subscription_plan_changed";
+      }
+
+      if (failAuditFlag) {
+        return {
+          data: null,
+          error: { message: "simulated audit_logs failure inside sa03_mutate_subscription_atomic" },
+        };
+      }
+
+      db.subscriptions[subIdx] = nextSub;
+      if (idempKey) {
+        db.admin_idempotency_keys.push({
+          id: crypto.randomUUID(),
+          scope,
+          resource_id: subId,
+          idempotency_key: idempKey,
+          actor_user_id: actorId,
+          request_hash: requestHash,
+          outcome: "completed",
+          result_snapshot: {
+            subscription: { ...nextSub },
+            status: nextSub.status,
+            plan: nextSub.plan,
+            currentPeriodEnd: nextSub.current_period_end,
+          },
+          created_at: nowIso,
+          expires_at: new Date(nowMs + 30 * 86_400_000).toISOString(),
+        });
+      }
+      db.audit_logs.push({
+        id: crypto.randomUUID(),
+        actor_user_id: actorId,
+        target_user_id: sub.user_id,
+        event_type: eventType,
+        resource_type: "subscriptions",
+        resource_id: subId,
+        severity,
+        metadata: {
+          action,
+          previousStatus: prevStatus,
+          newStatus: nextSub.status,
+          previousPlan: prevPlan,
+          newPlan: nextSub.plan,
+          previousPeriodEnd: prevEnd,
+          newPeriodEnd: nextSub.current_period_end,
+          ...(idempKey ? { idempotencyKey: idempKey, requestHash } : {}),
+          ...(reasonArg ? { reason: reasonArg } : {}),
+        },
+        created_at: nowIso,
+      });
+
+      return {
+        data: {
+          ok: true,
+          statusCode: 200,
+          idempotentReplay: false,
+          subscription: { ...nextSub },
+        },
+        error: null,
+      };
     },
   };
 }
@@ -1247,12 +1631,14 @@ describe("SA-03 — B. Intégration HTTP Express : Autorisation, Paiements, Abon
     expect((createJson.licenseKey as Record<string, unknown>).codeHashPrefix).toBeUndefined();
     expect(createJson.licenseKey.assignedUserId).toBe(CLIENT_UUID);
 
-    // La base stocke exclusivement l'empreinte SHA256:<HEX> (jamais le plaintext)
+    // La base stocke les 3 champs canoniques : code (SHA256:<HEX>), code_hash (64 hex minuscules) et code_masked
     const persistedRow = mockClient.db.license_keys.find(
       (k) => k.id === createJson.licenseKey.id
     );
     expect(persistedRow).toBeDefined();
     expect(persistedRow?.code).toBe(toHashedLicenseStorageCode(createJson.issuedCode));
+    expect(persistedRow?.code_hash).toBe(hashLicenseCodeSha256(createJson.issuedCode));
+    expect(persistedRow?.code_masked).toBe(createJson.licenseKey.codeMasked);
     expect(persistedRow?.code).not.toContain(createJson.issuedCode);
 
     // L'audit ne contient JAMAIS ni la clé en clair ni son empreinte brute
@@ -1264,6 +1650,7 @@ describe("SA-03 — B. Intégration HTTP Express : Autorisation, Paiements, Abon
       hashLicenseCodeSha256(createJson.issuedCode)
     );
     expect(latestAudit.metadata.keyStoredHashed).toBe(true);
+    expect(latestAudit.metadata.canonicalHashStored).toBe(true);
     expect(latestAudit.metadata.hashAlgorithm).toBe("sha256");
 
     // La liste masque les codes complets et n'expose aucun hash
@@ -1281,7 +1668,7 @@ describe("SA-03 — B. Intégration HTTP Express : Autorisation, Paiements, Abon
     );
     expect(JSON.stringify(listJson)).not.toContain("codeHashPrefix");
 
-    // Recherche exacte par le code complet via comparaison d'empreinte serveur
+    // Recherche exacte par le code complet via comparaison d'empreinte serveur (code_hash)
     const searchByCodeRes = await fetch(
       `${baseUrl}/api/admin/supabase/commercial/license-keys?search=${encodeURIComponent(createJson.issuedCode)}`,
       {
@@ -1292,6 +1679,16 @@ describe("SA-03 — B. Intégration HTTP Express : Autorisation, Paiements, Abon
     const searchByCodeJson = await searchByCodeRes.json();
     expect(searchByCodeJson.items.some((k: any) => k.id === createJson.licenseKey.id)).toBe(true);
     expect(JSON.stringify(searchByCodeJson)).not.toContain(createJson.issuedCode);
+
+    // Anti-hash-oracle : rechercher une empreinte SHA-256 brute ne retourne pas la clé
+    const searchByHashRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/license-keys?search=${encodeURIComponent(hashLicenseCodeSha256(createJson.issuedCode))}`,
+      {
+        headers: { Authorization: `Bearer ${superAdminToken}` },
+      }
+    );
+    expect(searchByHashRes.status).toBe(200);
+    expect((await searchByHashRes.json()).items).toHaveLength(0);
 
     // Attribution + Révocation sur LIC_GENERATED_UUID
     const assignRes = await fetch(
@@ -1595,15 +1992,17 @@ describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-0
     await expect(db.exec(proposedSql)).resolves.not.toThrow();
   });
 
-  it("C3. vérifie SA-03_FIX01_LICENSE_HASH_AND_IDEMPOTENCY.sql sur PGlite : backfill hash irréversible, activation sans fuite de code, idempotence atomique et rollback SQL", async () => {
+  it("C3. vérifie SA-03_FIX01_LICENSE_HASH_AND_IDEMPOTENCY.sql (R2) sur PGlite : idempotence de réexécution, contraintes strictes, anti-pass-the-hash, request_hash mismatch, snapshot replay et privilèges", async () => {
     await setSession("service_role", null);
     const fix01Sql = fs.readFileSync(
       path.join(ROOT, "docs/migrations/SA-03_FIX01_LICENSE_HASH_AND_IDEMPOTENCY.sql"),
       "utf8"
     );
     await expect(db.exec(fix01Sql)).resolves.not.toThrow();
+    // Réexécution idempotente complète
+    await expect(db.exec(fix01Sql)).resolves.not.toThrow();
 
-    // 1. Backfill : aucune clé en clair restante, hash SHA-256 unique et code_masked renseigné
+    // 1. Backfill : aucune clé en clair restante, hash SHA-256 unique, NOT NULL, CHECK inter-colonnes et code_masked renseigné
     const keyRows = await db.query<{
       id: string;
       code: string;
@@ -1614,10 +2013,54 @@ describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-0
     for (const row of keyRows.rows) {
       expect(row.code).toMatch(/^SHA256:[0-9A-F]{64}$/);
       expect(row.code_hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(row.code).toBe(`SHA256:${row.code_hash.toUpperCase()}`);
       expect(row.code_masked).toContain("****");
     }
 
-    // 2. Activation via activate_license_key_atomic avec la clé en clair : succès + zéro fuite de code/code_hash
+    // Contraintes SQL NOT NULL + UNIQUE + CHECK actives sur license_keys
+    await expect(
+      db.query(
+        `INSERT INTO public.license_keys (code, code_hash, code_masked, type, plan, expires_at)
+         VALUES ($1, $2, 'PDI-PRO-****-****-DUP1', 'YEARLY', 'pro', now() + interval '10 days')`,
+        [keyRows.rows[0].code, keyRows.rows[0].code_hash]
+      )
+    ).rejects.toThrow(/unique constraint|duplicate key/i);
+
+    await expect(
+      db.query(
+        `INSERT INTO public.license_keys (code, code_hash, code_masked, type, plan, expires_at)
+         VALUES ('SHA256:${"A".repeat(64)}', '${"b".repeat(64)}', 'PDI-PRO-****-****-BAD1', 'YEARLY', 'pro', now() + interval '10 days')`
+      )
+    ).rejects.toThrow(/chk_license_keys_code_matches_hash|check constraint/i);
+
+    // 2. Durcissement colonne : authenticated ne peut PAS lire code ni code_hash, mais lit id/code_masked/status selon RLS
+    await setSession("authenticated", CLIENT_UUID);
+    await expect(db.query("SELECT code FROM public.license_keys")).rejects.toThrow(/permission denied/i);
+    await expect(db.query("SELECT code_hash FROM public.license_keys")).rejects.toThrow(/permission denied/i);
+    const c1SafeLic = await db.query<{ id: string; code_masked: string }>(
+      "SELECT id, code_masked FROM public.license_keys"
+    );
+    expect(c1SafeLic.rows).toHaveLength(1);
+    expect(c1SafeLic.rows[0].code_masked).toContain("****");
+    await setSession("service_role", null);
+
+    // 3. Anti pass-the-hash dans activate_license_key_atomic (rejette SHA256:... et 64-hex direct)
+    const pthPrefixed = await db.query<{ result: any }>(
+      "SELECT public.activate_license_key_atomic($1::uuid, $2::text, $3::text) AS result",
+      [CLIENT_TWO_UUID, "c2@pdi.dz", toHashedLicenseStorageCode("PDI-BAS-EEE5-FFF6-GGG7-HHH8")]
+    );
+    expect(pthPrefixed.rows[0].result.ok).toBe(false);
+    expect(pthPrefixed.rows[0].result.statusCode).toBe(400);
+    expect(pthPrefixed.rows[0].result.code).toBe("license/invalid-code");
+
+    const pthRawHex = await db.query<{ result: any }>(
+      "SELECT public.activate_license_key_atomic($1::uuid, $2::text, $3::text) AS result",
+      [CLIENT_TWO_UUID, "c2@pdi.dz", hashLicenseCodeSha256("PDI-BAS-EEE5-FFF6-GGG7-HHH8")]
+    );
+    expect(pthRawHex.rows[0].result.ok).toBe(false);
+    expect(pthRawHex.rows[0].result.statusCode).toBe(400);
+
+    // 4. Activation via activate_license_key_atomic avec la clé en clair : succès + zéro fuite de code/code_hash
     const actRes = await db.query<{ result: any }>(
       "SELECT public.activate_license_key_atomic($1::uuid, $2::text, $3::text) AS result",
       [CLIENT_TWO_UUID, "c2@pdi.dz", "PDI-BAS-EEE5-FFF6-GGG7-HHH8"]
@@ -1627,7 +2070,15 @@ describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-0
     expect(actRes.rows[0].result.licenseKey.code_hash).toBeUndefined();
     expect(actRes.rows[0].result.licenseKey.codeMasked).toContain("****");
 
-    // 3. Deuxième tentative avec la même clé -> 409 réutilisation bloquée
+    // Audit d'activation avec codeMasked et sans plaintext ni hash brut
+    const actAudit = await db.query<{ metadata: any }>(
+      "SELECT metadata FROM public.audit_logs WHERE event_type = 'license_key_activated' ORDER BY created_at DESC LIMIT 1"
+    );
+    expect(actAudit.rows[0].metadata.codeMasked).toContain("****");
+    expect(actAudit.rows[0].metadata.hashAlgorithm).toBe("sha256");
+    expect(JSON.stringify(actAudit.rows[0])).not.toContain("PDI-BAS-EEE5-FFF6-GGG7-HHH8");
+
+    // 5. Deuxième tentative avec la même clé -> 409 réutilisation bloquée ; course concurrente -> 1 seule activation
     const reuseRes = await db.query<{ result: any }>(
       "SELECT public.activate_license_key_atomic($1::uuid, $2::text, $3::text) AS result",
       [CLIENT_TWO_UUID, "c2@pdi.dz", "PDI-BAS-EEE5-FFF6-GGG7-HHH8"]
@@ -1635,7 +2086,49 @@ describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-0
     expect(reuseRes.rows[0].result.ok).toBe(false);
     expect(reuseRes.rows[0].result.statusCode).toBe(409);
 
-    // 4. RPC atomique sa03_mutate_subscription_atomic + idempotence persistante
+    const racePlain = "PDI-PRO-RACE-1111-2222-3333";
+    const raceHash = hashLicenseCodeSha256(racePlain);
+    await db.query(
+      `INSERT INTO public.license_keys (id, code, code_hash, code_masked, type, plan, status, max_users, expires_at)
+       VALUES ('cccccccc-8888-4888-8888-ccccccccccc8'::uuid, $1, $2, 'PDI-PRO-****-****-3333', 'YEARLY', 'pro', 'generated', 1, now() + interval '30 days')`,
+      [`SHA256:${raceHash.toUpperCase()}`, raceHash]
+    );
+    const [raceA, raceB] = await Promise.all([
+      db.query<{ result: any }>(
+        "SELECT public.activate_license_key_atomic($1::uuid, $2::text, $3::text) AS result",
+        [CLIENT_UUID, "c1@pdi.dz", racePlain]
+      ),
+      db.query<{ result: any }>(
+        "SELECT public.activate_license_key_atomic($1::uuid, $2::text, $3::text) AS result",
+        [CLIENT_TWO_UUID, "c2@pdi.dz", racePlain]
+      ),
+    ]);
+    expect([raceA.rows[0].result.ok, raceB.rows[0].result.ok].sort()).toEqual([false, true]);
+    expect([raceA.rows[0].result.statusCode, raceB.rows[0].result.statusCode].sort()).toEqual([200, 409]);
+
+    // 6. Contrôle max_users / capacité : clé dont max_users est saturé par une souscription existante -> 409 LICENSE_USAGE_LIMIT_REACHED
+    const licCapId = "cccccccc-9999-4999-8999-ccccccccccc9";
+    const capPlain = "PDI-PRO-CAPA-1111-2222-3333";
+    const capHash = hashLicenseCodeSha256(capPlain);
+    await db.query(
+      `INSERT INTO public.license_keys (id, code, code_hash, code_masked, type, plan, status, max_users, expires_at)
+       VALUES ($1::uuid, $2, $3, 'PDI-PRO-****-****-3333', 'YEARLY', 'pro', 'generated', 1, now() + interval '30 days')`,
+      [licCapId, `SHA256:${capHash.toUpperCase()}`, capHash]
+    );
+    await db.query(
+      `INSERT INTO public.subscriptions (user_id, plan, billing_cycle, status, provider, license_key_id)
+       VALUES ($1::uuid, 'pro', 'yearly', 'active', 'license_key', $2::uuid)`,
+      [CLIENT_UUID, licCapId]
+    );
+    const capRes = await db.query<{ result: any }>(
+      "SELECT public.activate_license_key_atomic($1::uuid, $2::text, $3::text) AS result",
+      [CLIENT_TWO_UUID, "c2@pdi.dz", capPlain]
+    );
+    expect(capRes.rows[0].result.ok).toBe(false);
+    expect(capRes.rows[0].result.statusCode).toBe(409);
+    expect(capRes.rows[0].result.code).toBe("LICENSE_USAGE_LIMIT_REACHED");
+
+    // 7. RPC atomique sa03_mutate_subscription_atomic + idempotence persistante + request_hash mismatch 409 + snapshot replay
     const r1 = await db.query<{ result: any }>(
       "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'renew', NULL, 'sql_atomic_idemp_001', 'Quarterly check') AS result",
       [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
@@ -1644,6 +2137,39 @@ describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-0
     expect(r1.rows[0].result.idempotentReplay).toBe(false);
     const endAfterFirst = r1.rows[0].result.subscription.current_period_end;
 
+    // Rejeu avec payload modifié (reason différent / autre abonnement / autre action) -> 409 commercial/idempotency-key-payload-mismatch
+    const mismatchReason = await db.query<{ result: any }>(
+      "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'renew', NULL, 'sql_atomic_idemp_001', 'Tampered reason') AS result",
+      [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
+    );
+    expect(mismatchReason.rows[0].result.ok).toBe(false);
+    expect(mismatchReason.rows[0].result.statusCode).toBe(409);
+    expect(mismatchReason.rows[0].result.code).toBe("commercial/idempotency-key-payload-mismatch");
+
+    const mismatchResource = await db.query<{ result: any }>(
+      "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'renew', NULL, 'sql_atomic_idemp_001', 'Quarterly check') AS result",
+      [SUPER_ADMIN_UUID, SUB_PENDING_FREE_UUID]
+    );
+    expect(mismatchResource.rows[0].result.ok).toBe(false);
+    expect(mismatchResource.rows[0].result.statusCode).toBe(409);
+    expect(mismatchResource.rows[0].result.code).toBe("commercial/idempotency-key-payload-mismatch");
+
+    // Suspension avec clé d'idempotence dédiée, puis rejeu identique restitue le snapshot initial même après réactivation
+    const susp1 = await db.query<{ result: any }>(
+      "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'suspend', NULL, 'sql_suspend_idemp_002', 'Audit hold') AS result",
+      [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
+    );
+    expect(susp1.rows[0].result.ok).toBe(true);
+    expect(susp1.rows[0].result.subscription.status).toBe("suspended");
+
+    const reactRes = await db.query<{ result: any }>(
+      "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'reactivate', NULL, 'sql_reactivate_idemp_003', 'Cleared') AS result",
+      [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
+    );
+    expect(reactRes.rows[0].result.ok).toBe(true);
+    expect(reactRes.rows[0].result.subscription.status).toBe("active");
+
+    // Rejeu du premier renew -> restitue le snapshot d'origine (`current_period_end` initial)
     const r2 = await db.query<{ result: any }>(
       "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'renew', NULL, 'sql_atomic_idemp_001', 'Quarterly check') AS result",
       [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
@@ -1652,7 +2178,7 @@ describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-0
     expect(r2.rows[0].result.idempotentReplay).toBe(true);
     expect(r2.rows[0].result.subscription.current_period_end).toBe(endAfterFirst);
 
-    // 5. Transaction rollback SQL complet si audit_logs échoue (aucune mutation persistée)
+    // 8. Transaction rollback SQL complet si audit_logs échoue (aucune mutation persistée)
     await db.exec(`
       CREATE OR REPLACE FUNCTION public.test_abort_audit_insert()
       RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1678,7 +2204,7 @@ describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-0
     expect(subStatusAfterAbort.rows[0].status).toBe("active");
     await db.exec("DROP TRIGGER IF EXISTS trg_test_abort_audit ON public.audit_logs; DROP FUNCTION IF EXISTS public.test_abort_audit_insert();");
 
-    // 6. Garde privilèges : authenticated ne peut pas exécuter sa03_mutate_subscription_atomic
+    // 9. Garde privilèges : authenticated ne peut pas exécuter les RPC ni lire admin_idempotency_keys
     await setSession("authenticated", CLIENT_UUID);
     await expect(
       db.query(
@@ -1686,8 +2212,96 @@ describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-0
         [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
       )
     ).rejects.toThrow(/permission denied|Forbidden/i);
+    await expect(
+      db.query("SELECT id FROM public.admin_idempotency_keys")
+    ).rejects.toThrow(/permission denied/i);
     await setSession("service_role", null);
+
+    // 10. Super Admin principal préservé à l'identique
+    const primarySa = await db.query<{ id: string; email: string; role: string; status: string }>(
+      "SELECT id, email, role, status FROM public.profiles WHERE id = $1::uuid",
+      [SUPER_ADMIN_UUID]
+    );
+    expect(primarySa.rows[0]).toEqual({
+      id: SUPER_ADMIN_UUID,
+      email: SUPER_ADMIN_EMAIL,
+      role: "super_admin",
+      status: "active",
+    });
   });
+
+  it("C4. bloque le pré-vol SQL (abort sans suppression) en cas de collision ou d'incohérence préexistante code vs code_hash", async () => {
+    const isolatedDb = new PGlite();
+    try {
+      await isolatedDb.exec(`
+        CREATE ROLE anon NOLOGIN;
+        CREATE ROLE authenticated NOLOGIN;
+        CREATE ROLE service_role NOLOGIN BYPASSRLS;
+        CREATE SCHEMA IF NOT EXISTS auth;
+        CREATE TABLE auth.users (id uuid PRIMARY KEY, email text UNIQUE, email_confirmed_at timestamptz);
+        CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid; $$;
+        CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$ SELECT COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), 'anon'); $$;
+        CREATE SCHEMA IF NOT EXISTS storage;
+        CREATE TABLE storage.buckets (id text PRIMARY KEY, name text NOT NULL, public boolean NOT NULL DEFAULT false, file_size_limit bigint, allowed_mime_types text[]);
+        CREATE TABLE storage.objects (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), bucket_id text NOT NULL REFERENCES storage.buckets(id), name text NOT NULL, owner uuid, created_at timestamptz DEFAULT now());
+        ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+        CREATE OR REPLACE FUNCTION storage.foldername(name text) RETURNS text[] LANGUAGE sql IMMUTABLE AS $$ SELECT string_to_array(name, '/'); $$;
+        GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+        GRANT USAGE ON SCHEMA storage TO authenticated, service_role;
+        CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+        RETURNS event_trigger
+        LANGUAGE plpgsql
+        SECURITY DEFINER
+        SET search_path = pg_catalog
+        AS $rls$
+        DECLARE
+          cmd record;
+        BEGIN
+          FOR cmd IN
+            SELECT *
+            FROM pg_event_trigger_ddl_commands()
+            WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+              AND object_type IN ('table', 'partitioned table')
+          LOOP
+            IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+              BEGIN
+                EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+              EXCEPTION
+                WHEN OTHERS THEN NULL;
+              END;
+            END IF;
+          END LOOP;
+        END;
+        $rls$;
+        GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+        CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
+      `);
+      for (const rel of MIG06_MIGRATION_FILES) {
+        const sql = fs.readFileSync(path.join(ROOT, rel), "utf8");
+        await isolatedDb.exec(sql);
+      }
+
+      // Collision insensible à la casse dans license_keys existant -> pré-vol DOIT interrompre sans supprimer
+      await isolatedDb.exec(`
+        INSERT INTO public.license_keys (id, code, type, plan, status, expires_at)
+        VALUES
+          ('cccccccc-5555-4555-8555-ccccccccccc5', 'PDI-COLLISION-TEST-01', 'YEARLY', 'pro', 'generated', now() + interval '30 days'),
+          ('cccccccc-6666-4666-8666-ccccccccccc6', 'pdi-collision-test-01', 'YEARLY', 'pro', 'generated', now() + interval '30 days');
+      `);
+
+      const fix01Sql = fs.readFileSync(
+        path.join(ROOT, "docs/migrations/SA-03_FIX01_LICENSE_HASH_AND_IDEMPOTENCY.sql"),
+        "utf8"
+      );
+      await expect(isolatedDb.exec(fix01Sql)).rejects.toThrow(/collisions detected/i);
+      await isolatedDb.exec("ROLLBACK;");
+
+      const remaining = await isolatedDb.query<{ count: string }>("SELECT count(*)::text FROM public.license_keys");
+      expect(Number(remaining.rows[0].count)).toBe(2);
+    } finally {
+      await isolatedDb.close();
+    }
+  }, 30_000);
 });
 
 // ============================================================================
@@ -1771,7 +2385,7 @@ describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifi�
       },
     };
 
-    // 1. Création clé : plaintext JAMAIS persisté en base, retourné une seule fois
+    // 1. Création clé : code (SHA256:<HEX>), code_hash (64 hex) & code_masked persistés, plaintext retourné une seule fois
     const created = await service.createLicenseKey({
       actorSession: adminSession,
       plan: "pro",
@@ -1783,7 +2397,26 @@ describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifi�
     const issuedCode = created.issuedCode;
     const storedRow = mock.db.license_keys.find((r) => r.id === created.licenseKey.id);
     expect(storedRow?.code).toBe(toHashedLicenseStorageCode(issuedCode));
+    expect(storedRow?.code_hash).toBe(hashLicenseCodeSha256(issuedCode));
+    expect(isCanonicalLicenseCodeHash(storedRow?.code_hash)).toBe(true);
+    expect(storedRow?.code_masked).toBe(created.licenseKey.codeMasked);
     expect(storedRow?.code).not.toBe(issuedCode);
+
+    // 1b. Vérification post-écriture R2 : suppression compensatoire si code_hash ou code_masked absent en retour DB
+    const countBeforeIncomplete = mock.db.license_keys.length;
+    mock.armMissingCanonicalColumnsOnLicenseInsertOnce();
+    await expect(
+      service.createLicenseKey({
+        actorSession: adminSession,
+        plan: "pro",
+        type: "PRO_INCOMPLETE",
+        expiresAt: futureIso,
+      })
+    ).rejects.toMatchObject({
+      code: "admin/mutation-verification-failed",
+      statusCode: 503,
+    });
+    expect(mock.db.license_keys).toHaveLength(countBeforeIncomplete);
 
     // 2. UI SSR ne doit jamais contenir "sha256:" ni le code en clair
     const listPayload = await service.listLicenseKeys();
@@ -1798,13 +2431,27 @@ describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifi�
     expect(uiHtml).not.toContain("sha256:");
     expect(uiHtml).not.toContain(issuedCode);
 
-    // 3. Validation serveur par empreinte + contrôles email/révocation/expiration
+    // 3. Validation serveur par empreinte + contrôles email/révocation/expiration + rejet pass-the-hash
     const validCheck = await service.validateLicenseKey({
-      licenseCode: issuedCode,
+      licenseCode: `  ${issuedCode.toLowerCase()}  `,
       userEmail: "client1@orthogonal.dz",
     });
     expect(validCheck.valid).toBe(true);
     expect(validCheck.code).toBe("license/valid");
+    expect(JSON.stringify(validCheck)).not.toContain(issuedCode);
+    expect(JSON.stringify(validCheck)).not.toContain(hashLicenseCodeSha256(issuedCode));
+
+    const passTheHashPrefixedCheck = await service.validateLicenseKey({
+      licenseCode: toHashedLicenseStorageCode(issuedCode),
+    });
+    expect(passTheHashPrefixedCheck.valid).toBe(false);
+    expect(passTheHashPrefixedCheck.code).toBe("license/invalid-code");
+
+    const passTheHashHexCheck = await service.validateLicenseKey({
+      licenseCode: hashLicenseCodeSha256(issuedCode),
+    });
+    expect(passTheHashHexCheck.valid).toBe(false);
+    expect(passTheHashHexCheck.code).toBe("license/invalid-code");
 
     const mismatchCheck = await service.validateLicenseKey({
       licenseCode: issuedCode,
@@ -1819,21 +2466,31 @@ describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifi�
     expect(invalidCheck.valid).toBe(false);
     expect(invalidCheck.code).toBe("license/not-found");
 
-    // Clé historique plaintext toujours reconnue en lecture/validation
+    // Clé historique plaintext toujours reconnue en lecture/validation sans réécriture silencieuse
     const legacyCheck = await service.validateLicenseKey({
       licenseCode: "PDI-LEGACY-PLAIN-001",
     });
     expect(legacyCheck.valid).toBe(true);
+    expect(
+      mock.db.license_keys.find((r) => r.id === LIC_GENERATED_UUID)?.code
+    ).toBe("PDI-LEGACY-PLAIN-001");
 
-    // 4. Activation via createSupabaseBusinessActionsService : résout via hash et masque la réponse
+    // 4. Activation via createSupabaseBusinessActionsService : transmet uniquement le code brut normalisé (jamais le hash)
     const rpcCalls: Array<Record<string, unknown>> = [];
     const clientWithRpc = {
       ...mock,
       rpc: async (fnName: string, args: Record<string, unknown>) => {
         if (fnName === "activate_license_key_atomic") {
           rpcCalls.push(args);
+          const rawArg = String(args.p_license_code ?? "").trim().toUpperCase();
+          if (isRawLicenseHashInput(rawArg)) {
+            return { data: { ok: false, statusCode: 400, code: "license/invalid-code" }, error: null };
+          }
+          const targetHash = hashLicenseCodeSha256(rawArg);
           const target = mock.db.license_keys.find(
-            (k) => String(k.code).toUpperCase() === String(args.p_license_code).toUpperCase()
+            (k) =>
+              k.code_hash === targetHash ||
+              String(k.code).toUpperCase() === rawArg
           );
           if (!target) {
             return { data: { ok: false, statusCode: 404, code: "LICENSE_NOT_FOUND" }, error: null };
@@ -1856,18 +2513,31 @@ describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifi�
       },
     };
     const business = createSupabaseBusinessActionsService(clientWithRpc as any);
+
+    // Tentative pass-the-hash bloquée avant même la RPC
+    const pthAct = await business.activateLicenseKey({
+      userId: CLIENT_UUID,
+      userEmail: "client1@orthogonal.dz",
+      licenseCode: toHashedLicenseStorageCode(issuedCode),
+    });
+    expect(pthAct.ok).toBe(false);
+    expect(pthAct.statusCode).toBe(400);
+    expect(pthAct.code).toBe("license/invalid-code");
+    expect(rpcCalls).toHaveLength(0);
+
     const actResult = await business.activateLicenseKey({
       userId: CLIENT_UUID,
       userEmail: "client1@orthogonal.dz",
-      licenseCode: issuedCode,
+      licenseCode: `  ${issuedCode.toLowerCase()}  `,
     });
     expect(actResult.ok).toBe(true);
-    expect(rpcCalls[0].p_license_code).toBe(toHashedLicenseStorageCode(issuedCode));
+    expect(rpcCalls[0].p_license_code).toBe(issuedCode);
     expect((actResult.licenseKey as Record<string, unknown>)?.code).toBeUndefined();
+    expect((actResult.licenseKey as Record<string, unknown>)?.code_hash).toBeUndefined();
     expect((actResult.profile as Record<string, unknown>)?.license_key).toBeUndefined();
     expect(String((actResult.licenseKey as Record<string, unknown>)?.codeMasked ?? "")).toContain("****");
 
-    // Réutilisation bloquée (409)
+    // Réutilisation bloquée (409) & validateLicenseKey sur clé expirée / révoquée
     const replayAct = await business.activateLicenseKey({
       userId: CLIENT_UUID,
       userEmail: "client1@orthogonal.dz",
@@ -1875,6 +2545,34 @@ describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifi�
     });
     expect(replayAct.ok).toBe(false);
     expect(replayAct.statusCode).toBe(409);
+
+    await service.mutateLicenseKey({
+      actorSession: adminSession,
+      licenseId: LIC_GENERATED_UUID,
+      action: "revoke",
+      reason: "R2 revoke check",
+    });
+    const revokedCheck = await service.validateLicenseKey({
+      licenseCode: "PDI-LEGACY-PLAIN-001",
+    });
+    expect(revokedCheck.valid).toBe(false);
+    expect(revokedCheck.code).toBe("commercial/license-terminal-state");
+
+    const expiredIssued = await service.createLicenseKey({
+      actorSession: adminSession,
+      plan: "basic",
+      type: "EXPIRED_CHECK",
+      expiresAt: futureIso,
+    });
+    const expRow = mock.db.license_keys.find((r) => r.id === expiredIssued.licenseKey.id);
+    if (expRow) {
+      expRow.expires_at = pastIso;
+    }
+    const expiredCheck = await service.validateLicenseKey({
+      licenseCode: expiredIssued.issuedCode,
+    });
+    expect(expiredCheck.valid).toBe(false);
+    expect(expiredCheck.code).toBe("license/expired");
 
     // 5. Collision hash (23505) -> 409 commercial/license-duplicate-code
     mock.armDuplicateLicenseInsertOnce();
@@ -1999,8 +2697,77 @@ describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifi�
     expect(
       mock.db.audit_logs.filter((a) => a.event_type === "commercial_subscription_renewed")
     ).toHaveLength(1);
+    expect(mock.db.admin_idempotency_keys).toHaveLength(1);
+    expect(mock.db.admin_idempotency_keys[0].request_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(
+      Date.parse(mock.db.admin_idempotency_keys[0].expires_at) -
+        Date.parse(mock.db.admin_idempotency_keys[0].created_at)
+    ).toBeGreaterThanOrEqual(29 * 86_400_000);
 
-    // 2. Simulation d'échec de rollback après échec d'audit sur mutateSubscription -> 503 admin/rollback-failed
+    // 1b. Réutilisation d'une clé avec un payload différent -> 409 commercial/idempotency-key-payload-mismatch
+    await expect(
+      service.mutateSubscription({
+        actorSession: adminSession,
+        subscriptionId: SUB_ACTIVE_UUID,
+        action: "renew",
+        idempotencyKey: "parallel_renew_key_001",
+        reason: "Different reason payload",
+      })
+    ).rejects.toMatchObject({
+      code: "commercial/idempotency-key-payload-mismatch",
+      statusCode: 409,
+    });
+
+    await expect(
+      service.mutateSubscription({
+        actorSession: adminSession,
+        subscriptionId: SUB_ACTIVE_UUID,
+        action: "suspend",
+        idempotencyKey: "parallel_renew_key_001",
+      })
+    ).rejects.toMatchObject({
+      code: "commercial/idempotency-key-payload-mismatch",
+      statusCode: 409,
+    });
+
+    // 1c. Renew sans idempotencyKey -> 400 commercial/idempotency-key-required
+    await expect(
+      service.mutateSubscription({
+        actorSession: adminSession,
+        subscriptionId: SUB_ACTIVE_UUID,
+        action: "renew",
+      })
+    ).rejects.toMatchObject({
+      code: "commercial/idempotency-key-required",
+      statusCode: 400,
+    });
+
+    // 1d. Fail-closed strict si la RPC atomique est absente : aucun fallback vers scan audit_logs
+    mock.setAtomicRpcEnabled(false);
+    await expect(
+      service.mutateSubscription({
+        actorSession: adminSession,
+        subscriptionId: SUB_ACTIVE_UUID,
+        action: "renew",
+        idempotencyKey: "missing_rpc_key_001",
+      })
+    ).rejects.toMatchObject({
+      code: "commercial/atomic-idempotency-migration-required",
+      statusCode: 503,
+    });
+    await expect(
+      service.mutateSubscription({
+        actorSession: adminSession,
+        subscriptionId: SUB_ACTIVE_UUID,
+        action: "suspend",
+        idempotencyKey: "missing_rpc_suspend_001",
+      })
+    ).rejects.toMatchObject({
+      code: "commercial/atomic-idempotency-migration-required",
+      statusCode: 503,
+    });
+
+    // 2. Simulation d'échec de rollback après échec d'audit sur mutateSubscription (fallback CAS sans idempotencyKey) -> 503 admin/rollback-failed
     mock.setFailAuditInsert(true);
     mock.armFailNextRollbackAfterAuditError(true);
     await expect(
@@ -2013,6 +2780,7 @@ describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifi�
       code: "admin/rollback-failed",
       statusCode: 503,
     });
+    mock.setAtomicRpcEnabled(true);
 
     // 3. Simulation d'échec de rollback après échec d'audit sur createLicenseKey -> 503 admin/rollback-failed
     mock.armFailNextRollbackAfterAuditError(true);
@@ -2121,9 +2889,38 @@ describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifi�
         expect(body.code).toBe("commercial/invalid-license-payload");
       }
       expect(mock.db.license_keys).toHaveLength(0);
+
+      // Rejet HTTP pass-the-hash sur POST /api/licenses/activate (SHA256:<HEX> et 64-hex direct)
+      const hashInputs = [
+        `SHA256:${"A".repeat(64)}`,
+        "b".repeat(64),
+      ];
+      for (const hashCandidate of hashInputs) {
+        const activateRes = await fetch(
+          `http://127.0.0.1:${started.port}/api/licenses/activate`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ licenseCode: hashCandidate }),
+          }
+        );
+        expect(activateRes.status).toBe(400);
+        const activateBody = await activateRes.json();
+        expect(activateBody.code).toBe("license/invalid-code");
+      }
+
+      // Vérifie que Sa03SubscriptionsSection génère idempotencyKey pour chaque action (pas uniquement renew)
+      const subsUiSrc = fs.readFileSync(
+        path.join(ROOT, "src/pdi/superadmin/Sa03SubscriptionsSection.tsx"),
+        "utf8"
+      );
+      expect(subsUiSrc).toContain("createBrowserIdempotencyKey");
+      expect(subsUiSrc).toContain("idempotencyKey: createBrowserIdempotencyKey(");
     } finally {
       await started.close();
     }
   });
 });
-

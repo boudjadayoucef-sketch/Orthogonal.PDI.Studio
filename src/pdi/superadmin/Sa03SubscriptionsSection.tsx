@@ -61,12 +61,15 @@ function extractErrorMessage(err: unknown): string {
   return "Unexpected error";
 }
 
-function createBrowserIdempotencyKey(subscriptionId: string): string {
+function createBrowserIdempotencyKey(
+  subscriptionId: string,
+  action: string
+): string {
   const randomPart =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  return `renew_${subscriptionId.slice(0, 8)}_${randomPart}`;
+  return `${action}_${subscriptionId.slice(0, 8)}_${randomPart}`;
 }
 
 export const Sa03SubscriptionsSection: React.FC<Sa03SubscriptionsSectionProps> = ({
@@ -152,8 +155,7 @@ export const Sa03SubscriptionsSection: React.FC<Sa03SubscriptionsSectionProps> =
           action === "change_plan"
             ? planSelectionById[row.id] ?? (row.plan as Sa03SubscriptionPlan)
             : undefined,
-        idempotencyKey:
-          action === "renew" ? createBrowserIdempotencyKey(row.id) : undefined,
+        idempotencyKey: createBrowserIdempotencyKey(row.id, action),
         reason: reasonNote.trim() || undefined,
       });
       setFeedbackBanner(

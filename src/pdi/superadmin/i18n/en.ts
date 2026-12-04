@@ -198,7 +198,7 @@ export const SUPER_ADMIN_TRANSLATIONS_EN: SuperAdminTranslationDictionary = {
   "licenses.empty": "No license key has been generated yet in public.license_keys.",
   "licenses.errorTitle": "Unable to load license keys",
   "licenses.schemaNotice":
-    "Schema note: public.license_keys tracks max_users and single activated_by_user_id/activated_at (no activation_count or code_hash columns in MIG-02). Raw keys are shown once on generation and masked in listings and audit logs.",
+    "Schema note: public.license_keys tracks max_users, canonical SHA-256 code_hash, code_masked, and single activated_by_user_id/activated_at (no activation_count column in MIG-02). Raw keys are shown once on generation and masked in listings and audit logs.",
   "licenses.createTitle": "Generate Cryptographic License Key",
   "licenses.createPlan": "Plan",
   "licenses.createType": "Key Type",

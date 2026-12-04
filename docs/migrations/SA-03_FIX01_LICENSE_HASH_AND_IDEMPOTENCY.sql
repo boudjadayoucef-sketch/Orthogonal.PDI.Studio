@@ -1,74 +1,202 @@
 -- =============================================================================
--- ORTHOGONAL PD&I STUDIO — SA-03-FIX-01 (WORKFLOW 4.3)
+-- ORTHOGONAL PD&I STUDIO — SA-03-FIX-01-R2 (WORKFLOW 4.3)
 -- PROPOSITION DE MIGRATION SQL LOCALE (NON EXÉCUTÉE SUR SUPABASE DISTANT)
 -- =============================================================================
 --
 -- STATUT : LIVRABLE SQL PROPOSÉ UNIQUEMENT (hors `supabase/migrations/`).
 -- - Ce fichier N'A PAS été exécuté sur Supabase Cloud.
--- - Objectifs :
---   1. Stockage haché irréversible des clés de licence (`code_hash` + `code_masked`)
---      avec backfill non destructif et vérifications pré/post-migration.
---   2. Idempotence atomique persistante (`public.admin_idempotency_keys`) et RPC SQL
---      transactionnelles (`FOR UPDATE` + mutation + `public.audit_logs` atomique).
---   3. Mise à jour de `public.activate_license_key_atomic` pour lookup par hash
---      et suppression de `code` / `code_hash` du payload JSON retourné.
+-- - Cible : PostgreSQL 17 (Supabase). Idempotent, non destructif, fail-closed.
+-- - Objectifs R2 :
+--   1. Contrôles pré-vol stricts sur `public.license_keys` (détection préalable
+--      des valeurs nulles/vides, formats ambigus 64-hex, incohérences entre `code`
+--      et `code_hash` existants, et collisions d'empreinte avant toute écriture).
+--   2. Backfill non destructif de `code_hash` (64 hex minuscules), `code_masked`
+--      (`PDI-...-****-****-...`) et `code` (`SHA256:<64HEX>`), suivi de contraintes
+--      `NOT NULL`, `UNIQUE (code_hash)` complète (pas seulement partielle),
+--      contraintes `CHECK` inter-colonnes et restriction `SELECT` par colonne pour
+--      le rôle `authenticated`.
+--   3. Idempotence atomique persistante (`public.admin_idempotency_keys`) liée à
+--      `(actor_user_id, scope, resource_id, idempotency_key)` + `request_hash`
+--      canonique + TTL 30 jours (`expires_at`), avec restitution du `result_snapshot`
+--      initial lors d'un rejeu identique et rejet `409` en cas de divergence.
+--   4. Durcissement de `public.activate_license_key_atomic` (rejet pass-the-hash,
+--      lookup canonique sur `code_hash` + compatibilité explicite, contrôle
+--      `max_users`/capacité, audit avec `codeMasked` sans fuite, suppression de
+--      `code`/`code_hash` du payload retourné).
+--   5. Auto-vérification SQL post-création des privilèges `SECURITY DEFINER`, du
+--      `search_path`, des surcharges de fonctions et de l'isolation RLS.
 -- =============================================================================
 
 BEGIN;
 
 -- -----------------------------------------------------------------------------
--- 1. ÉVOLUTION SÉCURISÉE DE `public.license_keys` (HASH SHA-256 UNIQUEMENT)
+-- 0. CONTRÔLES PRÉ-VOL SUR `public.license_keys` (AVANT TOUTE MODIFICATION)
 -- -----------------------------------------------------------------------------
-ALTER TABLE IF EXISTS public.license_keys
-  ADD COLUMN IF NOT EXISTS code_hash text
-    CHECK (code_hash IS NULL OR code_hash ~ '^[0-9a-f]{64}$'),
-  ADD COLUMN IF NOT EXISTS code_masked text
-    CHECK (code_masked IS NULL OR char_length(btrim(code_masked)) BETWEEN 4 AND 64);
+DO $$
+DECLARE
+  v_has_code_hash boolean;
+  v_empty_codes bigint;
+  v_ambiguous_hex_codes bigint;
+  v_invalid_existing_hashes bigint;
+  v_existing_hash_mismatches bigint;
+  v_collision_count bigint;
+BEGIN
+  IF to_regclass('public.license_keys') IS NULL THEN
+    RAISE EXCEPTION 'Pre-flight failed: public.license_keys does not exist.';
+  END IF;
 
--- Backfill non destructif :
--- - Les clés déjà stockées sous forme `SHA256:<64hex>` conservent leur empreinte.
--- - Les clés historiques en clair sont converties en `SHA256:<64hex>` et `code_hash`,
---   sans perte de données fonctionnelles ni réutilisation de clés consommées.
+  SELECT count(*) INTO v_empty_codes
+  FROM public.license_keys
+  WHERE code IS NULL OR btrim(code) = '';
+  IF v_empty_codes > 0 THEN
+    RAISE EXCEPTION 'Pre-flight failed: % license_keys rows have NULL or empty code.', v_empty_codes;
+  END IF;
+
+  -- Un code brut de 64 caractères hexadécimaux sans préfixe est ambigu (risque SHA-256 non préfixé).
+  SELECT count(*) INTO v_ambiguous_hex_codes
+  FROM public.license_keys
+  WHERE btrim(code) ~ '^[0-9A-Fa-f]{64}$';
+  IF v_ambiguous_hex_codes > 0 THEN
+    RAISE EXCEPTION 'Pre-flight failed: % license_keys rows contain ambiguous unprefixed 64-hex codes.', v_ambiguous_hex_codes;
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'license_keys'
+      AND column_name = 'code_hash'
+  ) INTO v_has_code_hash;
+
+  IF v_has_code_hash THEN
+    EXECUTE $chk1$
+      SELECT count(*)
+      FROM public.license_keys
+      WHERE code_hash IS NOT NULL
+        AND NOT (code_hash ~ '^[0-9a-f]{64}$')
+    $chk1$ INTO v_invalid_existing_hashes;
+    IF v_invalid_existing_hashes > 0 THEN
+      RAISE EXCEPTION 'Pre-flight failed: % rows have malformed non-hex code_hash.', v_invalid_existing_hashes;
+    END IF;
+
+    -- Ne jamais écraser un `code_hash` existant qui divergerait de `code`.
+    EXECUTE $chk2$
+      SELECT count(*)
+      FROM public.license_keys
+      WHERE code_hash IS NOT NULL
+        AND (
+          (code ~* '^sha256:[0-9a-f]{64}$' AND lower(substring(code FROM 8)) <> code_hash)
+          OR (
+            NOT (code ~* '^sha256:[0-9a-f]{64}$')
+            AND lower(encode(pg_catalog.sha256(convert_to(upper(btrim(code)), 'UTF8')), 'hex')) <> code_hash
+          )
+        )
+    $chk2$ INTO v_existing_hash_mismatches;
+    IF v_existing_hash_mismatches > 0 THEN
+      RAISE EXCEPTION 'Pre-flight failed: % rows have mismatched code vs existing code_hash (aborting without overwrite).', v_existing_hash_mismatches;
+    END IF;
+  END IF;
+
+  -- Détection préalable des collisions potentielles avant tout UPDATE (aucune suppression de ligne).
+  SELECT count(*) INTO v_collision_count
+  FROM (
+    SELECT CASE
+      WHEN code ~* '^sha256:[0-9a-f]{64}$' THEN lower(substring(code FROM 8))
+      ELSE lower(encode(pg_catalog.sha256(convert_to(upper(btrim(code)), 'UTF8')), 'hex'))
+    END AS target_hash
+    FROM public.license_keys
+    GROUP BY 1
+    HAVING count(*) > 1
+  ) dup;
+  IF v_collision_count > 0 THEN
+    RAISE EXCEPTION 'Pre-flight failed: % duplicate SHA-256 license hash collisions detected prior to backfill.', v_collision_count;
+  END IF;
+END
+$$;
+
+-- -----------------------------------------------------------------------------
+-- 1. ÉVOLUTION SÉCURISÉE ET BACKFILL NON DESTRUCTIF DE `public.license_keys`
+-- -----------------------------------------------------------------------------
+ALTER TABLE public.license_keys
+  ADD COLUMN IF NOT EXISTS code_hash text,
+  ADD COLUMN IF NOT EXISTS code_masked text;
+
+DROP INDEX IF EXISTS public.idx_license_keys_code_hash_unique;
+
 DO $$
 DECLARE
   v_before_count bigint;
   v_after_count bigint;
   v_null_hashes bigint;
+  v_invalid_hashes bigint;
+  v_null_masked bigint;
   v_dup_hashes bigint;
-  v_plaintext_remaining bigint;
+  v_non_canonical_codes bigint;
 BEGIN
   SELECT count(*) INTO v_before_count FROM public.license_keys;
 
+  -- Backfill idempotent : ne modifie que les lignes incomplètes ou historiques en clair,
+  -- sans jamais écraser un `code_hash` ou un `code_masked` déjà validé.
   UPDATE public.license_keys
   SET
-    code_hash = CASE
-      WHEN code ~* '^sha256:[0-9a-f]{64}$' THEN lower(substring(code FROM 8))
-      ELSE lower(encode(pg_catalog.sha256(convert_to(upper(btrim(code)), 'UTF8')), 'hex'))
-    END,
-    code_masked = COALESCE(
-      code_masked,
+    code_hash = COALESCE(
+      code_hash,
       CASE
-        WHEN code ~* '^sha256:[0-9a-f]{64}$'
-          THEN 'PDI-' || upper(left(plan, 4)) || '-****-****-' || upper(right(replace(id::text, '-', ''), 4))
-        WHEN char_length(btrim(code)) <= 8
-          THEN upper(left(btrim(code), 2)) || '****' || upper(right(btrim(code), 2))
-        ELSE
-          'PDI-' || upper(left(plan, 4)) || '-****-****-' || upper(right(btrim(code), 4))
+        WHEN code ~* '^sha256:[0-9a-f]{64}$' THEN lower(substring(code FROM 8))
+        ELSE lower(encode(pg_catalog.sha256(convert_to(upper(btrim(code)), 'UTF8')), 'hex'))
       END
     ),
-    code = CASE
-      WHEN code ~* '^sha256:[0-9a-f]{64}$' THEN upper(btrim(code))
-      ELSE 'SHA256:' || upper(encode(pg_catalog.sha256(convert_to(upper(btrim(code)), 'UTF8')), 'hex'))
-    END;
+    code_masked = CASE
+      WHEN code_masked IS NOT NULL
+        AND char_length(btrim(code_masked)) BETWEEN 4 AND 64
+        AND code_masked !~* '^sha256:'
+        AND code_masked ~ '\*'
+        THEN btrim(code_masked)
+      WHEN code ~* '^sha256:[0-9a-f]{64}$'
+        THEN 'PDI-' || upper(left(plan, 4)) || '-****-****-' || upper(right(replace(id::text, '-', ''), 4))
+      WHEN char_length(btrim(code)) <= 8
+        THEN upper(left(btrim(code), 2)) || '****' || upper(right(btrim(code), 2))
+      ELSE
+        'PDI-' || upper(left(plan, 4)) || '-****-****-' || upper(right(btrim(code), 4))
+    END,
+    code = 'SHA256:' || upper(
+      COALESCE(
+        code_hash,
+        CASE
+          WHEN code ~* '^sha256:[0-9a-f]{64}$' THEN lower(substring(code FROM 8))
+          ELSE lower(encode(pg_catalog.sha256(convert_to(upper(btrim(code)), 'UTF8')), 'hex'))
+        END
+      )
+    )
+  WHERE code_hash IS NULL
+     OR code_masked IS NULL
+     OR code !~ '^SHA256:[0-9A-F]{64}$'
+     OR code_masked ~* '^sha256:';
 
   SELECT count(*) INTO v_after_count FROM public.license_keys;
   IF v_before_count <> v_after_count THEN
-    RAISE EXCEPTION 'Backfill integrity error: license_keys row count mismatch (% vs %)', v_before_count, v_after_count;
+    RAISE EXCEPTION 'Backfill integrity error: license_keys row count mismatch (% vs %).', v_before_count, v_after_count;
   END IF;
 
   SELECT count(*) INTO v_null_hashes FROM public.license_keys WHERE code_hash IS NULL;
   IF v_null_hashes > 0 THEN
-    RAISE EXCEPTION 'Backfill integrity error: % rows still have NULL code_hash', v_null_hashes;
+    RAISE EXCEPTION 'Backfill integrity error: % rows still have NULL code_hash.', v_null_hashes;
+  END IF;
+
+  SELECT count(*) INTO v_invalid_hashes
+  FROM public.license_keys
+  WHERE NOT (code_hash ~ '^[0-9a-f]{64}$');
+  IF v_invalid_hashes > 0 THEN
+    RAISE EXCEPTION 'Backfill integrity error: % rows have non-canonical code_hash.', v_invalid_hashes;
+  END IF;
+
+  SELECT count(*) INTO v_null_masked
+  FROM public.license_keys
+  WHERE code_masked IS NULL
+     OR NOT (char_length(btrim(code_masked)) BETWEEN 4 AND 64)
+     OR code_masked ~* '^sha256:';
+  IF v_null_masked > 0 THEN
+    RAISE EXCEPTION 'Backfill integrity error: % rows have invalid code_masked.', v_null_masked;
   END IF;
 
   SELECT count(*) INTO v_dup_hashes
@@ -76,21 +204,59 @@ BEGIN
     SELECT code_hash FROM public.license_keys GROUP BY code_hash HAVING count(*) > 1
   ) d;
   IF v_dup_hashes > 0 THEN
-    RAISE EXCEPTION 'Backfill integrity error: % duplicate code_hash entries detected', v_dup_hashes;
+    RAISE EXCEPTION 'Backfill integrity error: % duplicate code_hash entries detected.', v_dup_hashes;
   END IF;
 
-  SELECT count(*) INTO v_plaintext_remaining
+  SELECT count(*) INTO v_non_canonical_codes
   FROM public.license_keys
-  WHERE NOT (code ~* '^sha256:[0-9a-f]{64}$');
-  IF v_plaintext_remaining > 0 THEN
-    RAISE EXCEPTION 'Backfill integrity error: % plaintext license codes remain', v_plaintext_remaining;
+  WHERE code <> ('SHA256:' || upper(code_hash));
+  IF v_non_canonical_codes > 0 THEN
+    RAISE EXCEPTION 'Backfill integrity error: % rows violate code = SHA256:<UPPER(code_hash)>.', v_non_canonical_codes;
   END IF;
 END
 $$;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_license_keys_code_hash_unique
-  ON public.license_keys (code_hash)
-  WHERE code_hash IS NOT NULL;
+ALTER TABLE public.license_keys
+  ALTER COLUMN code_hash SET NOT NULL,
+  ALTER COLUMN code_masked SET NOT NULL;
+
+ALTER TABLE public.license_keys
+  DROP CONSTRAINT IF EXISTS uq_license_keys_code_hash,
+  DROP CONSTRAINT IF EXISTS chk_license_keys_code_hash_hex,
+  DROP CONSTRAINT IF EXISTS chk_license_keys_code_masked_safe,
+  DROP CONSTRAINT IF EXISTS chk_license_keys_code_matches_hash;
+
+ALTER TABLE public.license_keys
+  ADD CONSTRAINT uq_license_keys_code_hash UNIQUE (code_hash),
+  ADD CONSTRAINT chk_license_keys_code_hash_hex CHECK (code_hash ~ '^[0-9a-f]{64}$'),
+  ADD CONSTRAINT chk_license_keys_code_masked_safe CHECK (
+    char_length(btrim(code_masked)) BETWEEN 4 AND 64
+    AND code_masked !~* '^sha256:'
+  ),
+  ADD CONSTRAINT chk_license_keys_code_matches_hash CHECK (
+    code = ('SHA256:' || upper(code_hash))
+  );
+
+-- Durcissement colonne sur `public.license_keys` : `authenticated` conserve les lectures RLS
+-- sur ses métadonnées autorisées, mais n'a plus aucun privilège SELECT sur `code` ni `code_hash`.
+REVOKE SELECT ON TABLE public.license_keys FROM PUBLIC, anon, authenticated;
+GRANT SELECT (
+  id,
+  legacy_firestore_id,
+  code_masked,
+  type,
+  plan,
+  status,
+  assigned_to_email,
+  assigned_user_id,
+  activated_by_email,
+  activated_by_user_id,
+  activated_at,
+  expires_at,
+  max_users,
+  created_at,
+  updated_at
+) ON TABLE public.license_keys TO authenticated;
 
 -- -----------------------------------------------------------------------------
 -- 2. TABLE D'IDEMPOTENCE ATOMIQUE POUR OPÉRATIONS COMMERCIALES ADMIN
@@ -101,11 +267,39 @@ CREATE TABLE IF NOT EXISTS public.admin_idempotency_keys (
   resource_id uuid NOT NULL,
   idempotency_key text NOT NULL CHECK (idempotency_key ~ '^[A-Za-z0-9_.:-]{8,128}$'),
   actor_user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE RESTRICT,
+  request_hash text NOT NULL CHECK (request_hash ~ '^[0-9a-f]{64}$'),
   outcome text NOT NULL DEFAULT 'completed' CHECK (outcome IN ('completed')),
   result_snapshot jsonb NOT NULL DEFAULT '{}'::jsonb,
   created_at timestamptz NOT NULL DEFAULT now(),
-  CONSTRAINT uq_admin_idempotency_scope_res_key UNIQUE (scope, resource_id, idempotency_key)
+  expires_at timestamptz NOT NULL DEFAULT (now() + interval '30 days')
 );
+
+-- Mise à niveau idempotente si une table R1 antérieure existait déjà
+ALTER TABLE public.admin_idempotency_keys
+  ADD COLUMN IF NOT EXISTS request_hash text,
+  ADD COLUMN IF NOT EXISTS expires_at timestamptz NOT NULL DEFAULT (now() + interval '30 days');
+
+UPDATE public.admin_idempotency_keys
+SET request_hash = lower(encode(pg_catalog.sha256(convert_to(
+  concat_ws(chr(31), lower(actor_user_id::text), scope, lower(resource_id::text), id::text),
+  'UTF8'
+)), 'hex'))
+WHERE request_hash IS NULL;
+
+ALTER TABLE public.admin_idempotency_keys
+  ALTER COLUMN request_hash SET NOT NULL;
+
+ALTER TABLE public.admin_idempotency_keys
+  DROP CONSTRAINT IF EXISTS uq_admin_idempotency_scope_res_key,
+  DROP CONSTRAINT IF EXISTS uq_admin_idempotency_actor_key,
+  DROP CONSTRAINT IF EXISTS chk_admin_idempotency_request_hash_hex;
+
+ALTER TABLE public.admin_idempotency_keys
+  ADD CONSTRAINT chk_admin_idempotency_request_hash_hex CHECK (request_hash ~ '^[0-9a-f]{64}$'),
+  ADD CONSTRAINT uq_admin_idempotency_actor_key UNIQUE (actor_user_id, idempotency_key);
+
+CREATE INDEX IF NOT EXISTS idx_admin_idempotency_expires_at
+  ON public.admin_idempotency_keys (expires_at);
 
 ALTER TABLE public.admin_idempotency_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.admin_idempotency_keys FORCE ROW LEVEL SECURITY;
@@ -119,7 +313,7 @@ CREATE POLICY admin_idempotency_service_role_only
   WITH CHECK (true);
 
 REVOKE ALL ON TABLE public.admin_idempotency_keys FROM PUBLIC, anon, authenticated;
-GRANT SELECT, INSERT ON TABLE public.admin_idempotency_keys TO service_role;
+GRANT SELECT, INSERT, DELETE ON TABLE public.admin_idempotency_keys TO service_role;
 
 -- -----------------------------------------------------------------------------
 -- 3. RPC TRANSACTIONNELLE ATOMIQUE : MUTATION D'ABONNEMENT + IDEMPOTENCE + AUDIT
@@ -144,7 +338,10 @@ DECLARE
   v_sub public.subscriptions%ROWTYPE;
   v_action text := btrim(COALESCE(p_action, ''));
   v_plan text := btrim(COALESCE(p_plan, ''));
+  v_clean_reason text := NULLIF(btrim(COALESCE(p_reason, '')), '');
   v_idemp_key text := btrim(COALESCE(p_idempotency_key, ''));
+  v_scope text;
+  v_request_hash text;
   v_existing_idemp public.admin_idempotency_keys%ROWTYPE;
   v_has_entitlement boolean := false;
   v_required_plan text;
@@ -193,7 +390,83 @@ BEGIN
     );
   END IF;
 
-  -- Verrouillage exclusif de la ligne d'abonnement (bloque toute course parallèle)
+  IF v_action = 'renew' AND NOT (v_idemp_key ~ '^[A-Za-z0-9_.:-]{8,128}$') THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'statusCode', 400,
+      'code', 'commercial/idempotency-key-required',
+      'error', 'Une clé d''idempotence valide est obligatoire pour renouveler un abonnement.'
+    );
+  END IF;
+
+  IF v_idemp_key <> '' AND NOT (v_idemp_key ~ '^[A-Za-z0-9_.:-]{8,128}$') THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'statusCode', 400,
+      'code', 'commercial/idempotency-key-required',
+      'error', 'Format de clé d''idempotence invalide.'
+    );
+  END IF;
+
+  v_scope := 'subscription_' || v_action;
+
+  IF v_idemp_key <> '' THEN
+    v_request_hash := lower(encode(pg_catalog.sha256(convert_to(
+      concat_ws(
+        chr(31),
+        lower(p_actor_user_id::text),
+        v_scope,
+        lower(p_subscription_id::text),
+        v_action,
+        COALESCE(NULLIF(v_plan, ''), ''),
+        COALESCE(v_clean_reason, '')
+      ),
+      'UTF8'
+    )), 'hex'));
+
+    -- Verrou transactionnel par acteur+clé avant lecture/mutation pour sérialiser tout rejeu concurrent
+    PERFORM pg_advisory_xact_lock(
+      pg_catalog.hashtext(lower(p_actor_user_id::text) || ':' || v_idemp_key)
+    );
+
+    -- Purge d'une clé expirée au-delà du TTL de 30 jours
+    DELETE FROM public.admin_idempotency_keys
+    WHERE actor_user_id = p_actor_user_id
+      AND idempotency_key = v_idemp_key
+      AND expires_at <= v_now;
+
+    SELECT * INTO v_existing_idemp
+    FROM public.admin_idempotency_keys
+    WHERE actor_user_id = p_actor_user_id
+      AND idempotency_key = v_idemp_key
+    FOR UPDATE;
+
+    IF FOUND THEN
+      IF v_existing_idemp.scope <> v_scope
+         OR v_existing_idemp.resource_id <> p_subscription_id
+         OR v_existing_idemp.request_hash <> v_request_hash
+      THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'statusCode', 409,
+          'code', 'commercial/idempotency-key-payload-mismatch',
+          'error', 'Conflit d''idempotence : cette clé a déjà été utilisée avec une action, une ressource ou des paramètres différents.'
+        );
+      END IF;
+
+      RETURN jsonb_build_object(
+        'ok', true,
+        'statusCode', 200,
+        'idempotentReplay', true,
+        'subscription', COALESCE(
+          v_existing_idemp.result_snapshot -> 'subscription',
+          '{}'::jsonb
+        )
+      );
+    END IF;
+  END IF;
+
+  -- Verrouillage exclusif de la ligne d'abonnement
   SELECT * INTO v_sub
   FROM public.subscriptions
   WHERE id = p_subscription_id
@@ -222,30 +495,6 @@ BEGIN
   END IF;
 
   IF v_action = 'renew' THEN
-    IF NOT (v_idemp_key ~ '^[A-Za-z0-9_.:-]{8,128}$') THEN
-      RETURN jsonb_build_object(
-        'ok', false,
-        'statusCode', 400,
-        'code', 'commercial/idempotency-key-required',
-        'error', 'Une clé d''idempotence valide est obligatoire.'
-      );
-    END IF;
-
-    SELECT * INTO v_existing_idemp
-    FROM public.admin_idempotency_keys
-    WHERE scope = 'subscription_renew'
-      AND resource_id = p_subscription_id
-      AND idempotency_key = v_idemp_key;
-
-    IF FOUND THEN
-      RETURN jsonb_build_object(
-        'ok', true,
-        'statusCode', 200,
-        'idempotentReplay', true,
-        'subscription', to_jsonb(v_sub)
-      );
-    END IF;
-
     IF v_sub.billing_cycle = 'lifetime' OR v_prev_status NOT IN ('active', 'past_due', 'expired') THEN
       RETURN jsonb_build_object(
         'ok', false,
@@ -333,9 +582,6 @@ BEGIN
     WHERE id = v_sub.id
     RETURNING * INTO v_sub;
 
-    INSERT INTO public.admin_idempotency_keys (scope, resource_id, idempotency_key, actor_user_id, result_snapshot)
-    VALUES ('subscription_renew', v_sub.id, v_idemp_key, p_actor_user_id, jsonb_build_object('currentPeriodEnd', v_next_end));
-
     v_event_type := 'commercial_subscription_renewed';
     v_severity := 'info';
   ELSIF v_action = 'change_plan' THEN
@@ -355,6 +601,35 @@ BEGIN
     END IF;
     UPDATE public.subscriptions SET plan = v_plan, updated_at = v_now WHERE id = v_sub.id RETURNING * INTO v_sub;
     v_event_type := 'commercial_subscription_plan_changed';
+  END IF;
+
+  IF v_idemp_key <> '' THEN
+    INSERT INTO public.admin_idempotency_keys (
+      scope,
+      resource_id,
+      idempotency_key,
+      actor_user_id,
+      request_hash,
+      outcome,
+      result_snapshot,
+      created_at,
+      expires_at
+    ) VALUES (
+      v_scope,
+      v_sub.id,
+      v_idemp_key,
+      p_actor_user_id,
+      v_request_hash,
+      'completed',
+      jsonb_build_object(
+        'subscription', to_jsonb(v_sub),
+        'status', v_sub.status,
+        'plan', v_sub.plan,
+        'currentPeriodEnd', v_sub.current_period_end
+      ),
+      v_now,
+      v_now + interval '30 days'
+    );
   END IF;
 
   INSERT INTO public.audit_logs (
@@ -381,7 +656,8 @@ BEGIN
       'previousPeriodEnd', v_prev_end,
       'newPeriodEnd', v_sub.current_period_end,
       'idempotencyKey', NULLIF(v_idemp_key, ''),
-      'reason', NULLIF(btrim(COALESCE(p_reason, '')), '')
+      'requestHash', v_request_hash,
+      'reason', v_clean_reason
     ))
   );
 
@@ -395,7 +671,7 @@ END;
 $$;
 
 -- -----------------------------------------------------------------------------
--- 4. MISE À JOUR ATOMIQUE DE `activate_license_key_atomic` (LOOKUP PAR HASH)
+-- 4. MISE À JOUR ATOMIQUE DE `activate_license_key_atomic` (ANTI-PASS-THE-HASH)
 -- -----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.activate_license_key_atomic(
   p_user_id uuid,
@@ -417,17 +693,29 @@ DECLARE
   v_key public.license_keys%ROWTYPE;
   v_profile public.profiles%ROWTYPE;
   v_safe_masked text;
+  v_linked_sub_count integer := 0;
 BEGIN
   IF NOT public.is_service_role() THEN
     RAISE EXCEPTION 'Forbidden: activate_license_key_atomic is strictly restricted to service_role.'
       USING ERRCODE = '42501';
   END IF;
 
-  IF v_code ~* '^SHA256:[0-9A-F]{64}$' THEN
-    v_code_hash := lower(substring(v_code FROM 8));
-  ELSE
-    v_code_hash := lower(encode(pg_catalog.sha256(convert_to(v_code, 'UTF8')), 'hex'));
+  -- Rejet strict de toute tentative de pass-the-hash (SHA256:... ou digest 64-hex direct)
+  IF v_code = ''
+     OR char_length(v_code) < 6
+     OR char_length(v_code) > 64
+     OR v_code ~* '^SHA256:'
+     OR v_code ~ '^[0-9A-F]{64}$'
+  THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'statusCode', 400,
+      'code', 'license/invalid-code',
+      'error', 'Code de licence invalide (format brut requis, aucune empreinte directe acceptée).'
+    );
   END IF;
+
+  v_code_hash := lower(encode(pg_catalog.sha256(convert_to(v_code, 'UTF8')), 'hex'));
 
   SELECT lower(btrim(COALESCE(u.email, ''))), u.email_confirmed_at
     INTO v_auth_email, v_email_confirmed_at
@@ -462,10 +750,11 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'statusCode', 403, 'code', 'ACCOUNT_BLOCKED', 'error', 'Compte suspendu ou révoqué.');
   END IF;
 
+  -- Lookup canonique sur `code_hash`, avec compatibilité explicite `SHA256:<HEX>` / legacy plaintext
   SELECT * INTO v_key
   FROM public.license_keys
   WHERE code_hash = v_code_hash
-     OR upper(code) = 'SHA256:' || upper(v_code_hash)
+     OR code = 'SHA256:' || upper(v_code_hash)
      OR upper(code) = v_code
   FOR UPDATE;
 
@@ -473,7 +762,10 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'statusCode', 404, 'code', 'LICENSE_NOT_FOUND', 'error', 'Clé de licence introuvable ou invalide.');
   END IF;
 
-  IF v_key.status <> 'generated' THEN
+  IF v_key.status <> 'generated'
+     OR v_key.activated_at IS NOT NULL
+     OR v_key.activated_by_user_id IS NOT NULL
+  THEN
     RETURN jsonb_build_object('ok', false, 'statusCode', 409, 'code', 'LICENSE_ALREADY_USED_OR_REVOKED', 'error', format('Cette clé de licence n''est plus activable (statut: %s).', v_key.status));
   END IF;
 
@@ -484,6 +776,19 @@ BEGIN
 
   IF v_key.assigned_to_email IS NOT NULL AND lower(btrim(v_key.assigned_to_email)) <> v_auth_email THEN
     RETURN jsonb_build_object('ok', false, 'statusCode', 403, 'code', 'LICENSE_EMAIL_MISMATCH', 'error', 'Cette clé de licence est assignée à une autre adresse email.');
+  END IF;
+
+  SELECT count(*)::integer INTO v_linked_sub_count
+  FROM public.subscriptions s
+  WHERE s.license_key_id = v_key.id;
+
+  IF v_key.max_users < 1 OR v_linked_sub_count >= v_key.max_users THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'statusCode', 409,
+      'code', 'LICENSE_USAGE_LIMIT_REACHED',
+      'error', 'La limite d''utilisateurs ou d''activations autorisée pour cette clé de licence est atteinte.'
+    );
   END IF;
 
   UPDATE public.license_keys
@@ -517,6 +822,11 @@ BEGIN
     v_key.expires_at
   );
 
+  v_safe_masked := COALESCE(
+    NULLIF(btrim(v_key.code_masked), ''),
+    'PDI-' || upper(left(v_key.plan, 4)) || '-****-****-' || upper(right(replace(v_key.id::text, '-', ''), 4))
+  );
+
   INSERT INTO public.audit_logs (
     actor_user_id, target_user_id, event_type, resource_type, resource_id, severity, metadata
   ) VALUES (
@@ -526,12 +836,12 @@ BEGIN
     'license_keys',
     v_key.id::text,
     'info',
-    jsonb_build_object('plan', v_key.plan, 'licenseType', v_key.type)
-  );
-
-  v_safe_masked := COALESCE(
-    v_key.code_masked,
-    'PDI-' || upper(left(v_key.plan, 4)) || '-****-****-' || upper(right(replace(v_key.id::text, '-', ''), 4))
+    jsonb_build_object(
+      'plan', v_key.plan,
+      'licenseType', v_key.type,
+      'codeMasked', v_safe_masked,
+      'hashAlgorithm', 'sha256'
+    )
   );
 
   RETURN jsonb_build_object(
@@ -548,15 +858,89 @@ REVOKE ALL ON FUNCTION public.activate_license_key_atomic(uuid, text, text) FROM
 GRANT EXECUTE ON FUNCTION public.sa03_mutate_subscription_atomic(uuid, uuid, text, text, text, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.activate_license_key_atomic(uuid, text, text) TO service_role;
 
+-- -----------------------------------------------------------------------------
+-- 5. AUTO-VÉRIFICATION POST-CRÉATION (PRIVILÈGES SECURITY DEFINER, SURCHARGES, RLS)
+-- -----------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_fn_name text;
+  v_fn_count integer;
+  v_proc record;
+  v_rls_enabled boolean;
+  v_rls_forced boolean;
+BEGIN
+  FOREACH v_fn_name IN ARRAY ARRAY['sa03_mutate_subscription_atomic', 'activate_license_key_atomic']
+  LOOP
+    SELECT count(*) INTO v_fn_count
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = v_fn_name;
+
+    IF v_fn_count <> 1 THEN
+      RAISE EXCEPTION 'Post-DDL verification failed: expected exactly 1 definition of public.% (found %).', v_fn_name, v_fn_count;
+    END IF;
+
+    SELECT p.oid, p.prosecdef, p.proconfig
+    INTO v_proc
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = v_fn_name;
+
+    IF NOT v_proc.prosecdef THEN
+      RAISE EXCEPTION 'Post-DDL verification failed: public.% is not SECURITY DEFINER.', v_fn_name;
+    END IF;
+
+    IF v_proc.proconfig IS NULL OR NOT ('search_path=pg_catalog, public, auth' = ANY(v_proc.proconfig)) THEN
+      RAISE EXCEPTION 'Post-DDL verification failed: public.% lacks pinned search_path=pg_catalog, public, auth.', v_fn_name;
+    END IF;
+
+    IF pg_catalog.has_function_privilege('public', v_proc.oid, 'EXECUTE')
+       OR pg_catalog.has_function_privilege('anon', v_proc.oid, 'EXECUTE')
+       OR pg_catalog.has_function_privilege('authenticated', v_proc.oid, 'EXECUTE')
+    THEN
+      RAISE EXCEPTION 'Post-DDL verification failed: public.% must NOT grant EXECUTE to PUBLIC/anon/authenticated.', v_fn_name;
+    END IF;
+
+    IF NOT pg_catalog.has_function_privilege('service_role', v_proc.oid, 'EXECUTE') THEN
+      RAISE EXCEPTION 'Post-DDL verification failed: public.% must grant EXECUTE to service_role.', v_fn_name;
+    END IF;
+  END LOOP;
+
+  SELECT relrowsecurity, relforcerowsecurity
+  INTO v_rls_enabled, v_rls_forced
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public'
+    AND c.relname = 'admin_idempotency_keys';
+
+  IF NOT COALESCE(v_rls_enabled, false) OR NOT COALESCE(v_rls_forced, false) THEN
+    RAISE EXCEPTION 'Post-DDL verification failed: admin_idempotency_keys must have ENABLE and FORCE ROW LEVEL SECURITY.';
+  END IF;
+END
+$$;
+
 COMMIT;
 
 -- =============================================================================
 -- PROCÉDURE DE ROLLBACK (SI NÉCESSAIRE APRÈS APPLICATION MANUELLE APPROUVÉE)
 -- =============================================================================
--- Note : le backfill `code -> SHA256:<hex>` étant volontairement irréversible,
--- une sauvegarde logique (`pg_dump --table=public.license_keys`) est obligatoire
--- avant toute exécution en production.
--- DROP FUNCTION IF EXISTS public.sa03_mutate_subscription_atomic(uuid, uuid, text, text, text, text);
--- DROP TABLE IF EXISTS public.admin_idempotency_keys;
--- DROP INDEX IF EXISTS public.idx_license_keys_code_hash_unique;
--- ALTER TABLE IF EXISTS public.license_keys DROP COLUMN IF EXISTS code_masked, DROP COLUMN IF EXISTS code_hash;
+-- AVERTISSEMENT IMPORTANT :
+-- Le backfill `code -> SHA256:<64HEX>` étant volontairement irréversible par
+-- hachage SHA-256, AUCUNE restauration des codes en clair n'est possible via SQL
+-- seul : une sauvegarde logique préalable (`pg_dump --table=public.license_keys`)
+-- est STRICTEMENT OBLIGATOIRE avant toute exécution en production.
+--
+-- Ordre de rollback DDL si nécessaire (après restauration `license_keys`) :
+--   DROP FUNCTION IF EXISTS public.sa03_mutate_subscription_atomic(uuid, uuid, text, text, text, text);
+--   DROP TABLE IF EXISTS public.admin_idempotency_keys;
+--   ALTER TABLE IF EXISTS public.license_keys
+--     DROP CONSTRAINT IF EXISTS chk_license_keys_code_matches_hash,
+--     DROP CONSTRAINT IF EXISTS chk_license_keys_code_masked_safe,
+--     DROP CONSTRAINT IF EXISTS chk_license_keys_code_hash_hex,
+--     DROP CONSTRAINT IF EXISTS uq_license_keys_code_hash;
+--   ALTER TABLE IF EXISTS public.license_keys
+--     DROP COLUMN IF EXISTS code_masked,
+--     DROP COLUMN IF EXISTS code_hash;
+--   GRANT SELECT ON TABLE public.license_keys TO authenticated;

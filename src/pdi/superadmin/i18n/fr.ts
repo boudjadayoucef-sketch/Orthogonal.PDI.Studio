@@ -198,7 +198,7 @@ export const SUPER_ADMIN_TRANSLATIONS_FR: SuperAdminTranslationDictionary = {
   "licenses.empty": "Aucune clé de licence enregistrée dans public.license_keys.",
   "licenses.errorTitle": "Impossible de charger les clés de licence",
   "licenses.schemaNotice":
-    "Note de schéma : public.license_keys suit max_users et une activation unique activated_by_user_id/activated_at (colonnes activation_count et code_hash absentes de MIG-02). Le code complet s'affiche une seule fois à la création.",
+    "Note de schéma : public.license_keys suit max_users, code_hash (SHA-256 canonique), code_masked et l'activation unique activated_by_user_id/activated_at (colonne activation_count absente de MIG-02). Le code complet s'affiche une seule fois à la création.",
   "licenses.createTitle": "Générer une clé de licence cryptographique",
   "licenses.createPlan": "Plan",
   "licenses.createType": "Type de clé",

@@ -260,6 +260,8 @@ export const licenseKeys = pgTable("license_keys", {
   id: uuid("id").defaultRandom().primaryKey(),
   legacyFirestoreId: text("legacy_firestore_id").unique(),
   code: text("code").notNull().unique(),
+  codeHash: text("code_hash").notNull().unique(),
+  codeMasked: text("code_masked").notNull(),
   type: text("type").notNull(),
   plan: text("plan").notNull(),
   status: text("status").notNull().default("generated"),
