@@ -156,7 +156,6 @@ export interface Sa03ClientSubscriptionsListResponse {
 export interface Sa03ClientLicenseKeySummary {
   readonly id: string;
   readonly codeMasked: string;
-  readonly codeHashPrefix: string;
   readonly type: string;
   readonly plan: Sa03SubscriptionPlan | string;
   readonly status: Sa03LicenseKeyStatus | string;

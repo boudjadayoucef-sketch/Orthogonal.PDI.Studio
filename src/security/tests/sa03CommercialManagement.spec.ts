@@ -37,8 +37,12 @@ import {
   createSupabaseSuperAdminSa03Service,
   generateCryptographicLicenseCode,
   hashLicenseCodeSha256,
+  isHashedLicenseStorageCode,
   maskLicenseCodeForDisplay,
+  maskStoredLicenseCodeForDisplay,
+  toHashedLicenseStorageCode,
 } from "../../server/supabaseSuperAdminSa03Service";
+import { createSupabaseBusinessActionsService } from "../../server/supabaseRepositories";
 import type { SupabaseServerAuthGateway } from "../../server/supabaseAuth";
 import { MIG06_MIGRATION_FILES } from "../../db/supabaseSchema";
 import { startServer } from "../../../server";
@@ -114,6 +118,9 @@ function createInMemorySupabaseSa03Client(seed: {
   };
 
   let failAuditFlag = Boolean(seed.failAuditInsert);
+  let failRollbackAfterAuditFailure = false;
+  let failNextRollbackWrite = false;
+  let forceDuplicateLicenseInsertOnce = false;
 
   function makeQueryBuilder(table: string) {
     let filters: Array<(row: Record<string, any>) => boolean> = [];
@@ -145,6 +152,10 @@ function createInMemorySupabaseSa03Client(seed: {
       const rows = db[table] ?? [];
 
       if (pendingDelete) {
+        if (failNextRollbackWrite && table === "license_keys") {
+          failNextRollbackWrite = false;
+          return { data: null, error: { message: "simulated rollback delete failure" }, count: 0 };
+        }
         const remaining: Array<Record<string, any>> = [];
         const deleted: Array<Record<string, any>> = [];
         for (const r of rows) {
@@ -156,6 +167,17 @@ function createInMemorySupabaseSa03Client(seed: {
       }
 
       if (pendingUpdate) {
+        if (
+          failNextRollbackWrite &&
+          (table === "subscriptions" || table === "license_keys")
+        ) {
+          failNextRollbackWrite = false;
+          return {
+            data: null,
+            error: { message: "simulated rollback update failure" },
+            count: 0,
+          };
+        }
         const matched = rows.filter((r) => filters.every((fn) => fn(r)));
         for (const m of matched) {
           Object.assign(m, pendingUpdate);
@@ -221,12 +243,19 @@ function createInMemorySupabaseSa03Client(seed: {
         const parts = expr.split(",");
         filters.push((row) =>
           parts.some((p) => {
-            const match = /^([a-zA-Z0-9_]+)\.ilike\.%(.*)%$/.exec(p.trim());
-            if (!match) return false;
-            const [, col, needle] = match;
-            return String(row[col] ?? "")
-              .toLowerCase()
-              .includes(needle.toLowerCase());
+            const ilikeMatch = /^([a-zA-Z0-9_]+)\.ilike\.%(.*)%$/.exec(p.trim());
+            if (ilikeMatch) {
+              const [, col, needle] = ilikeMatch;
+              return String(row[col] ?? "")
+                .toLowerCase()
+                .includes(needle.toLowerCase());
+            }
+            const eqMatch = /^([a-zA-Z0-9_]+)\.eq\.(.+)$/.exec(p.trim());
+            if (eqMatch) {
+              const [, col, val] = eqMatch;
+              return String(row[col] ?? "") === val;
+            }
+            return false;
           })
         );
         return builder;
@@ -254,7 +283,22 @@ function createInMemorySupabaseSa03Client(seed: {
         return builder;
       },
       insert(row: Record<string, any>) {
+        if (table === "license_keys" && forceDuplicateLicenseInsertOnce) {
+          forceDuplicateLicenseInsertOnce = false;
+          return {
+            select: () => ({
+              single: async () => ({
+                data: null,
+                error: { code: "23505", message: "duplicate key value violates unique constraint" },
+              }),
+            }),
+          };
+        }
         if (table === "audit_logs" && failAuditFlag) {
+          if (failRollbackAfterAuditFailure) {
+            failNextRollbackWrite = true;
+            failRollbackAfterAuditFailure = false;
+          }
           return {
             select: () => ({
               single: async () => ({
@@ -308,6 +352,16 @@ function createInMemorySupabaseSa03Client(seed: {
     db,
     setFailAuditInsert(flag: boolean) {
       failAuditFlag = flag;
+      if (!flag) {
+        failRollbackAfterAuditFailure = false;
+        failNextRollbackWrite = false;
+      }
+    },
+    armFailNextRollbackAfterAuditError(flag: boolean) {
+      failRollbackAfterAuditFailure = flag;
+    },
+    armDuplicateLicenseInsertOnce() {
+      forceDuplicateLicenseInsertOnce = true;
     },
     from(table: string) {
       return makeQueryBuilder(table);
@@ -354,15 +408,20 @@ describe("SA-03 — A. Contrats commerciaux, CSPRNG, UI React SSR (4 sections) &
     expect(isAllowedLicenseKeyStatusTransition("revoked", "active")).toBe(false);
     expect(isAllowedLicenseKeyStatusTransition("expired", "active")).toBe(false);
 
-    // CSPRNG + hash + masquage
+    // CSPRNG (128 bits) + hash + masquage sans exposition hash
     const generated = new Set<string>();
     for (let i = 0; i < 30; i++) {
       const code = generateCryptographicLicenseCode("pro");
-      expect(code).toMatch(/^PDI-PRO-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/);
+      expect(code).toMatch(/^PDI-PRO-[0-9A-F]{4}(?:-[0-9A-F]{4}){7}$/);
       generated.add(code);
       const masked = maskLicenseCodeForDisplay(code);
       expect(masked).toContain("****");
       expect(masked).not.toBe(code);
+      const storedHash = toHashedLicenseStorageCode(code);
+      expect(isHashedLicenseStorageCode(storedHash)).toBe(true);
+      expect(maskStoredLicenseCodeForDisplay(storedHash, "pro", "12345678-1234-4123-8123-12345678abcd")).toBe(
+        "PDI-PRO-****-****-ABCD"
+      );
       expect(hashLicenseCodeSha256(code)).toHaveLength(64);
     }
     expect(generated.size).toBe(30);
@@ -1162,7 +1221,7 @@ describe("SA-03 — B. Intégration HTTP Express : Autorisation, Paiements, Abon
     ).toBe("client");
   });
 
-  it("B4. gère les clés de licence (création CSPRNG + hash audit sans fuite, attribution, révocation irréversible, rollback)", async () => {
+  it("B4. gère les clés de licence (stockage hashé uniquement, émission unique, zéro exposition hash/plaintext, attribution, révocation, rollback)", async () => {
     const futureExpiry = new Date(Date.now() + 90 * 86_400_000).toISOString();
     const createRes = await fetch(
       `${baseUrl}/api/admin/supabase/commercial/license-keys`,
@@ -1183,20 +1242,31 @@ describe("SA-03 — B. Intégration HTTP Express : Autorisation, Paiements, Abon
     );
     expect(createRes.status).toBe(201);
     const createJson = await createRes.json();
-    expect(createJson.issuedCode).toMatch(/^PDI-PRO-/);
+    expect(createJson.issuedCode).toMatch(/^PDI-PRO-[0-9A-F]{4}(?:-[0-9A-F]{4}){7}$/);
     expect(createJson.licenseKey.codeMasked).toContain("****");
+    expect((createJson.licenseKey as Record<string, unknown>).codeHashPrefix).toBeUndefined();
     expect(createJson.licenseKey.assignedUserId).toBe(CLIENT_UUID);
 
-    // L'audit ne contient JAMAIS la clé en clair
+    // La base stocke exclusivement l'empreinte SHA256:<HEX> (jamais le plaintext)
+    const persistedRow = mockClient.db.license_keys.find(
+      (k) => k.id === createJson.licenseKey.id
+    );
+    expect(persistedRow).toBeDefined();
+    expect(persistedRow?.code).toBe(toHashedLicenseStorageCode(createJson.issuedCode));
+    expect(persistedRow?.code).not.toContain(createJson.issuedCode);
+
+    // L'audit ne contient JAMAIS ni la clé en clair ni son empreinte brute
     const latestAudit =
       mockClient.db.audit_logs[mockClient.db.audit_logs.length - 1];
     expect(latestAudit.event_type).toBe("commercial_license_key_generated");
     expect(JSON.stringify(latestAudit)).not.toContain(createJson.issuedCode);
-    expect(latestAudit.metadata.codeHash).toBe(
+    expect(JSON.stringify(latestAudit)).not.toContain(
       hashLicenseCodeSha256(createJson.issuedCode)
     );
+    expect(latestAudit.metadata.keyStoredHashed).toBe(true);
+    expect(latestAudit.metadata.hashAlgorithm).toBe("sha256");
 
-    // La liste masque les codes complets
+    // La liste masque les codes complets et n'expose aucun hash
     const listRes = await fetch(
       `${baseUrl}/api/admin/supabase/commercial/license-keys`,
       {
@@ -1206,6 +1276,22 @@ describe("SA-03 — B. Intégration HTTP Express : Autorisation, Paiements, Abon
     expect(listRes.status).toBe(200);
     const listJson = await listRes.json();
     expect(JSON.stringify(listJson)).not.toContain(createJson.issuedCode);
+    expect(JSON.stringify(listJson)).not.toContain(
+      hashLicenseCodeSha256(createJson.issuedCode)
+    );
+    expect(JSON.stringify(listJson)).not.toContain("codeHashPrefix");
+
+    // Recherche exacte par le code complet via comparaison d'empreinte serveur
+    const searchByCodeRes = await fetch(
+      `${baseUrl}/api/admin/supabase/commercial/license-keys?search=${encodeURIComponent(createJson.issuedCode)}`,
+      {
+        headers: { Authorization: `Bearer ${superAdminToken}` },
+      }
+    );
+    expect(searchByCodeRes.status).toBe(200);
+    const searchByCodeJson = await searchByCodeRes.json();
+    expect(searchByCodeJson.items.some((k: any) => k.id === createJson.licenseKey.id)).toBe(true);
+    expect(JSON.stringify(searchByCodeJson)).not.toContain(createJson.issuedCode);
 
     // Attribution + Révocation sur LIC_GENERATED_UUID
     const assignRes = await fetch(
@@ -1508,4 +1594,536 @@ describe("SA-03 — C. Simulation SQL PostgreSQL locale PGlite (RLS MIG-02/MIG-0
     );
     await expect(db.exec(proposedSql)).resolves.not.toThrow();
   });
+
+  it("C3. vérifie SA-03_FIX01_LICENSE_HASH_AND_IDEMPOTENCY.sql sur PGlite : backfill hash irréversible, activation sans fuite de code, idempotence atomique et rollback SQL", async () => {
+    await setSession("service_role", null);
+    const fix01Sql = fs.readFileSync(
+      path.join(ROOT, "docs/migrations/SA-03_FIX01_LICENSE_HASH_AND_IDEMPOTENCY.sql"),
+      "utf8"
+    );
+    await expect(db.exec(fix01Sql)).resolves.not.toThrow();
+
+    // 1. Backfill : aucune clé en clair restante, hash SHA-256 unique et code_masked renseigné
+    const keyRows = await db.query<{
+      id: string;
+      code: string;
+      code_hash: string;
+      code_masked: string;
+    }>("SELECT id, code, code_hash, code_masked FROM public.license_keys");
+    expect(keyRows.rows.length).toBeGreaterThanOrEqual(2);
+    for (const row of keyRows.rows) {
+      expect(row.code).toMatch(/^SHA256:[0-9A-F]{64}$/);
+      expect(row.code_hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(row.code_masked).toContain("****");
+    }
+
+    // 2. Activation via activate_license_key_atomic avec la clé en clair : succès + zéro fuite de code/code_hash
+    const actRes = await db.query<{ result: any }>(
+      "SELECT public.activate_license_key_atomic($1::uuid, $2::text, $3::text) AS result",
+      [CLIENT_TWO_UUID, "c2@pdi.dz", "PDI-BAS-EEE5-FFF6-GGG7-HHH8"]
+    );
+    expect(actRes.rows[0].result.ok).toBe(true);
+    expect(actRes.rows[0].result.licenseKey.code).toBeUndefined();
+    expect(actRes.rows[0].result.licenseKey.code_hash).toBeUndefined();
+    expect(actRes.rows[0].result.licenseKey.codeMasked).toContain("****");
+
+    // 3. Deuxième tentative avec la même clé -> 409 réutilisation bloquée
+    const reuseRes = await db.query<{ result: any }>(
+      "SELECT public.activate_license_key_atomic($1::uuid, $2::text, $3::text) AS result",
+      [CLIENT_TWO_UUID, "c2@pdi.dz", "PDI-BAS-EEE5-FFF6-GGG7-HHH8"]
+    );
+    expect(reuseRes.rows[0].result.ok).toBe(false);
+    expect(reuseRes.rows[0].result.statusCode).toBe(409);
+
+    // 4. RPC atomique sa03_mutate_subscription_atomic + idempotence persistante
+    const r1 = await db.query<{ result: any }>(
+      "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'renew', NULL, 'sql_atomic_idemp_001', 'Quarterly check') AS result",
+      [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
+    );
+    expect(r1.rows[0].result.ok).toBe(true);
+    expect(r1.rows[0].result.idempotentReplay).toBe(false);
+    const endAfterFirst = r1.rows[0].result.subscription.current_period_end;
+
+    const r2 = await db.query<{ result: any }>(
+      "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'renew', NULL, 'sql_atomic_idemp_001', 'Quarterly check') AS result",
+      [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
+    );
+    expect(r2.rows[0].result.ok).toBe(true);
+    expect(r2.rows[0].result.idempotentReplay).toBe(true);
+    expect(r2.rows[0].result.subscription.current_period_end).toBe(endAfterFirst);
+
+    // 5. Transaction rollback SQL complet si audit_logs échoue (aucune mutation persistée)
+    await db.exec(`
+      CREATE OR REPLACE FUNCTION public.test_abort_audit_insert()
+      RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'simulated pg audit write failure';
+      END;
+      $$;
+      CREATE TRIGGER trg_test_abort_audit
+      BEFORE INSERT ON public.audit_logs
+      FOR EACH ROW EXECUTE FUNCTION public.test_abort_audit_insert();
+    `);
+    await expect(
+      db.query(
+        "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'suspend', NULL, NULL, 'Should rollback') AS result",
+        [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
+      )
+    ).rejects.toThrow(/simulated pg audit write failure/i);
+
+    const subStatusAfterAbort = await db.query<{ status: string }>(
+      "SELECT status FROM public.subscriptions WHERE id = $1::uuid",
+      [SUB_ACTIVE_UUID]
+    );
+    expect(subStatusAfterAbort.rows[0].status).toBe("active");
+    await db.exec("DROP TRIGGER IF EXISTS trg_test_abort_audit ON public.audit_logs; DROP FUNCTION IF EXISTS public.test_abort_audit_insert();");
+
+    // 6. Garde privilèges : authenticated ne peut pas exécuter sa03_mutate_subscription_atomic
+    await setSession("authenticated", CLIENT_UUID);
+    await expect(
+      db.query(
+        "SELECT public.sa03_mutate_subscription_atomic($1::uuid, $2::uuid, 'suspend', NULL, NULL, NULL)",
+        [SUPER_ADMIN_UUID, SUB_ACTIVE_UUID]
+      )
+    ).rejects.toThrow(/permission denied|Forbidden/i);
+    await setSession("service_role", null);
+  });
 });
+
+// ============================================================================
+// SECTION D — SA-03-FIX-01 : HACHAGE LICENCES, ROLLBACKS VÉRIFIÉS, CONCURRENCE & BORNES
+// ============================================================================
+
+describe("SA-03-FIX-01 — D. Sécurisation clés de licence, rollbacks vérifiés, concurrence renew & bornes maxUsers", () => {
+  it("D1. vérifie le cycle complet A1 (stockage hashé uniquement, validation serveur, activation sans fuite code, collision 409, UI sans hash)", async () => {
+    const now = Date.now();
+    const futureIso = new Date(now + 120 * 86_400_000).toISOString();
+    const pastIso = new Date(now - 5 * 86_400_000).toISOString();
+
+    const mock = createInMemorySupabaseSa03Client({
+      profiles: [
+        {
+          id: SUPER_ADMIN_UUID,
+          email: SUPER_ADMIN_EMAIL,
+          name: "Primary Super Admin",
+          role: "super_admin",
+          status: "active",
+        },
+        {
+          id: CLIENT_UUID,
+          email: "client1@orthogonal.dz",
+          name: "Client One",
+          role: "client",
+          status: "active",
+        },
+      ],
+      payments: [],
+      payment_webhook_events: [],
+      subscriptions: [],
+      license_keys: [
+        {
+          id: LIC_GENERATED_UUID,
+          code: "PDI-LEGACY-PLAIN-001",
+          type: "LEGACY_YEAR",
+          plan: "pro",
+          status: "generated",
+          assigned_to_email: null,
+          assigned_user_id: null,
+          activated_by_email: null,
+          activated_by_user_id: null,
+          activated_at: null,
+          expires_at: futureIso,
+          max_users: 1,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+      ],
+      commercial_visits: [],
+    });
+
+    const service = createSupabaseSuperAdminSa03Service(mock as any);
+    const adminSession = {
+      provider: "supabase" as const,
+      userId: SUPER_ADMIN_UUID,
+      email: SUPER_ADMIN_EMAIL,
+      role: "super_admin" as const,
+      status: "active" as const,
+      emailConfirmed: true,
+      emailConfirmedAt: "2026-11-20T08:00:00.000Z",
+      isSuperAdmin: true,
+      tokenExp: Math.floor(Date.now() / 1000) + 3600,
+      tokenIat: Math.floor(Date.now() / 1000),
+      profile: {
+        id: SUPER_ADMIN_UUID,
+        email: SUPER_ADMIN_EMAIL,
+        name: "Primary Super Admin",
+        displayName: "Primary Super Admin",
+        role: "super_admin" as const,
+        status: "active" as const,
+        accountType: "enterprise" as const,
+        subscriptionPlan: "lifetime" as const,
+        company: null,
+        country: null,
+        countryCode: null,
+        city: null,
+        createdAt: pastIso,
+        updatedAt: pastIso,
+      },
+    };
+
+    // 1. Création clé : plaintext JAMAIS persisté en base, retourné une seule fois
+    const created = await service.createLicenseKey({
+      actorSession: adminSession,
+      plan: "pro",
+      type: "PRO_ANNUAL",
+      expiresAt: futureIso,
+      maxUsers: 3,
+      assignedToEmail: "client1@orthogonal.dz",
+    });
+    const issuedCode = created.issuedCode;
+    const storedRow = mock.db.license_keys.find((r) => r.id === created.licenseKey.id);
+    expect(storedRow?.code).toBe(toHashedLicenseStorageCode(issuedCode));
+    expect(storedRow?.code).not.toBe(issuedCode);
+
+    // 2. UI SSR ne doit jamais contenir "sha256:" ni le code en clair
+    const listPayload = await service.listLicenseKeys();
+    expect(JSON.stringify(listPayload)).not.toContain(issuedCode);
+    expect(JSON.stringify(listPayload)).not.toContain(hashLicenseCodeSha256(issuedCode));
+    const uiHtml = renderToStaticMarkup(
+      React.createElement(Sa03LicenseKeysSection, {
+        locale: "fr",
+        initialData: listPayload,
+      })
+    );
+    expect(uiHtml).not.toContain("sha256:");
+    expect(uiHtml).not.toContain(issuedCode);
+
+    // 3. Validation serveur par empreinte + contrôles email/révocation/expiration
+    const validCheck = await service.validateLicenseKey({
+      licenseCode: issuedCode,
+      userEmail: "client1@orthogonal.dz",
+    });
+    expect(validCheck.valid).toBe(true);
+    expect(validCheck.code).toBe("license/valid");
+
+    const mismatchCheck = await service.validateLicenseKey({
+      licenseCode: issuedCode,
+      userEmail: "other@orthogonal.dz",
+    });
+    expect(mismatchCheck.valid).toBe(false);
+    expect(mismatchCheck.code).toBe("license/email-mismatch");
+
+    const invalidCheck = await service.validateLicenseKey({
+      licenseCode: "PDI-PRO-0000-0000-0000-0000",
+    });
+    expect(invalidCheck.valid).toBe(false);
+    expect(invalidCheck.code).toBe("license/not-found");
+
+    // Clé historique plaintext toujours reconnue en lecture/validation
+    const legacyCheck = await service.validateLicenseKey({
+      licenseCode: "PDI-LEGACY-PLAIN-001",
+    });
+    expect(legacyCheck.valid).toBe(true);
+
+    // 4. Activation via createSupabaseBusinessActionsService : résout via hash et masque la réponse
+    const rpcCalls: Array<Record<string, unknown>> = [];
+    const clientWithRpc = {
+      ...mock,
+      rpc: async (fnName: string, args: Record<string, unknown>) => {
+        if (fnName === "activate_license_key_atomic") {
+          rpcCalls.push(args);
+          const target = mock.db.license_keys.find(
+            (k) => String(k.code).toUpperCase() === String(args.p_license_code).toUpperCase()
+          );
+          if (!target) {
+            return { data: { ok: false, statusCode: 404, code: "LICENSE_NOT_FOUND" }, error: null };
+          }
+          if (target.status !== "generated") {
+            return { data: { ok: false, statusCode: 409, code: "LICENSE_ALREADY_USED_OR_REVOKED" }, error: null };
+          }
+          target.status = "active";
+          return {
+            data: {
+              ok: true,
+              statusCode: 200,
+              profile: { id: CLIENT_UUID, status: "active", license_key: target.code },
+              licenseKey: { ...target },
+            },
+            error: null,
+          };
+        }
+        return { data: null, error: { code: "42883", message: "unknown rpc" } };
+      },
+    };
+    const business = createSupabaseBusinessActionsService(clientWithRpc as any);
+    const actResult = await business.activateLicenseKey({
+      userId: CLIENT_UUID,
+      userEmail: "client1@orthogonal.dz",
+      licenseCode: issuedCode,
+    });
+    expect(actResult.ok).toBe(true);
+    expect(rpcCalls[0].p_license_code).toBe(toHashedLicenseStorageCode(issuedCode));
+    expect((actResult.licenseKey as Record<string, unknown>)?.code).toBeUndefined();
+    expect((actResult.profile as Record<string, unknown>)?.license_key).toBeUndefined();
+    expect(String((actResult.licenseKey as Record<string, unknown>)?.codeMasked ?? "")).toContain("****");
+
+    // Réutilisation bloquée (409)
+    const replayAct = await business.activateLicenseKey({
+      userId: CLIENT_UUID,
+      userEmail: "client1@orthogonal.dz",
+      licenseCode: issuedCode,
+    });
+    expect(replayAct.ok).toBe(false);
+    expect(replayAct.statusCode).toBe(409);
+
+    // 5. Collision hash (23505) -> 409 commercial/license-duplicate-code
+    mock.armDuplicateLicenseInsertOnce();
+    await expect(
+      service.createLicenseKey({
+        actorSession: adminSession,
+        plan: "pro",
+        type: "PRO_ANNUAL",
+        expiresAt: futureIso,
+      })
+    ).rejects.toMatchObject({
+      code: "commercial/license-duplicate-code",
+      statusCode: 409,
+    });
+  });
+
+  it("D2. empêche tout double renouvellement concurrent sur renew et lève admin/rollback-failed si la compensation échoue", async () => {
+    const now = Date.now();
+    const initialEnd = new Date(now + 20 * 86_400_000).toISOString();
+    const pastIso = new Date(now - 3 * 86_400_000).toISOString();
+    const futureIso = new Date(now + 90 * 86_400_000).toISOString();
+
+    const mock = createInMemorySupabaseSa03Client({
+      profiles: [
+        { id: SUPER_ADMIN_UUID, email: SUPER_ADMIN_EMAIL, role: "super_admin", status: "active" },
+        { id: CLIENT_UUID, email: "client1@orthogonal.dz", role: "client", status: "active" },
+      ],
+      payments: [
+        {
+          id: PAY_COMPLETED_UUID,
+          user_id: CLIENT_UUID,
+          subscription_id: SUB_ACTIVE_UUID,
+          plan: "pro",
+          status: "completed",
+          created_at: pastIso,
+        },
+      ],
+      payment_webhook_events: [],
+      subscriptions: [
+        {
+          id: SUB_ACTIVE_UUID,
+          user_id: CLIENT_UUID,
+          plan: "pro",
+          billing_cycle: "monthly",
+          status: "active",
+          provider: "paddle",
+          current_period_start: pastIso,
+          current_period_end: initialEnd,
+          canceled_at: null,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+      ],
+      license_keys: [
+        {
+          id: LIC_GENERATED_UUID,
+          code: toHashedLicenseStorageCode("PDI-PRO-CONC-1111-2222-3333-4444-5555"),
+          type: "PRO_MONTH",
+          plan: "pro",
+          status: "generated",
+          assigned_to_email: null,
+          assigned_user_id: null,
+          expires_at: futureIso,
+          max_users: 1,
+          created_at: pastIso,
+          updated_at: pastIso,
+        },
+      ],
+      commercial_visits: [],
+    });
+
+    const service = createSupabaseSuperAdminSa03Service(mock as any);
+    const adminSession = {
+      provider: "supabase" as const,
+      userId: SUPER_ADMIN_UUID,
+      email: SUPER_ADMIN_EMAIL,
+      role: "super_admin" as const,
+      status: "active" as const,
+      emailConfirmed: true,
+      emailConfirmedAt: "2026-11-20T08:00:00.000Z",
+      isSuperAdmin: true,
+      tokenExp: Math.floor(Date.now() / 1000) + 3600,
+      tokenIat: Math.floor(Date.now() / 1000),
+      profile: {
+        id: SUPER_ADMIN_UUID,
+        email: SUPER_ADMIN_EMAIL,
+        name: "Primary Super Admin",
+        displayName: "Primary Super Admin",
+        role: "super_admin" as const,
+        status: "active" as const,
+        accountType: "enterprise" as const,
+        subscriptionPlan: "lifetime" as const,
+        company: null,
+        country: null,
+        countryCode: null,
+        city: null,
+        createdAt: pastIso,
+        updatedAt: pastIso,
+      },
+    };
+
+    // 1. Deux requêtes concurrentes avec la même clé d'idempotence -> 1 seul avancement de période
+    const [r1, r2] = await Promise.all([
+      service.mutateSubscription({
+        actorSession: adminSession,
+        subscriptionId: SUB_ACTIVE_UUID,
+        action: "renew",
+        idempotencyKey: "parallel_renew_key_001",
+      }),
+      service.mutateSubscription({
+        actorSession: adminSession,
+        subscriptionId: SUB_ACTIVE_UUID,
+        action: "renew",
+        idempotencyKey: "parallel_renew_key_001",
+      }),
+    ]);
+
+    expect([r1.idempotentReplay, r2.idempotentReplay].sort()).toEqual([false, true]);
+    expect(r1.subscription.currentPeriodEnd).toBe(r2.subscription.currentPeriodEnd);
+    const expectedSingleEnd = new Date(Date.parse(initialEnd) + 30 * 86_400_000).toISOString();
+    expect(r1.subscription.currentPeriodEnd).toBe(expectedSingleEnd);
+    expect(
+      mock.db.audit_logs.filter((a) => a.event_type === "commercial_subscription_renewed")
+    ).toHaveLength(1);
+
+    // 2. Simulation d'échec de rollback après échec d'audit sur mutateSubscription -> 503 admin/rollback-failed
+    mock.setFailAuditInsert(true);
+    mock.armFailNextRollbackAfterAuditError(true);
+    await expect(
+      service.mutateSubscription({
+        actorSession: adminSession,
+        subscriptionId: SUB_ACTIVE_UUID,
+        action: "suspend",
+      })
+    ).rejects.toMatchObject({
+      code: "admin/rollback-failed",
+      statusCode: 503,
+    });
+
+    // 3. Simulation d'échec de rollback après échec d'audit sur createLicenseKey -> 503 admin/rollback-failed
+    mock.armFailNextRollbackAfterAuditError(true);
+    await expect(
+      service.createLicenseKey({
+        actorSession: adminSession,
+        plan: "pro",
+        type: "PRO_ROLLBACK",
+        expiresAt: futureIso,
+      })
+    ).rejects.toMatchObject({
+      code: "admin/rollback-failed",
+      statusCode: 503,
+    });
+
+    // 4. Simulation d'échec de rollback après échec d'audit sur mutateLicenseKey -> 503 admin/rollback-failed
+    mock.armFailNextRollbackAfterAuditError(true);
+    await expect(
+      service.mutateLicenseKey({
+        actorSession: adminSession,
+        licenseId: LIC_GENERATED_UUID,
+        action: "revoke",
+      })
+    ).rejects.toMatchObject({
+      code: "admin/rollback-failed",
+      statusCode: 503,
+    });
+    mock.setFailAuditInsert(false);
+  });
+
+  it("D3. rejette toute quantité maxUsers invalide, non numérique ou hors plafond du plan (aucune coercition Number)", async () => {
+    const mock = createInMemorySupabaseSa03Client({
+      profiles: [
+        { id: SUPER_ADMIN_UUID, email: SUPER_ADMIN_EMAIL, role: "super_admin", status: "active" },
+      ],
+      payments: [],
+      payment_webhook_events: [],
+      subscriptions: [],
+      license_keys: [],
+      commercial_visits: [],
+    });
+
+    const gateway: SupabaseServerAuthGateway = {
+      async verifyAccessTokenAndGetUser(token: string) {
+        if (token) {
+          return {
+            id: SUPER_ADMIN_UUID,
+            email: SUPER_ADMIN_EMAIL,
+            email_confirmed_at: "2026-11-20T08:00:00.000Z",
+          };
+        }
+        return null;
+      },
+      async findProfileByUserId() {
+        return mock.db.profiles[0] as any;
+      },
+    };
+
+    const sa03Service = createSupabaseSuperAdminSa03Service(mock as any);
+    const started = await startServer({
+      host: "127.0.0.1",
+      port: 0,
+      attachFrontend: false,
+      env: { NODE_ENV: "test", SUPABASE_URL: TEST_SUPABASE_URL },
+      dependencies: {
+        supabaseAuthGateway: gateway,
+        supabaseAdminClient: mock as any,
+        supabaseAdminSa03Service: sa03Service,
+      },
+    });
+
+    try {
+      const token = makeSupabaseJwt(SUPER_ADMIN_UUID, SUPER_ADMIN_EMAIL);
+      const futureIso = new Date(Date.now() + 30 * 86_400_000).toISOString();
+      const invalidCases: Array<{ plan: string; maxUsers: unknown }> = [
+        { plan: "pro", maxUsers: true },
+        { plan: "pro", maxUsers: "2" },
+        { plan: "pro", maxUsers: null },
+        { plan: "pro", maxUsers: 0 },
+        { plan: "pro", maxUsers: -5 },
+        { plan: "pro", maxUsers: 1.5 },
+        { plan: "basic", maxUsers: 2 },
+        { plan: "pro", maxUsers: 10 },
+        { plan: "enterprise", maxUsers: 1001 },
+      ];
+
+      for (const tc of invalidCases) {
+        const res = await fetch(
+          `http://127.0.0.1:${started.port}/api/admin/supabase/commercial/license-keys`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              plan: tc.plan,
+              type: "VALIDATION_CHECK",
+              expiresAt: futureIso,
+              maxUsers: tc.maxUsers,
+            }),
+          }
+        );
+        expect(res.status).toBe(400);
+        const body = await res.json();
+        expect(body.code).toBe("commercial/invalid-license-payload");
+      }
+      expect(mock.db.license_keys).toHaveLength(0);
+    } finally {
+      await started.close();
+    }
+  });
+});
+

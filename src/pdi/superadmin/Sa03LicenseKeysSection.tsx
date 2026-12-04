@@ -686,9 +686,6 @@ export const Sa03LicenseKeysSection: React.FC<Sa03LicenseKeysSectionProps> = ({
                     >
                       <td style={{ padding: "8px 6px", color: "#F8FAFC" }}>
                         <code style={{ fontWeight: 800 }}>{row.codeMasked}</code>
-                        <div style={{ fontSize: 10, color: "#64748B" }}>
-                          sha256:{row.codeHashPrefix}
-                        </div>
                       </td>
                       <td style={{ padding: "8px 6px", color: "#CBD5E1" }}>
                         <strong>{row.plan}</strong> · {row.type}

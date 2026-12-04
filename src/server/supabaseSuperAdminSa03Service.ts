@@ -53,18 +53,27 @@ const PLAN_RANK: Readonly<Record<Sa03SubscriptionPlan, number>> = {
   enterprise: 4,
 };
 
+export const PLAN_MAX_USERS_LIMITS: Readonly<Record<Sa03SubscriptionPlan, number>> = {
+  basic: 1,
+  pro: 5,
+  team: 50,
+  enterprise: 1000,
+};
+
 export type Sa03ErrorCode =
   | "admin/invalid-query"
   | "admin/forbidden-client-actor-override"
   | "admin/unverified-actor-session"
   | "admin/mutation-verification-failed"
   | "admin/audit-write-failed"
+  | "admin/rollback-failed"
   | "commercial/invalid-payment-id"
   | "commercial/payment-not-found"
   | "commercial/invalid-subscription-id"
   | "commercial/subscription-not-found"
   | "commercial/invalid-subscription-action"
   | "commercial/invalid-subscription-transition"
+  | "commercial/concurrent-mutation-conflict"
   | "commercial/confirmed-payment-required"
   | "commercial/subscription-period-still-valid"
   | "commercial/subscription-revoked-terminal"
@@ -274,7 +283,6 @@ export interface Sa03SubscriptionMutationResult {
 export interface Sa03LicenseKeySummary {
   readonly id: string;
   readonly codeMasked: string;
-  readonly codeHashPrefix: string;
   readonly type: string;
   readonly plan: Sa03SubscriptionPlan | string;
   readonly status: Sa03LicenseKeyStatus | string;
@@ -405,6 +413,14 @@ export interface SupabaseSuperAdminSa03Service {
     readonly licenseKey: Sa03LicenseKeySummary;
     readonly auditRecorded: true;
   }>;
+  validateLicenseKey(input: {
+    licenseCode: string;
+    userEmail?: string | null;
+  }): Promise<{
+    readonly valid: boolean;
+    readonly code: string;
+    readonly licenseKey: Sa03LicenseKeySummary | null;
+  }>;
   listCommercialVisits(
     query?: Sa03CommercialVisitsQuery
   ): Promise<Sa03CommercialVisitsPayload>;
@@ -449,7 +465,7 @@ function normalizePagination(
 }
 
 function escapePostgrestIlike(value: string): string {
-  return value.replace(/[%_,()]/g, " ").trim().slice(0, 120);
+  return value.replace(/[\\%_,()]/g, " ").trim().slice(0, 120);
 }
 
 function normalizeIsoDateBoundary(
@@ -628,8 +644,19 @@ export function hashLicenseCodeSha256(rawCode: string): string {
     .digest("hex");
 }
 
+export function toHashedLicenseStorageCode(rawCode: string): string {
+  return `SHA256:${hashLicenseCodeSha256(rawCode).toUpperCase()}`;
+}
+
+export function isHashedLicenseStorageCode(storedCode: string): boolean {
+  return /^sha256:[0-9a-f]{64}$/i.test(storedCode.trim());
+}
+
 export function maskLicenseCodeForDisplay(rawCode: string): string {
   const normalized = rawCode.trim().toUpperCase();
+  if (isHashedLicenseStorageCode(normalized)) {
+    return "PDI-****-****-****-****";
+  }
   if (normalized.length <= 8) {
     return `${normalized.slice(0, 2)}****${normalized.slice(-2)}`;
   }
@@ -640,15 +667,36 @@ export function maskLicenseCodeForDisplay(rawCode: string): string {
   return `${normalized.slice(0, 4)}-****-${normalized.slice(-4)}`;
 }
 
+export function maskStoredLicenseCodeForDisplay(
+  storedCode: string,
+  plan?: string,
+  rowId?: string
+): string {
+  const normalized = storedCode.trim();
+  if (isHashedLicenseStorageCode(normalized)) {
+    const planTag =
+      typeof plan === "string" && plan.trim()
+        ? plan.trim().slice(0, 4).toUpperCase()
+        : "LIC";
+    const idTag =
+      typeof rowId === "string"
+        ? rowId.replace(/[^0-9A-Za-z]/g, "").slice(-4).toUpperCase() || "HASH"
+        : "HASH";
+    return `PDI-${planTag}-****-****-${idTag}`;
+  }
+  return maskLicenseCodeForDisplay(normalized);
+}
+
 export function generateCryptographicLicenseCode(plan: Sa03SubscriptionPlan): string {
   const planTag = plan.slice(0, 4).toUpperCase();
-  const hex = crypto.randomBytes(8).toString("hex").toUpperCase();
-  return `PDI-${planTag}-${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}`;
+  const hex = crypto.randomBytes(16).toString("hex").toUpperCase();
+  return `PDI-${planTag}-${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 24)}-${hex.slice(24, 28)}-${hex.slice(28, 32)}`;
 }
 
 function mapLicenseKeyRow(
   row: Record<string, unknown>,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  overrideCodeMasked?: string
 ): Sa03LicenseKeySummary {
   const rawCode = String(row.code ?? "");
   const expiresAt = String(row.expires_at ?? "");
@@ -658,11 +706,19 @@ function mapLicenseKeyRow(
     status === "expired" || (!Number.isNaN(expiresMs) && expiresMs <= nowMs);
   const activatedAt =
     typeof row.activated_at === "string" ? row.activated_at : null;
+  const codeMasked =
+    overrideCodeMasked ||
+    (typeof row.code_masked === "string" && row.code_masked.trim().length > 0
+      ? row.code_masked.trim()
+      : maskStoredLicenseCodeForDisplay(
+          rawCode,
+          String(row.plan ?? ""),
+          String(row.id ?? "")
+        ));
 
   return {
     id: String(row.id ?? ""),
-    codeMasked: maskLicenseCodeForDisplay(rawCode),
-    codeHashPrefix: hashLicenseCodeSha256(rawCode).slice(0, 12),
+    codeMasked,
     type: String(row.type ?? ""),
     plan: String(row.plan ?? ""),
     status,
@@ -713,6 +769,67 @@ function computeNextRenewalPeriodEnd(
 export function createSupabaseSuperAdminSa03Service(
   adminClient: SupabaseClient
 ): SupabaseSuperAdminSa03Service {
+  const resourceLocks = new Map<string, Promise<void>>();
+
+  const withResourceLock = async <T>(
+    lockKey: string,
+    fn: () => Promise<T>
+  ): Promise<T> => {
+    const prev = resourceLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => next);
+    resourceLocks.set(lockKey, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (resourceLocks.get(lockKey) === chained) {
+        resourceLocks.delete(lockKey);
+      }
+    }
+  };
+
+  const emitReconciliationAlertBestEffort = async (params: {
+    actorSession: SupabaseVerifiedSession;
+    targetUserId: string;
+    resourceType: "subscriptions" | "license_keys";
+    resourceId: string;
+    operation: string;
+    reasonMessage: string;
+  }): Promise<void> => {
+    try {
+      await recordSupabaseAdminAuditEvent(adminClient, {
+        actorSession: params.actorSession,
+        targetUserId: params.targetUserId,
+        eventType: "commercial_reconciliation_required",
+        resourceType: params.resourceType,
+        resourceId: params.resourceId,
+        severity: "critical",
+        metadata: {
+          operation: params.operation,
+          reason: sanitizeObservabilityText(params.reasonMessage, 240),
+        },
+      });
+    } catch {
+      // L'audit étant potentiellement en panne, l'appelant lève explicitement `admin/rollback-failed`.
+    }
+  };
+
+  const isMissingSqlRpcError = (err: unknown): boolean => {
+    if (!err || typeof err !== "object") return false;
+    const rec = err as Record<string, unknown>;
+    const code = String(rec.code ?? "");
+    const msg = String(rec.message ?? "");
+    return (
+      code === "42883" ||
+      code === "PGRST202" ||
+      /does not exist|Could not find the function|Unknown RPC/i.test(msg)
+    );
+  };
   const fetchProfilesMap = async (
     userIds: readonly string[]
   ): Promise<Map<string, Record<string, unknown>>> => {
@@ -1424,333 +1541,476 @@ export function createSupabaseSuperAdminSa03Service(
 
       const safeReason = normalizeReason(input.reason);
 
-      const { data: existing, error: fetchErr } = await adminClient
-        .from("subscriptions")
-        .select(
-          "id, user_id, plan, billing_cycle, status, provider, provider_subscription_id, license_key_id, current_period_start, current_period_end, canceled_at, created_at, updated_at"
-        )
-        .eq("id", subId)
-        .maybeSingle();
-
-      if (fetchErr) {
-        throwDatabaseError(fetchErr, "Impossible de charger l'abonnement cible");
-      }
-      if (!existing) {
-        throw new SupabaseAdminSa03Error(
-          "commercial/subscription-not-found",
-          404,
-          "Abonnement introuvable."
-        );
-      }
-
-      const prevRow = existing as Record<string, unknown>;
-      const prevStatus = String(prevRow.status ?? "");
-      const prevPlan = String(prevRow.plan ?? "");
-      const prevCycle = String(prevRow.billing_cycle ?? "");
-      const prevPeriodEnd = String(prevRow.current_period_end ?? "");
-      const nowIso = new Date().toISOString();
-      const nowMs = Date.parse(nowIso);
-
-      if (prevStatus === "revoked") {
-        throw new SupabaseAdminSa03Error(
-          "commercial/subscription-revoked-terminal",
-          409,
-          "Un abonnement révoqué est dans un état terminal irréversible."
-        );
-      }
-
-      let updatePatch: Record<string, unknown> = {};
-      let eventType = "";
-      let auditSeverity: "info" | "warning" | "critical" = "warning";
-      let idempotencyKeyUsed: string | null = null;
-
-      if (action === "suspend") {
-        if (!isAllowedSubscriptionStatusTransition(prevStatus, "suspended")) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/invalid-subscription-transition",
-            409,
-            `Transition interdite : impossible de suspendre un abonnement au statut '${prevStatus}'.`
-          );
-        }
-        updatePatch = { status: "suspended", updated_at: nowIso };
-        eventType = "commercial_subscription_suspended";
-        auditSeverity = "warning";
-      } else if (action === "cancel") {
-        if (!isAllowedSubscriptionStatusTransition(prevStatus, "canceled")) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/invalid-subscription-transition",
-            409,
-            `Transition interdite : impossible d'annuler un abonnement au statut '${prevStatus}'.`
-          );
-        }
-        updatePatch = {
-          status: "canceled",
-          canceled_at: nowIso,
-          updated_at: nowIso,
-        };
-        eventType = "commercial_subscription_canceled";
-        auditSeverity = "warning";
-      } else if (action === "expire") {
-        if (!isAllowedSubscriptionStatusTransition(prevStatus, "expired")) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/invalid-subscription-transition",
-            409,
-            `Transition interdite : impossible d'expirer un abonnement au statut '${prevStatus}'.`
-          );
-        }
-        const endMs = Date.parse(prevPeriodEnd);
-        if (prevCycle === "lifetime" || (!Number.isNaN(endMs) && endMs > nowMs)) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/subscription-period-still-valid",
-            409,
-            "Impossible de marquer l'abonnement expiré avant l'échéance réelle (current_period_end)."
-          );
-        }
-        updatePatch = { status: "expired", updated_at: nowIso };
-        eventType = "commercial_subscription_expired";
-        auditSeverity = "warning";
-      } else if (action === "reactivate") {
-        if (!isAllowedSubscriptionStatusTransition(prevStatus, "active")) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/invalid-subscription-transition",
-            409,
-            `Transition interdite : impossible de réactiver directement un abonnement '${prevStatus}'.`
-          );
-        }
-        const endMs = Date.parse(prevPeriodEnd);
-        if (prevCycle !== "lifetime" && !Number.isNaN(endMs) && endMs <= nowMs) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/invalid-subscription-transition",
-            409,
-            "La période de facturation est déjà échue : utilisez un renouvellement idempotent après paiement confirmé."
-          );
-        }
-        const entitlement = await resolveSubscriptionEntitlement(prevRow, prevPlan);
-        if (!entitlement.hasConfirmedPayment && !entitlement.hasActiveLicense) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/confirmed-payment-required",
-            409,
-            "Activation refusée : aucun paiement serveur confirmé (completed) ou clé de licence active vérifiée n'est associé à cet abonnement."
-          );
-        }
-        updatePatch = { status: "active", canceled_at: null, updated_at: nowIso };
-        eventType = "commercial_subscription_reactivated";
-        auditSeverity = "info";
-      } else if (action === "renew") {
-        const cleanedKey = String(input.idempotencyKey ?? "").trim();
-        if (!IDEMPOTENCY_KEY_REGEX.test(cleanedKey)) {
+      return withResourceLock(`subscription:${subId}`, async () => {
+        const cleanedKey =
+          action === "renew" ? String(input.idempotencyKey ?? "").trim() : "";
+        if (action === "renew" && !IDEMPOTENCY_KEY_REGEX.test(cleanedKey)) {
           throw new SupabaseAdminSa03Error(
             "commercial/idempotency-key-required",
             400,
             "Une clé d'idempotence valide (8 à 128 caractères alphanumériques) est obligatoire pour renouveler un abonnement."
           );
         }
-        if (
-          prevCycle === "lifetime" ||
-          !["active", "past_due", "expired"].includes(prevStatus)
-        ) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/invalid-subscription-transition",
-            409,
-            `Renouvellement interdit pour un abonnement '${prevStatus}' (${prevCycle}).`
-          );
-        }
 
-        // Vérification d'idempotence stricte via public.audit_logs
-        const { data: priorAudits, error: auditLookupErr } = await adminClient
-          .from("audit_logs")
-          .select("id, metadata")
-          .eq("resource_type", "subscriptions")
-          .eq("resource_id", subId)
-          .eq("event_type", "commercial_subscription_renewed")
-          .order("created_at", { ascending: false })
-          .limit(50);
-
-        if (auditLookupErr) {
-          throwDatabaseError(
-            auditLookupErr,
-            "Impossible de vérifier l'idempotence du renouvellement"
-          );
-        }
-
-        const alreadyApplied = (priorAudits ?? []).some(
-          (a: any) => a?.metadata?.idempotencyKey === cleanedKey
-        );
-        if (alreadyApplied) {
-          const summary = await buildSubscriptionSummary(prevRow);
-          return {
-            subscription: summary,
-            auditRecorded: true,
-            idempotentReplay: true,
-          };
-        }
-
-        const entitlement = await resolveSubscriptionEntitlement(prevRow, prevPlan);
-        if (!entitlement.hasConfirmedPayment && !entitlement.hasActiveLicense) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/confirmed-payment-required",
-            409,
-            "Renouvellement refusé : aucun paiement serveur confirmé (completed) ou licence active vérifiée."
-          );
-        }
-
-        const endMs = Date.parse(prevPeriodEnd);
-        const baseStartIso =
-          !Number.isNaN(endMs) && endMs > nowMs ? prevPeriodEnd : nowIso;
-        const nextPeriodEndIso = computeNextRenewalPeriodEnd(
-          baseStartIso,
-          prevCycle
-        );
-
-        updatePatch = {
-          status: "active",
-          current_period_start: baseStartIso,
-          current_period_end: nextPeriodEndIso,
-          canceled_at: null,
-          updated_at: nowIso,
-        };
-        eventType = "commercial_subscription_renewed";
-        auditSeverity = "info";
-        idempotencyKeyUsed = cleanedKey;
-      } else if (action === "change_plan") {
-        const nextPlan = String(input.plan ?? "").trim();
-        if (!isValidSa03SubscriptionPlan(nextPlan)) {
+        const nextPlanInput =
+          action === "change_plan" ? String(input.plan ?? "").trim() : null;
+        if (action === "change_plan" && !isValidSa03SubscriptionPlan(String(nextPlanInput ?? ""))) {
           throw new SupabaseAdminSa03Error(
             "commercial/invalid-plan",
             400,
-            `Plan cible invalide : '${nextPlan}'.`
-          );
-        }
-        if (nextPlan === prevPlan) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/plan-unchanged",
-            400,
-            `L'abonnement utilise déjà le plan '${nextPlan}'.`
-          );
-        }
-        if (prevStatus === "expired") {
-          throw new SupabaseAdminSa03Error(
-            "commercial/invalid-subscription-transition",
-            409,
-            "Impossible de changer le plan d'un abonnement expiré."
+            `Plan cible invalide : '${String(nextPlanInput ?? "")}'.`
           );
         }
 
-        const prevRank =
-          PLAN_RANK[prevPlan as Sa03SubscriptionPlan] ?? 0;
-        const nextRank = PLAN_RANK[nextPlan];
-        if (nextRank > prevRank) {
-          const entitlement = await resolveSubscriptionEntitlement(
-            prevRow,
-            nextPlan
+        // Chemin SQL atomique transactionnel (disponible si la migration optionnelle SA-03-FIX-01 est déployée)
+        const rpcFn = (adminClient as unknown as {
+          rpc?: (
+            name: string,
+            args: Record<string, unknown>
+          ) => Promise<{ data: any; error: unknown }>;
+        }).rpc;
+
+        if (typeof rpcFn === "function") {
+          const { data: rpcData, error: rpcErr } = await rpcFn.call(
+            adminClient,
+            "sa03_mutate_subscription_atomic",
+            {
+              p_actor_user_id: input.actorSession.userId,
+              p_subscription_id: subId,
+              p_action: action,
+              p_plan: nextPlanInput,
+              p_idempotency_key: cleanedKey || null,
+              p_reason: safeReason,
+            }
           );
-          if (!entitlement.hasConfirmedPayment && !entitlement.hasActiveLicense) {
-            throw new SupabaseAdminSa03Error(
-              "commercial/confirmed-payment-required",
-              409,
-              `Montée en gamme vers '${nextPlan}' refusée sans paiement confirmé ou licence active pour ce plan.`
+
+          if (!rpcErr && rpcData && typeof rpcData === "object") {
+            if (rpcData.ok !== true) {
+              throw new SupabaseAdminSa03Error(
+                (rpcData.code as Sa03ErrorCode) ||
+                  "commercial/invalid-subscription-transition",
+                (rpcData.statusCode as 400 | 403 | 404 | 409 | 503) || 409,
+                String(rpcData.error ?? "Mutation d'abonnement refusée par le moteur SQL.")
+              );
+            }
+            const subscription = await buildSubscriptionSummary(
+              rpcData.subscription as Record<string, unknown>
+            );
+            return {
+              subscription,
+              auditRecorded: true,
+              idempotentReplay: Boolean(rpcData.idempotentReplay),
+            };
+          }
+
+          if (rpcErr && !isMissingSqlRpcError(rpcErr)) {
+            throwDatabaseError(
+              rpcErr,
+              "Échec de la RPC transactionnelle sa03_mutate_subscription_atomic"
             );
           }
         }
 
-        updatePatch = { plan: nextPlan, updated_at: nowIso };
-        eventType = "commercial_subscription_plan_changed";
-        auditSeverity = "warning";
-      }
-
-      const { error: updErr } = await adminClient
-        .from("subscriptions")
-        .update(updatePatch)
-        .eq("id", subId);
-
-      if (updErr) {
-        throwDatabaseError(updErr, "Échec de mise à jour de public.subscriptions");
-      }
-
-      const { data: verifiedRow, error: verifyErr } = await adminClient
-        .from("subscriptions")
-        .select(
-          "id, user_id, plan, billing_cycle, status, provider, provider_subscription_id, license_key_id, current_period_start, current_period_end, canceled_at, created_at, updated_at"
-        )
-        .eq("id", subId)
-        .maybeSingle();
-
-      if (verifyErr || !verifiedRow) {
-        throw new SupabaseAdminSa03Error(
-          "admin/mutation-verification-failed",
-          503,
-          "La vérification post-écriture de l'abonnement a échoué."
-        );
-      }
-
-      if (
-        (updatePatch.status !== undefined &&
-          verifiedRow.status !== updatePatch.status) ||
-        (updatePatch.plan !== undefined && verifiedRow.plan !== updatePatch.plan)
-      ) {
-        throw new SupabaseAdminSa03Error(
-          "admin/mutation-verification-failed",
-          503,
-          "Incohérence détectée lors de la vérification post-écriture de l'abonnement."
-        );
-      }
-
-      try {
-        await recordSupabaseAdminAuditEvent(adminClient, {
-          actorSession: input.actorSession,
-          targetUserId: String(verifiedRow.user_id),
-          eventType,
-          resourceType: "subscriptions",
-          resourceId: subId,
-          severity: auditSeverity,
-          metadata: {
-            action,
-            previousStatus: prevStatus,
-            newStatus: verifiedRow.status,
-            previousPlan: prevPlan,
-            newPlan: verifiedRow.plan,
-            previousPeriodEnd: prevPeriodEnd,
-            newPeriodEnd: verifiedRow.current_period_end,
-            ...(idempotencyKeyUsed ? { idempotencyKey: idempotencyKeyUsed } : {}),
-            ...(safeReason ? { reason: safeReason } : {}),
-          },
-        });
-      } catch (auditErr) {
-        // Rollback compensatoire obligatoire (fail-closed)
-        await adminClient
+        const { data: existing, error: fetchErr } = await adminClient
           .from("subscriptions")
-          .update({
-            status: prevRow.status,
-            plan: prevRow.plan,
-            current_period_start: prevRow.current_period_start,
-            current_period_end: prevRow.current_period_end,
-            canceled_at: prevRow.canceled_at ?? null,
-            updated_at: prevRow.updated_at ?? nowIso,
-          })
-          .eq("id", subId);
+          .select(
+            "id, user_id, plan, billing_cycle, status, provider, provider_subscription_id, license_key_id, current_period_start, current_period_end, canceled_at, created_at, updated_at"
+          )
+          .eq("id", subId)
+          .maybeSingle();
 
-        if (auditErr instanceof SupabaseAdminAuditError) {
+        if (fetchErr) {
+          throwDatabaseError(fetchErr, "Impossible de charger l'abonnement cible");
+        }
+        if (!existing) {
+          throw new SupabaseAdminSa03Error(
+            "commercial/subscription-not-found",
+            404,
+            "Abonnement introuvable."
+          );
+        }
+
+        const prevRow = existing as Record<string, unknown>;
+        const prevStatus = String(prevRow.status ?? "");
+        const prevPlan = String(prevRow.plan ?? "");
+        const prevCycle = String(prevRow.billing_cycle ?? "");
+        const prevPeriodEnd = String(prevRow.current_period_end ?? "");
+        const nowIso = new Date().toISOString();
+        const nowMs = Date.parse(nowIso);
+
+        if (prevStatus === "revoked") {
+          throw new SupabaseAdminSa03Error(
+            "commercial/subscription-revoked-terminal",
+            409,
+            "Un abonnement révoqué est dans un état terminal irréversible."
+          );
+        }
+
+        const checkRenewalAuditReplay = async (): Promise<boolean> => {
+          const { data: priorAudits, error: auditLookupErr } = await adminClient
+            .from("audit_logs")
+            .select("id, metadata")
+            .eq("resource_type", "subscriptions")
+            .eq("resource_id", subId)
+            .eq("event_type", "commercial_subscription_renewed")
+            .order("created_at", { ascending: false })
+            .limit(500);
+
+          if (auditLookupErr) {
+            throwDatabaseError(
+              auditLookupErr,
+              "Impossible de vérifier l'idempotence du renouvellement"
+            );
+          }
+
+          return (priorAudits ?? []).some(
+            (a: any) => a?.metadata?.idempotencyKey === cleanedKey
+          );
+        };
+
+        let updatePatch: Record<string, unknown> = {};
+        let eventType = "";
+        let auditSeverity: "info" | "warning" | "critical" = "warning";
+        let idempotencyKeyUsed: string | null = null;
+
+        if (action === "suspend") {
+          if (!isAllowedSubscriptionStatusTransition(prevStatus, "suspended")) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/invalid-subscription-transition",
+              409,
+              `Transition interdite : impossible de suspendre un abonnement au statut '${prevStatus}'.`
+            );
+          }
+          updatePatch = { status: "suspended", updated_at: nowIso };
+          eventType = "commercial_subscription_suspended";
+          auditSeverity = "warning";
+        } else if (action === "cancel") {
+          if (!isAllowedSubscriptionStatusTransition(prevStatus, "canceled")) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/invalid-subscription-transition",
+              409,
+              `Transition interdite : impossible d'annuler un abonnement au statut '${prevStatus}'.`
+            );
+          }
+          updatePatch = {
+            status: "canceled",
+            canceled_at: nowIso,
+            updated_at: nowIso,
+          };
+          eventType = "commercial_subscription_canceled";
+          auditSeverity = "warning";
+        } else if (action === "expire") {
+          if (!isAllowedSubscriptionStatusTransition(prevStatus, "expired")) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/invalid-subscription-transition",
+              409,
+              `Transition interdite : impossible d'expirer un abonnement au statut '${prevStatus}'.`
+            );
+          }
+          const endMs = Date.parse(prevPeriodEnd);
+          if (prevCycle === "lifetime" || (!Number.isNaN(endMs) && endMs > nowMs)) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/subscription-period-still-valid",
+              409,
+              "Impossible de marquer l'abonnement expiré avant l'échéance réelle (current_period_end)."
+            );
+          }
+          updatePatch = { status: "expired", updated_at: nowIso };
+          eventType = "commercial_subscription_expired";
+          auditSeverity = "warning";
+        } else if (action === "reactivate") {
+          if (!isAllowedSubscriptionStatusTransition(prevStatus, "active")) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/invalid-subscription-transition",
+              409,
+              `Transition interdite : impossible de réactiver directement un abonnement '${prevStatus}'.`
+            );
+          }
+          const endMs = Date.parse(prevPeriodEnd);
+          if (prevCycle !== "lifetime" && !Number.isNaN(endMs) && endMs <= nowMs) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/invalid-subscription-transition",
+              409,
+              "La période de facturation est déjà échue : utilisez un renouvellement idempotent après paiement confirmé."
+            );
+          }
+          const entitlement = await resolveSubscriptionEntitlement(prevRow, prevPlan);
+          if (!entitlement.hasConfirmedPayment && !entitlement.hasActiveLicense) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/confirmed-payment-required",
+              409,
+              "Activation refusée : aucun paiement serveur confirmé (completed) ou clé de licence active vérifiée n'est associé à cet abonnement."
+            );
+          }
+          updatePatch = { status: "active", canceled_at: null, updated_at: nowIso };
+          eventType = "commercial_subscription_reactivated";
+          auditSeverity = "info";
+        } else if (action === "renew") {
+          if (
+            prevCycle === "lifetime" ||
+            !["active", "past_due", "expired"].includes(prevStatus)
+          ) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/invalid-subscription-transition",
+              409,
+              `Renouvellement interdit pour un abonnement '${prevStatus}' (${prevCycle}).`
+            );
+          }
+
+          if (await checkRenewalAuditReplay()) {
+            const summary = await buildSubscriptionSummary(prevRow);
+            return {
+              subscription: summary,
+              auditRecorded: true,
+              idempotentReplay: true,
+            };
+          }
+
+          const entitlement = await resolveSubscriptionEntitlement(prevRow, prevPlan);
+          if (!entitlement.hasConfirmedPayment && !entitlement.hasActiveLicense) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/confirmed-payment-required",
+              409,
+              "Renouvellement refusé : aucun paiement serveur confirmé (completed) ou licence active vérifiée."
+            );
+          }
+
+          const endMs = Date.parse(prevPeriodEnd);
+          const baseStartIso =
+            !Number.isNaN(endMs) && endMs > nowMs ? prevPeriodEnd : nowIso;
+          const nextPeriodEndIso = computeNextRenewalPeriodEnd(
+            baseStartIso,
+            prevCycle
+          );
+
+          updatePatch = {
+            status: "active",
+            current_period_start: baseStartIso,
+            current_period_end: nextPeriodEndIso,
+            canceled_at: null,
+            updated_at: nowIso,
+          };
+          eventType = "commercial_subscription_renewed";
+          auditSeverity = "info";
+          idempotencyKeyUsed = cleanedKey;
+        } else if (action === "change_plan") {
+          const nextPlan = String(nextPlanInput ?? "");
+          if (!isValidSa03SubscriptionPlan(nextPlan)) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/invalid-plan",
+              400,
+              `Plan cible invalide : '${nextPlan}'.`
+            );
+          }
+          if (nextPlan === prevPlan) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/plan-unchanged",
+              400,
+              `L'abonnement utilise déjà le plan '${nextPlan}'.`
+            );
+          }
+          if (prevStatus === "expired") {
+            throw new SupabaseAdminSa03Error(
+              "commercial/invalid-subscription-transition",
+              409,
+              "Impossible de changer le plan d'un abonnement expiré."
+            );
+          }
+
+          const prevRank =
+            PLAN_RANK[prevPlan as Sa03SubscriptionPlan] ?? 0;
+          const nextRank = PLAN_RANK[nextPlan];
+          if (nextRank > prevRank) {
+            const entitlement = await resolveSubscriptionEntitlement(
+              prevRow,
+              nextPlan
+            );
+            if (!entitlement.hasConfirmedPayment && !entitlement.hasActiveLicense) {
+              throw new SupabaseAdminSa03Error(
+                "commercial/confirmed-payment-required",
+                409,
+                `Montée en gamme vers '${nextPlan}' refusée sans paiement confirmé ou licence active pour ce plan.`
+              );
+            }
+          }
+
+          updatePatch = { plan: nextPlan, updated_at: nowIso };
+          eventType = "commercial_subscription_plan_changed";
+          auditSeverity = "warning";
+        }
+
+        // CAS optimiste sur les colonnes critiques pour bloquer toute course inter-processus
+        let updQuery: any = adminClient
+          .from("subscriptions")
+          .update(updatePatch)
+          .eq("id", subId)
+          .eq("status", prevStatus)
+          .eq("plan", prevPlan);
+
+        if (
+          typeof prevRow.current_period_end === "string" &&
+          prevRow.current_period_end.length > 0
+        ) {
+          updQuery = updQuery.eq("current_period_end", prevRow.current_period_end);
+        }
+        if (typeof updQuery.select === "function") {
+          updQuery = updQuery.select("id");
+        }
+
+        const { data: updRows, error: updErr } = await updQuery;
+        if (updErr) {
+          throwDatabaseError(updErr, "Échec de mise à jour de public.subscriptions");
+        }
+        if (Array.isArray(updRows) && updRows.length === 0) {
+          if (action === "renew" && (await checkRenewalAuditReplay())) {
+            const { data: freshRow } = await adminClient
+              .from("subscriptions")
+              .select(
+                "id, user_id, plan, billing_cycle, status, provider, provider_subscription_id, license_key_id, current_period_start, current_period_end, canceled_at, created_at, updated_at"
+              )
+              .eq("id", subId)
+              .maybeSingle();
+            const summary = await buildSubscriptionSummary(
+              (freshRow as Record<string, unknown>) ?? prevRow
+            );
+            return {
+              subscription: summary,
+              auditRecorded: true,
+              idempotentReplay: true,
+            };
+          }
+          throw new SupabaseAdminSa03Error(
+            "commercial/concurrent-mutation-conflict",
+            409,
+            "Conflit de concurrence détecté : l'abonnement a été modifié simultanément par une autre opération."
+          );
+        }
+
+        const rollbackAndVerifySubscription = async (
+          triggerReason: string
+        ): Promise<never> => {
+          const { error: rbErr } = await adminClient
+            .from("subscriptions")
+            .update({
+              status: prevRow.status,
+              plan: prevRow.plan,
+              current_period_start: prevRow.current_period_start ?? null,
+              current_period_end: prevRow.current_period_end ?? null,
+              canceled_at: prevRow.canceled_at ?? null,
+              updated_at: prevRow.updated_at ?? nowIso,
+            })
+            .eq("id", subId);
+
+          const { data: rbRow, error: rbReadErr } = await adminClient
+            .from("subscriptions")
+            .select(
+              "id, status, plan, current_period_start, current_period_end, canceled_at"
+            )
+            .eq("id", subId)
+            .maybeSingle();
+
+          const restored =
+            !rbErr &&
+            !rbReadErr &&
+            Boolean(rbRow) &&
+            rbRow!.status === prevRow.status &&
+            rbRow!.plan === prevRow.plan &&
+            (rbRow!.current_period_start ?? null) ===
+              (prevRow.current_period_start ?? null) &&
+            (rbRow!.current_period_end ?? null) ===
+              (prevRow.current_period_end ?? null) &&
+            (rbRow!.canceled_at ?? null) === (prevRow.canceled_at ?? null);
+
+          if (!restored) {
+            await emitReconciliationAlertBestEffort({
+              actorSession: input.actorSession,
+              targetUserId: String(prevRow.user_id ?? input.actorSession.userId),
+              resourceType: "subscriptions",
+              resourceId: subId,
+              operation: `subscription_${action}`,
+              reasonMessage: `Rollback mismatch after ${triggerReason}`,
+            });
+            throw new SupabaseAdminSa03Error(
+              "admin/rollback-failed",
+              503,
+              "Échec critique : la compensation après erreur d'audit n'a pas pu restaurer l'abonnement ; réconciliation manuelle requise."
+            );
+          }
+
           throw new SupabaseAdminSa03Error(
             "admin/audit-write-failed",
             503,
-            "Opération annulée : l'écriture obligatoire dans public.audit_logs a échoué."
+            "Opération annulée et restaurée : l'écriture obligatoire dans public.audit_logs a échoué."
+          );
+        };
+
+        const { data: verifiedRow, error: verifyErr } = await adminClient
+          .from("subscriptions")
+          .select(
+            "id, user_id, plan, billing_cycle, status, provider, provider_subscription_id, license_key_id, current_period_start, current_period_end, canceled_at, created_at, updated_at"
+          )
+          .eq("id", subId)
+          .maybeSingle();
+
+        if (verifyErr || !verifiedRow) {
+          throw new SupabaseAdminSa03Error(
+            "admin/mutation-verification-failed",
+            503,
+            "La vérification post-écriture de l'abonnement a échoué."
           );
         }
-        throw new SupabaseAdminSa03Error(
-          "admin/audit-write-failed",
-          503,
-          "Opération annulée suite à une erreur d'audit."
-        );
-      }
 
-      const subscription = await buildSubscriptionSummary(
-        verifiedRow as Record<string, unknown>
-      );
-      return {
-        subscription,
-        auditRecorded: true,
-        idempotentReplay: false,
-      };
+        if (
+          (updatePatch.status !== undefined &&
+            verifiedRow.status !== updatePatch.status) ||
+          (updatePatch.plan !== undefined && verifiedRow.plan !== updatePatch.plan) ||
+          (updatePatch.current_period_end !== undefined &&
+            verifiedRow.current_period_end !== updatePatch.current_period_end)
+        ) {
+          throw new SupabaseAdminSa03Error(
+            "admin/mutation-verification-failed",
+            503,
+            "Incohérence détectée lors de la vérification post-écriture de l'abonnement."
+          );
+        }
+
+        try {
+          await recordSupabaseAdminAuditEvent(adminClient, {
+            actorSession: input.actorSession,
+            targetUserId: String(verifiedRow.user_id),
+            eventType,
+            resourceType: "subscriptions",
+            resourceId: subId,
+            severity: auditSeverity,
+            metadata: {
+              action,
+              previousStatus: prevStatus,
+              newStatus: verifiedRow.status,
+              previousPlan: prevPlan,
+              newPlan: verifiedRow.plan,
+              previousPeriodEnd: prevPeriodEnd,
+              newPeriodEnd: verifiedRow.current_period_end,
+              ...(idempotencyKeyUsed ? { idempotencyKey: idempotencyKeyUsed } : {}),
+              ...(safeReason ? { reason: safeReason } : {}),
+            },
+          });
+        } catch (auditErr) {
+          return rollbackAndVerifySubscription(
+            auditErr instanceof SupabaseAdminAuditError
+              ? auditErr.code
+              : "audit-write-failed"
+          );
+        }
+
+        const subscription = await buildSubscriptionSummary(
+          verifiedRow as Record<string, unknown>
+        );
+        return {
+          subscription,
+          auditRecorded: true,
+          idempotentReplay: false,
+        };
+      });
     },
 
     async listLicenseKeys(
@@ -1787,10 +2047,9 @@ export function createSupabaseSuperAdminSa03Service(
       }
 
       const sortAsc = query.sortDir === "asc";
-      const safeSearch =
-        typeof query.search === "string"
-          ? escapePostgrestIlike(query.search)
-          : "";
+      const rawSearch =
+        typeof query.search === "string" ? query.search.trim().slice(0, 120) : "";
+      const safeSearch = escapePostgrestIlike(rawSearch);
 
       let qb: any = adminClient
         .from("license_keys")
@@ -1806,9 +2065,32 @@ export function createSupabaseSuperAdminSa03Service(
         qb = qb.eq("plan", query.plan);
       }
       if (safeSearch) {
-        qb = qb.or(
-          `assigned_to_email.ilike.%${safeSearch}%,activated_by_email.ilike.%${safeSearch}%,type.ilike.%${safeSearch}%,code.ilike.%${safeSearch}%`
-        );
+        // Recherche exacte par hash si l'opérateur saisit un code complet (zéro ilike sur le hash pour éviter tout oracle)
+        const looksLikeFullCode =
+          !/\s/.test(rawSearch) &&
+          !rawSearch.includes("@") &&
+          rawSearch.length >= 6 &&
+          rawSearch.length <= 64 &&
+          !/^sha256:/i.test(rawSearch) &&
+          !/^[0-9a-f]{32,}$/i.test(rawSearch);
+
+        if (looksLikeFullCode) {
+          const hashedUpper = toHashedLicenseStorageCode(rawSearch);
+          const hashedLower = `sha256:${hashLicenseCodeSha256(rawSearch)}`;
+          const legacyUpper = rawSearch.replace(/[^A-Za-z0-9_-]/g, "").toUpperCase();
+          const codeFilters = [
+            `code.eq.${hashedUpper}`,
+            `code.eq.${hashedLower}`,
+            ...(legacyUpper.length >= 6 ? [`code.eq.${legacyUpper}`] : []),
+          ];
+          qb = qb.or(
+            `assigned_to_email.ilike.%${safeSearch}%,activated_by_email.ilike.%${safeSearch}%,type.ilike.%${safeSearch}%,${codeFilters.join(",")}`
+          );
+        } else {
+          qb = qb.or(
+            `assigned_to_email.ilike.%${safeSearch}%,activated_by_email.ilike.%${safeSearch}%,type.ilike.%${safeSearch}%`
+          );
+        }
       }
 
       const { data: rows, count, error } = await qb
@@ -1872,13 +2154,27 @@ export function createSupabaseSuperAdminSa03Service(
         );
       }
 
-      const maxUsers =
-        input.maxUsers === undefined ? 1 : Number(input.maxUsers);
-      if (!Number.isInteger(maxUsers) || maxUsers < 1 || maxUsers > 1000) {
+      let maxUsers = 1;
+      if (input.maxUsers !== undefined) {
+        if (
+          typeof input.maxUsers !== "number" ||
+          !Number.isFinite(input.maxUsers) ||
+          !Number.isInteger(input.maxUsers)
+        ) {
+          throw new SupabaseAdminSa03Error(
+            "commercial/invalid-license-payload",
+            400,
+            "maxUsers doit être un entier numérique strict (aucune coercition implicite autorisée)."
+          );
+        }
+        maxUsers = input.maxUsers;
+      }
+      const planMaxAllowed = PLAN_MAX_USERS_LIMITS[plan];
+      if (maxUsers < 1 || maxUsers > 1000 || maxUsers > planMaxAllowed) {
         throw new SupabaseAdminSa03Error(
           "commercial/invalid-license-payload",
           400,
-          "maxUsers doit être un entier compris entre 1 et 1000."
+          `maxUsers doit être un entier compris entre 1 et ${planMaxAllowed} pour le plan '${plan}'.`
         );
       }
 
@@ -1908,13 +2204,14 @@ export function createSupabaseSuperAdminSa03Service(
 
       const safeReason = normalizeReason(input.reason);
       const generatedCode = generateCryptographicLicenseCode(plan);
-      const codeHash = hashLicenseCodeSha256(generatedCode);
+      const storedCodeHash = toHashedLicenseStorageCode(generatedCode);
+      const safeMasked = maskLicenseCodeForDisplay(generatedCode);
       const nowIso = new Date().toISOString();
 
       const { data: inserted, error: insertErr } = await adminClient
         .from("license_keys")
         .insert({
-          code: generatedCode,
+          code: storedCodeHash,
           type,
           plan,
           status: "generated",
@@ -1935,7 +2232,7 @@ export function createSupabaseSuperAdminSa03Service(
           throw new SupabaseAdminSa03Error(
             "commercial/license-duplicate-code",
             409,
-            "Collision de code de licence détectée, veuillez réessayer."
+            "Collision d'empreinte de clé détectée, veuillez réessayer."
           );
         }
         throwDatabaseError(insertErr, "Impossible de créer la clé de licence");
@@ -1948,6 +2245,18 @@ export function createSupabaseSuperAdminSa03Service(
           "admin/mutation-verification-failed",
           503,
           "La création de clé n'a pas retourné d'identifiant valide."
+        );
+      }
+
+      // Vérification post-écriture : la ligne en base ne doit jamais contenir le code en clair
+      if (
+        String(createdRow.code ?? "") !== storedCodeHash ||
+        String(createdRow.code ?? "") === generatedCode
+      ) {
+        throw new SupabaseAdminSa03Error(
+          "admin/mutation-verification-failed",
+          503,
+          "Incohérence de sécurité : la clé stockée doit être strictement hachée."
         );
       }
 
@@ -1965,22 +2274,48 @@ export function createSupabaseSuperAdminSa03Service(
             maxUsers,
             expiresAt: expiresDate.toISOString(),
             assignedToEmail: assignedEmail,
-            codeMasked: maskLicenseCodeForDisplay(generatedCode),
-            codeHash,
+            codeMasked: safeMasked,
+            hashAlgorithm: "sha256",
+            keyStoredHashed: true,
             ...(safeReason ? { reason: safeReason } : {}),
           },
         });
       } catch {
-        await adminClient.from("license_keys").delete().eq("id", createdId);
+        const { error: delErr } = await adminClient
+          .from("license_keys")
+          .delete()
+          .eq("id", createdId);
+        const { data: stillExists, error: readBackErr } = await adminClient
+          .from("license_keys")
+          .select("id")
+          .eq("id", createdId)
+          .maybeSingle();
+
+        if (delErr || readBackErr || Boolean(stillExists)) {
+          await emitReconciliationAlertBestEffort({
+            actorSession: input.actorSession,
+            targetUserId: assignedUserId ?? input.actorSession.userId,
+            resourceType: "license_keys",
+            resourceId: createdId,
+            operation: "license_key_create",
+            reasonMessage: "Compensating delete verification failed after audit error",
+          });
+          throw new SupabaseAdminSa03Error(
+            "admin/rollback-failed",
+            503,
+            "Échec critique : la suppression compensatoire de la clé de licence après erreur d'audit a échoué ; réconciliation requise."
+          );
+        }
+
         throw new SupabaseAdminSa03Error(
           "admin/audit-write-failed",
           503,
-          "Création de clé annulée : l'écriture obligatoire dans public.audit_logs a échoué."
+          "Création de clé annulée et supprimée : l'écriture obligatoire dans public.audit_logs a échoué."
         );
       }
 
       return {
-        licenseKey: mapLicenseKeyRow(createdRow),
+        licenseKey: mapLicenseKeyRow(createdRow, Date.now(), safeMasked),
         issuedCode: generatedCode,
         auditRecorded: true,
       };
@@ -2012,197 +2347,334 @@ export function createSupabaseSuperAdminSa03Service(
 
       const safeReason = normalizeReason(input.reason);
 
-      const { data: existing, error: fetchErr } = await adminClient
-        .from("license_keys")
-        .select(
-          "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at"
-        )
-        .eq("id", licenseId)
-        .maybeSingle();
-
-      if (fetchErr) {
-        throwDatabaseError(fetchErr, "Impossible de charger la clé de licence");
-      }
-      if (!existing) {
-        throw new SupabaseAdminSa03Error(
-          "commercial/license-not-found",
-          404,
-          "Clé de licence introuvable."
-        );
-      }
-
-      const prevRow = existing as Record<string, unknown>;
-      const prevStatus = String(prevRow.status ?? "");
-      const prevExpiresAt = String(prevRow.expires_at ?? "");
-      const nowIso = new Date().toISOString();
-      const nowMs = Date.parse(nowIso);
-      const expMs = Date.parse(prevExpiresAt);
-
-      if (prevStatus === "revoked") {
-        throw new SupabaseAdminSa03Error(
-          "commercial/license-terminal-state",
-          409,
-          "Une clé révoquée ne peut plus être modifiée ni réactivée."
-        );
-      }
-
-      let updatePatch: Record<string, unknown> = {};
-      let eventType = "";
-      let severity: "info" | "warning" | "critical" = "warning";
-      let targetUserId: string =
-        (typeof prevRow.assigned_user_id === "string" &&
-          prevRow.assigned_user_id) ||
-        (typeof prevRow.activated_by_user_id === "string" &&
-          prevRow.activated_by_user_id) ||
-        input.actorSession.userId;
-
-      if (action === "assign") {
-        if (prevStatus === "active") {
-          throw new SupabaseAdminSa03Error(
-            "commercial/license-already-activated",
-            409,
-            "Impossible de réattribuer une clé déjà activée."
-          );
-        }
-        if (prevStatus === "expired" || (!Number.isNaN(expMs) && expMs <= nowMs)) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/license-expired",
-            409,
-            "Impossible d'attribuer une clé expirée."
-          );
-        }
-        const cleanedEmail = String(input.assignedToEmail ?? "")
-          .trim()
-          .toLowerCase();
-        if (!EMAIL_REGEX.test(cleanedEmail) || cleanedEmail.length > 254) {
-          throw new SupabaseAdminSa03Error(
-            "commercial/invalid-license-payload",
-            400,
-            "Adresse email d'attribution valide requise."
-          );
-        }
-        let assignedUserId: string | null = null;
-        const { data: prof } = await adminClient
-          .from("profiles")
-          .select("id")
-          .eq("email", cleanedEmail)
+      return withResourceLock(`license:${licenseId}`, async () => {
+        const { data: existing, error: fetchErr } = await adminClient
+          .from("license_keys")
+          .select(
+            "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at"
+          )
+          .eq("id", licenseId)
           .maybeSingle();
-        if (prof && typeof prof.id === "string") {
-          assignedUserId = prof.id;
-          targetUserId = prof.id;
+
+        if (fetchErr) {
+          throwDatabaseError(fetchErr, "Impossible de charger la clé de licence");
         }
-        updatePatch = {
-          assigned_to_email: cleanedEmail,
-          assigned_user_id: assignedUserId,
-          updated_at: nowIso,
-        };
-        eventType = "commercial_license_key_assigned";
-        severity = "info";
-      } else if (action === "revoke") {
-        if (!isAllowedLicenseKeyStatusTransition(prevStatus, "revoked")) {
+        if (!existing) {
+          throw new SupabaseAdminSa03Error(
+            "commercial/license-not-found",
+            404,
+            "Clé de licence introuvable."
+          );
+        }
+
+        const prevRow = existing as Record<string, unknown>;
+        const prevStatus = String(prevRow.status ?? "");
+        const prevExpiresAt = String(prevRow.expires_at ?? "");
+        const nowIso = new Date().toISOString();
+        const nowMs = Date.parse(nowIso);
+        const expMs = Date.parse(prevExpiresAt);
+
+        if (prevStatus === "revoked") {
           throw new SupabaseAdminSa03Error(
             "commercial/license-terminal-state",
             409,
-            `Impossible de révoquer la clé depuis le statut '${prevStatus}'.`
+            "Une clé révoquée ne peut plus être modifiée ni réactivée."
           );
         }
-        updatePatch = { status: "revoked", updated_at: nowIso };
-        eventType = "commercial_license_key_revoked";
-        severity = "critical";
-      } else if (action === "expire") {
-        if (!isAllowedLicenseKeyStatusTransition(prevStatus, "expired")) {
+
+        let updatePatch: Record<string, unknown> = {};
+        let eventType = "";
+        let severity: "info" | "warning" | "critical" = "warning";
+        let targetUserId: string =
+          (typeof prevRow.assigned_user_id === "string" &&
+            prevRow.assigned_user_id) ||
+          (typeof prevRow.activated_by_user_id === "string" &&
+            prevRow.activated_by_user_id) ||
+          input.actorSession.userId;
+
+        if (action === "assign") {
+          if (prevStatus === "active") {
+            throw new SupabaseAdminSa03Error(
+              "commercial/license-already-activated",
+              409,
+              "Impossible de réattribuer une clé déjà activée."
+            );
+          }
+          if (prevStatus === "expired" || (!Number.isNaN(expMs) && expMs <= nowMs)) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/license-expired",
+              409,
+              "Impossible d'attribuer une clé expirée."
+            );
+          }
+          const cleanedEmail = String(input.assignedToEmail ?? "")
+            .trim()
+            .toLowerCase();
+          if (!EMAIL_REGEX.test(cleanedEmail) || cleanedEmail.length > 254) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/invalid-license-payload",
+              400,
+              "Adresse email d'attribution valide requise."
+            );
+          }
+          let assignedUserId: string | null = null;
+          const { data: prof } = await adminClient
+            .from("profiles")
+            .select("id")
+            .eq("email", cleanedEmail)
+            .maybeSingle();
+          if (prof && typeof prof.id === "string") {
+            assignedUserId = prof.id;
+            targetUserId = prof.id;
+          }
+          updatePatch = {
+            assigned_to_email: cleanedEmail,
+            assigned_user_id: assignedUserId,
+            updated_at: nowIso,
+          };
+          eventType = "commercial_license_key_assigned";
+          severity = "info";
+        } else if (action === "revoke") {
+          if (!isAllowedLicenseKeyStatusTransition(prevStatus, "revoked")) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/license-terminal-state",
+              409,
+              `Impossible de révoquer la clé depuis le statut '${prevStatus}'.`
+            );
+          }
+          updatePatch = { status: "revoked", updated_at: nowIso };
+          eventType = "commercial_license_key_revoked";
+          severity = "critical";
+        } else if (action === "expire") {
+          if (!isAllowedLicenseKeyStatusTransition(prevStatus, "expired")) {
+            throw new SupabaseAdminSa03Error(
+              "commercial/license-terminal-state",
+              409,
+              `Impossible de marquer expirée une clé au statut '${prevStatus}'.`
+            );
+          }
+          updatePatch = {
+            status: "expired",
+            expires_at: !Number.isNaN(expMs) && expMs > nowMs ? nowIso : prevExpiresAt,
+            updated_at: nowIso,
+          };
+          eventType = "commercial_license_key_expired";
+          severity = "warning";
+        }
+
+        let updQuery: any = adminClient
+          .from("license_keys")
+          .update(updatePatch)
+          .eq("id", licenseId)
+          .eq("status", prevStatus);
+        if (typeof updQuery.select === "function") {
+          updQuery = updQuery.select("id");
+        }
+        const { data: updRows, error: updErr } = await updQuery;
+
+        if (updErr) {
+          throwDatabaseError(updErr, "Échec de mise à jour de public.license_keys");
+        }
+        if (Array.isArray(updRows) && updRows.length === 0) {
           throw new SupabaseAdminSa03Error(
-            "commercial/license-terminal-state",
+            "commercial/concurrent-mutation-conflict",
             409,
-            `Impossible de marquer expirée une clé au statut '${prevStatus}'.`
+            "Conflit de concurrence détecté : la clé de licence a été modifiée simultanément."
           );
         }
-        updatePatch = {
-          status: "expired",
-          expires_at: !Number.isNaN(expMs) && expMs > nowMs ? nowIso : prevExpiresAt,
-          updated_at: nowIso,
-        };
-        eventType = "commercial_license_key_expired";
-        severity = "warning";
-      }
 
-      const { error: updErr } = await adminClient
-        .from("license_keys")
-        .update(updatePatch)
-        .eq("id", licenseId);
+        const { data: verifiedRow, error: verifyErr } = await adminClient
+          .from("license_keys")
+          .select(
+            "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at"
+          )
+          .eq("id", licenseId)
+          .maybeSingle();
 
-      if (updErr) {
-        throwDatabaseError(updErr, "Échec de mise à jour de public.license_keys");
-      }
+        if (verifyErr || !verifiedRow) {
+          throw new SupabaseAdminSa03Error(
+            "admin/mutation-verification-failed",
+            503,
+            "La vérification post-écriture de la clé de licence a échoué."
+          );
+        }
 
-      const { data: verifiedRow, error: verifyErr } = await adminClient
-        .from("license_keys")
-        .select(
-          "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at"
-        )
-        .eq("id", licenseId)
-        .maybeSingle();
+        if (
+          updatePatch.status !== undefined &&
+          verifiedRow.status !== updatePatch.status
+        ) {
+          throw new SupabaseAdminSa03Error(
+            "admin/mutation-verification-failed",
+            503,
+            "Incohérence post-écriture détectée sur la clé de licence."
+          );
+        }
 
-      if (verifyErr || !verifiedRow) {
-        throw new SupabaseAdminSa03Error(
-          "admin/mutation-verification-failed",
-          503,
-          "La vérification post-écriture de la clé de licence a échoué."
+        const storedCode = String(verifiedRow.code ?? "");
+        const safeMasked = maskStoredLicenseCodeForDisplay(
+          storedCode,
+          String(verifiedRow.plan ?? ""),
+          licenseId
         );
+        try {
+          await recordSupabaseAdminAuditEvent(adminClient, {
+            actorSession: input.actorSession,
+            targetUserId,
+            eventType,
+            resourceType: "license_keys",
+            resourceId: licenseId,
+            severity,
+            metadata: {
+              action,
+              previousStatus: prevStatus,
+              newStatus: verifiedRow.status,
+              assignedToEmail: verifiedRow.assigned_to_email ?? null,
+              codeMasked: safeMasked,
+              keyStoredHashed: isHashedLicenseStorageCode(storedCode),
+              ...(safeReason ? { reason: safeReason } : {}),
+            },
+          });
+        } catch {
+          const { error: rbErr } = await adminClient
+            .from("license_keys")
+            .update({
+              status: prevRow.status,
+              assigned_to_email: prevRow.assigned_to_email ?? null,
+              assigned_user_id: prevRow.assigned_user_id ?? null,
+              expires_at: prevRow.expires_at,
+              updated_at: prevRow.updated_at ?? nowIso,
+            })
+            .eq("id", licenseId);
+
+          const { data: rbRow, error: rbReadErr } = await adminClient
+            .from("license_keys")
+            .select("id, status, assigned_to_email, assigned_user_id, expires_at")
+            .eq("id", licenseId)
+            .maybeSingle();
+
+          const restored =
+            !rbErr &&
+            !rbReadErr &&
+            Boolean(rbRow) &&
+            rbRow!.status === prevRow.status &&
+            (rbRow!.assigned_to_email ?? null) ===
+              (prevRow.assigned_to_email ?? null) &&
+            (rbRow!.assigned_user_id ?? null) ===
+              (prevRow.assigned_user_id ?? null) &&
+            rbRow!.expires_at === prevRow.expires_at;
+
+          if (!restored) {
+            await emitReconciliationAlertBestEffort({
+              actorSession: input.actorSession,
+              targetUserId,
+              resourceType: "license_keys",
+              resourceId: licenseId,
+              operation: `license_key_${action}`,
+              reasonMessage: "Compensating update verification failed after audit error",
+            });
+            throw new SupabaseAdminSa03Error(
+              "admin/rollback-failed",
+              503,
+              "Échec critique : la compensation sur la clé de licence après erreur d'audit a échoué ; réconciliation requise."
+            );
+          }
+
+          throw new SupabaseAdminSa03Error(
+            "admin/audit-write-failed",
+            503,
+            "Opération annulée et restaurée : l'écriture obligatoire dans public.audit_logs a échoué."
+          );
+        }
+
+        return {
+          licenseKey: mapLicenseKeyRow(verifiedRow as Record<string, unknown>),
+          auditRecorded: true,
+        };
+      });
+    },
+
+    async validateLicenseKey(input) {
+      const cleanCode =
+        typeof input.licenseCode === "string" ? input.licenseCode.trim() : "";
+      if (cleanCode.length < 6 || cleanCode.length > 64) {
+        return {
+          valid: false,
+          code: "license/invalid-code",
+          licenseKey: null,
+        };
+      }
+
+      const hashedUpper = toHashedLicenseStorageCode(cleanCode);
+      const hashedLower = `sha256:${hashLicenseCodeSha256(cleanCode)}`;
+      const legacyPlain = cleanCode.toUpperCase();
+
+      const cols =
+        "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at";
+
+      let found: Record<string, unknown> | null = null;
+      for (const candidate of [hashedUpper, hashedLower, legacyPlain]) {
+        const { data, error } = await adminClient
+          .from("license_keys")
+          .select(cols)
+          .eq("code", candidate)
+          .maybeSingle();
+        if (error) {
+          throwDatabaseError(
+            error,
+            "Impossible de valider la clé de licence côté serveur"
+          );
+        }
+        if (data) {
+          found = data as Record<string, unknown>;
+          break;
+        }
+      }
+
+      if (!found) {
+        return {
+          valid: false,
+          code: "license/not-found",
+          licenseKey: null,
+        };
+      }
+
+      const summary = mapLicenseKeyRow(found);
+      if (summary.status !== "generated") {
+        return {
+          valid: false,
+          code:
+            summary.status === "revoked"
+              ? "commercial/license-terminal-state"
+              : "license/already-used",
+          licenseKey: summary,
+        };
+      }
+
+      if (summary.isExpiredAtNow) {
+        return {
+          valid: false,
+          code: "license/expired",
+          licenseKey: summary,
+        };
       }
 
       if (
-        updatePatch.status !== undefined &&
-        verifiedRow.status !== updatePatch.status
+        input.userEmail &&
+        summary.assignedToEmail &&
+        summary.assignedToEmail.trim().toLowerCase() !==
+          input.userEmail.trim().toLowerCase()
       ) {
-        throw new SupabaseAdminSa03Error(
-          "admin/mutation-verification-failed",
-          503,
-          "Incohérence post-écriture détectée sur la clé de licence."
-        );
-      }
-
-      const rawCode = String(verifiedRow.code ?? "");
-      try {
-        await recordSupabaseAdminAuditEvent(adminClient, {
-          actorSession: input.actorSession,
-          targetUserId,
-          eventType,
-          resourceType: "license_keys",
-          resourceId: licenseId,
-          severity,
-          metadata: {
-            action,
-            previousStatus: prevStatus,
-            newStatus: verifiedRow.status,
-            assignedToEmail: verifiedRow.assigned_to_email ?? null,
-            codeMasked: maskLicenseCodeForDisplay(rawCode),
-            codeHash: hashLicenseCodeSha256(rawCode),
-            ...(safeReason ? { reason: safeReason } : {}),
-          },
-        });
-      } catch {
-        await adminClient
-          .from("license_keys")
-          .update({
-            status: prevRow.status,
-            assigned_to_email: prevRow.assigned_to_email ?? null,
-            assigned_user_id: prevRow.assigned_user_id ?? null,
-            expires_at: prevRow.expires_at,
-            updated_at: prevRow.updated_at ?? nowIso,
-          })
-          .eq("id", licenseId);
-
-        throw new SupabaseAdminSa03Error(
-          "admin/audit-write-failed",
-          503,
-          "Opération annulée : l'écriture obligatoire dans public.audit_logs a échoué."
-        );
+        return {
+          valid: false,
+          code: "license/email-mismatch",
+          licenseKey: summary,
+        };
       }
 
       return {
-        licenseKey: mapLicenseKeyRow(verifiedRow as Record<string, unknown>),
-        auditRecorded: true,
+        valid: true,
+        code: "license/valid",
+        licenseKey: summary,
       };
     },
 

@@ -54,6 +54,11 @@ import {
   SupabaseAdminConfigError,
 } from "./supabaseAdmin.js";
 import type { SupabaseServerAuthGateway } from "./supabaseAuth.js";
+import {
+  hashLicenseCodeSha256,
+  maskStoredLicenseCodeForDisplay,
+  toHashedLicenseStorageCode,
+} from "./supabaseSuperAdminSa03Service.js";
 import { PDI_DEFAULT_COUNTRIES, type PdiCountryConfig } from "../pdi/data/pdiGeoData.js";
 
 /** UUID immuable du Super Admin principal (protection absolue contre toute altération). */
@@ -3907,10 +3912,40 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
         };
       }
 
+      // Résolution hash-first : toute nouvelle clé SA-03 est stockée sous forme SHA256:<HEX> ;
+      // compatibilité ascendante maintenue uniquement pour les clés historiques non encore migrées.
+      let resolvedCodeForRpc = cleanCode;
+      const hashedUpper = toHashedLicenseStorageCode(cleanCode);
+      const hashedLower = `sha256:${hashLicenseCodeSha256(cleanCode)}`;
+      const licenseTable = adminClient.from("license_keys") as unknown as {
+        select?: (cols: string) => {
+          eq?: (col: string, val: string) => {
+            maybeSingle?: () => Promise<{
+              data: { id?: string; code?: string } | null;
+              error: unknown;
+            }>;
+          };
+        };
+      };
+
+      if (typeof licenseTable?.select === "function") {
+        for (const candidate of [hashedUpper, hashedLower]) {
+          const selectBuilder = licenseTable.select("id, code");
+          const eqBuilder = selectBuilder?.eq?.("code", candidate);
+          if (typeof eqBuilder?.maybeSingle === "function") {
+            const { data: hashedRow } = await eqBuilder.maybeSingle();
+            if (hashedRow && typeof hashedRow.code === "string" && hashedRow.code.trim()) {
+              resolvedCodeForRpc = hashedRow.code.trim();
+              break;
+            }
+          }
+        }
+      }
+
       const { data, error } = await adminClient.rpc("activate_license_key_atomic", {
         p_user_id: input.userId,
         p_user_email: input.userEmail,
-        p_license_code: cleanCode,
+        p_license_code: resolvedCodeForRpc,
       });
 
       if (error || !data) {
@@ -3919,7 +3954,7 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
         );
       }
 
-      return data as {
+      const result = data as {
         ok: boolean;
         statusCode: number;
         code?: string;
@@ -3927,6 +3962,32 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
         profile?: Record<string, unknown>;
         licenseKey?: Record<string, unknown>;
       };
+
+      if (result.ok && result.licenseKey && typeof result.licenseKey === "object") {
+        const sanitizedLicenseKey: Record<string, unknown> = { ...result.licenseKey };
+        const rawReturnedCode = String(sanitizedLicenseKey.code ?? "");
+        const codeMasked =
+          typeof sanitizedLicenseKey.code_masked === "string" &&
+          sanitizedLicenseKey.code_masked.trim()
+            ? sanitizedLicenseKey.code_masked.trim()
+            : maskStoredLicenseCodeForDisplay(
+                rawReturnedCode,
+                String(sanitizedLicenseKey.plan ?? ""),
+                String(sanitizedLicenseKey.id ?? "")
+              );
+        delete sanitizedLicenseKey.code;
+        delete sanitizedLicenseKey.code_hash;
+        sanitizedLicenseKey.codeMasked = codeMasked;
+        result.licenseKey = sanitizedLicenseKey;
+      }
+
+      if (result.ok && result.profile && typeof result.profile === "object") {
+        const sanitizedProfile: Record<string, unknown> = { ...result.profile };
+        delete sanitizedProfile.license_key;
+        result.profile = sanitizedProfile;
+      }
+
+      return result;
     },
 
     async registerUserAccount(input: {
@@ -3969,6 +4030,8 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
         }
 
         const normalizedKey = rawActivationKey.toUpperCase();
+        const hashedUpper = toHashedLicenseStorageCode(rawActivationKey);
+        const hashedLower = `sha256:${hashLicenseCodeSha256(rawActivationKey)}`;
         const licenseTable = adminClient.from("license_keys") as unknown as {
           select?: (cols: string) => {
             eq?: (col: string, val: string) => {
@@ -3988,57 +4051,81 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
         };
 
         if (typeof licenseTable?.select === "function") {
-          const selectBuilder = licenseTable.select(
-            "id, code, plan, status, assigned_to_email, expires_at"
-          );
-          if (typeof selectBuilder?.eq === "function") {
-            const eqBuilder = selectBuilder.eq("code", normalizedKey);
+          type LicensePrecheckRow = {
+            id?: string;
+            code?: string;
+            plan?: string;
+            status?: string;
+            assigned_to_email?: string | null;
+            expires_at?: string | null;
+          };
+          let keyRow: LicensePrecheckRow | null = null;
+          let keyErr: unknown = null;
+          let precheckExecuted = false;
+
+          for (const candidate of [hashedUpper, hashedLower, normalizedKey]) {
+            const selectBuilder = licenseTable.select(
+              "id, code, plan, status, assigned_to_email, expires_at"
+            );
+            const eqBuilder = selectBuilder?.eq?.("code", candidate);
             if (typeof eqBuilder?.maybeSingle === "function") {
-              const { data: keyRow, error: keyErr } = await eqBuilder.maybeSingle();
-              if (keyErr) {
-                throw new Error(
-                  `Supabase license_keys precheck failed: ${sanitizeSupabaseAdminError(keyErr)}`
-                );
+              precheckExecuted = true;
+              const res = await eqBuilder.maybeSingle();
+              if (res.error) {
+                keyErr = res.error;
+                break;
               }
-              if (!keyRow) {
-                return {
-                  ok: false as const,
-                  statusCode: 404,
-                  code: "license/not-found",
-                  error: "Clé de licence introuvable.",
-                };
+              if (res.data) {
+                keyRow = res.data;
+                break;
               }
-              if (keyRow.status && keyRow.status !== "generated") {
-                return {
-                  ok: false as const,
-                  statusCode: 409,
-                  code: "license/already-used",
-                  error: `Cette clé de licence n'est plus activable (statut: ${keyRow.status}).`,
-                };
-              }
-              if (
-                keyRow.expires_at &&
-                Number.isFinite(Date.parse(keyRow.expires_at)) &&
-                Date.parse(keyRow.expires_at) <= Date.now()
-              ) {
-                return {
-                  ok: false as const,
-                  statusCode: 410,
-                  code: "license/expired",
-                  error: "Cette clé de licence a expiré.",
-                };
-              }
-              if (
-                keyRow.assigned_to_email &&
-                keyRow.assigned_to_email.trim().toLowerCase() !== cleanEmail
-              ) {
-                return {
-                  ok: false as const,
-                  statusCode: 403,
-                  code: "license/email-mismatch",
-                  error: "Cette clé de licence est assignée à une autre adresse email.",
-                };
-              }
+            }
+          }
+
+          if (precheckExecuted) {
+            if (keyErr) {
+              throw new Error(
+                `Supabase license_keys precheck failed: ${sanitizeSupabaseAdminError(keyErr)}`
+              );
+            }
+            if (!keyRow) {
+              return {
+                ok: false as const,
+                statusCode: 404,
+                code: "license/not-found",
+                error: "Clé de licence introuvable.",
+              };
+            }
+            if (keyRow.status && keyRow.status !== "generated") {
+              return {
+                ok: false as const,
+                statusCode: 409,
+                code: "license/already-used",
+                error: `Cette clé de licence n'est plus activable (statut: ${keyRow.status}).`,
+              };
+            }
+            if (
+              keyRow.expires_at &&
+              Number.isFinite(Date.parse(keyRow.expires_at)) &&
+              Date.parse(keyRow.expires_at) <= Date.now()
+            ) {
+              return {
+                ok: false as const,
+                statusCode: 410,
+                code: "license/expired",
+                error: "Cette clé de licence a expiré.",
+              };
+            }
+            if (
+              keyRow.assigned_to_email &&
+              keyRow.assigned_to_email.trim().toLowerCase() !== cleanEmail
+            ) {
+              return {
+                ok: false as const,
+                statusCode: 403,
+                code: "license/email-mismatch",
+                error: "Cette clé de licence est assignée à une autre adresse email.",
+              };
             }
           }
         }

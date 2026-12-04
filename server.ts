@@ -847,8 +847,7 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           plan: req.body?.plan,
           type: req.body?.type,
           expiresAt: req.body?.expiresAt,
-          maxUsers:
-            req.body?.maxUsers !== undefined ? Number(req.body.maxUsers) : undefined,
+          maxUsers: req.body?.maxUsers,
           assignedToEmail: req.body?.assignedToEmail,
           reason: req.body?.reason,
           forbiddenClientActorOverride:
