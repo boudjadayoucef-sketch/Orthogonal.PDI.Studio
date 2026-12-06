@@ -639,8 +639,45 @@ function mapWebhookEventRow(row: Record<string, unknown>): Sa03WebhookEventSumma
   };
 }
 
-const LICENSE_KEYS_SAFE_ADMIN_COLUMNS =
-  "id, code, code_hash, code_masked, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at";
+/**
+ * Projection administrative sûre : strictement limitée aux métadonnées UI Super Admin.
+ * Interdiction absolue d'y inclure `code` ou `code_hash`.
+ */
+export const LICENSE_KEYS_ADMIN_SAFE_PROJECTION =
+  "id, code_masked, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at";
+
+/**
+ * Projection interne serveur pour la validation canonique sur `code_hash` uniquement.
+ * Ne sélectionne pas `code` et ne doit jamais être exposée au navigateur.
+ */
+export const LICENSE_KEYS_VALIDATION_INTERNAL_PROJECTION =
+  "id, code_hash, code_masked, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at";
+
+/**
+ * Projection interne serveur dédiée au repli legacy (clés pré-migration sans `code_hash`).
+ */
+export const LICENSE_KEYS_LEGACY_VALIDATION_PROJECTION =
+  "id, code, code_masked, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at";
+
+/**
+ * Projection minimale de vérification post-écriture à la création :
+ * contrôle uniquement la persistance canonique (`code`, `code_hash`, `code_masked`) et les invariants créés.
+ */
+export const LICENSE_KEYS_CREATE_VERIFY_PROJECTION =
+  "id, code, code_hash, code_masked, status, plan, expires_at, max_users";
+
+/**
+ * Projection minimale de vérification post-mutation administrative (`assign`, `revoke`, `expire`) :
+ * aucun accès à `code` ni `code_hash`.
+ */
+export const LICENSE_KEYS_MUTATION_VERIFY_PROJECTION =
+  "id, code_masked, status, assigned_to_email, assigned_user_id, expires_at, updated_at";
+
+/**
+ * Projection minimale de vérification après rollback d'une mutation de licence.
+ */
+export const LICENSE_KEYS_ROLLBACK_VERIFY_PROJECTION =
+  "id, status, assigned_to_email, assigned_user_id, expires_at";
 
 export function normalizeLicenseCodeForHash(rawCode: string): string {
   return rawCode.trim().toUpperCase();
@@ -683,7 +720,7 @@ export function computeSubscriptionIdempotencyRequestHash(params: {
     params.scope.trim(),
     params.resourceId.trim().toLowerCase(),
     params.action.trim(),
-    (params.plan ?? "").trim(),
+    (params.plan ?? "").trim().toLowerCase(),
     (params.reason ?? "").trim(),
   ].join("\x1f");
   return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
@@ -710,7 +747,11 @@ export function maskStoredLicenseCodeForDisplay(
   rowId?: string
 ): string {
   const normalized = storedCode.trim();
-  if (isHashedLicenseStorageCode(normalized) || /^[0-9a-f]{64}$/i.test(normalized)) {
+  if (
+    !normalized ||
+    isHashedLicenseStorageCode(normalized) ||
+    /^[0-9a-f]{64}$/i.test(normalized)
+  ) {
     const planTag =
       typeof plan === "string" && plan.trim()
         ? plan.trim().slice(0, 4).toUpperCase()
@@ -1536,7 +1577,7 @@ export function createSupabaseSuperAdminSa03Service(
       if (subscription.licenseKeyId) {
         const { data: licRow, error: licErr } = await adminClient
           .from("license_keys")
-          .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
+          .select(LICENSE_KEYS_ADMIN_SAFE_PROJECTION)
           .eq("id", subscription.licenseKeyId)
           .maybeSingle();
         if (licErr) {
@@ -2051,7 +2092,7 @@ export function createSupabaseSuperAdminSa03Service(
 
       let qb: any = adminClient
         .from("license_keys")
-        .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS, { count: "exact" });
+        .select(LICENSE_KEYS_ADMIN_SAFE_PROJECTION, { count: "exact" });
 
       if (query.status && query.status !== "all") {
         qb = qb.eq("status", query.status);
@@ -2222,7 +2263,7 @@ export function createSupabaseSuperAdminSa03Service(
           created_at: nowIso,
           updated_at: nowIso,
         })
-        .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
+        .select(LICENSE_KEYS_CREATE_VERIFY_PROJECTION)
         .single();
 
       if (insertErr) {
@@ -2335,7 +2376,26 @@ export function createSupabaseSuperAdminSa03Service(
       }
 
       return {
-        licenseKey: mapLicenseKeyRow(createdRow, Date.now(), safeMasked),
+        licenseKey: mapLicenseKeyRow(
+          {
+            id: createdId,
+            code_masked: storedRowCodeMasked,
+            type,
+            plan: createdRow.plan ?? plan,
+            status: createdRow.status ?? "generated",
+            assigned_to_email: assignedEmail,
+            assigned_user_id: assignedUserId,
+            activated_by_email: null,
+            activated_by_user_id: null,
+            activated_at: null,
+            expires_at: createdRow.expires_at ?? expiresDate.toISOString(),
+            max_users: createdRow.max_users ?? maxUsers,
+            created_at: nowIso,
+            updated_at: nowIso,
+          },
+          Date.now(),
+          safeMasked
+        ),
         issuedCode: generatedCode,
         auditRecorded: true,
       };
@@ -2370,7 +2430,7 @@ export function createSupabaseSuperAdminSa03Service(
       return withResourceLock(`license:${licenseId}`, async () => {
         const { data: existing, error: fetchErr } = await adminClient
           .from("license_keys")
-          .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
+          .select(LICENSE_KEYS_ADMIN_SAFE_PROJECTION)
           .eq("id", licenseId)
           .maybeSingle();
 
@@ -2503,7 +2563,7 @@ export function createSupabaseSuperAdminSa03Service(
 
         const { data: verifiedRow, error: verifyErr } = await adminClient
           .from("license_keys")
-          .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
+          .select(LICENSE_KEYS_MUTATION_VERIFY_PROJECTION)
           .eq("id", licenseId)
           .maybeSingle();
 
@@ -2526,16 +2586,18 @@ export function createSupabaseSuperAdminSa03Service(
           );
         }
 
-        const storedCode = String(verifiedRow.code ?? "");
         const safeMasked =
           typeof verifiedRow.code_masked === "string" &&
           verifiedRow.code_masked.trim().length > 0
             ? verifiedRow.code_masked.trim()
-            : maskStoredLicenseCodeForDisplay(
-                storedCode,
-                String(verifiedRow.plan ?? ""),
-                licenseId
-              );
+            : typeof prevRow.code_masked === "string" &&
+                prevRow.code_masked.trim().length > 0
+              ? prevRow.code_masked.trim()
+              : maskStoredLicenseCodeForDisplay(
+                  "",
+                  String(prevRow.plan ?? ""),
+                  licenseId
+                );
         try {
           await recordSupabaseAdminAuditEvent(adminClient, {
             actorSession: input.actorSession,
@@ -2550,9 +2612,6 @@ export function createSupabaseSuperAdminSa03Service(
               newStatus: verifiedRow.status,
               assignedToEmail: verifiedRow.assigned_to_email ?? null,
               codeMasked: safeMasked,
-              keyStoredHashed:
-                isCanonicalLicenseCodeHash(verifiedRow.code_hash) ||
-                isHashedLicenseStorageCode(storedCode),
               ...(safeReason ? { reason: safeReason } : {}),
             },
           });
@@ -2570,7 +2629,7 @@ export function createSupabaseSuperAdminSa03Service(
 
           const { data: rbRow, error: rbReadErr } = await adminClient
             .from("license_keys")
-            .select("id, status, assigned_to_email, assigned_user_id, expires_at")
+            .select(LICENSE_KEYS_ROLLBACK_VERIFY_PROJECTION)
             .eq("id", licenseId)
             .maybeSingle();
 
@@ -2609,7 +2668,10 @@ export function createSupabaseSuperAdminSa03Service(
         }
 
         return {
-          licenseKey: mapLicenseKeyRow(verifiedRow as Record<string, unknown>),
+          licenseKey: mapLicenseKeyRow({
+            ...prevRow,
+            ...verifiedRow,
+          }),
           auditRecorded: true,
         };
       });
@@ -2640,7 +2702,7 @@ export function createSupabaseSuperAdminSa03Service(
       // 1. Lookup canonique sur code_hash (tolère l'absence de colonne avant migration SQL)
       const { data: canonicalRow, error: canonicalErr } = await adminClient
         .from("license_keys")
-        .select(LICENSE_KEYS_SAFE_ADMIN_COLUMNS)
+        .select(LICENSE_KEYS_VALIDATION_INTERNAL_PROJECTION)
         .eq("code_hash", canonicalHash)
         .maybeSingle();
 
@@ -2660,12 +2722,10 @@ export function createSupabaseSuperAdminSa03Service(
 
       // 2. Compatibilité ascendante explicite sans réécriture silencieuse (SHA256:<HEX>, sha256:<hex>, legacy plaintext)
       if (!found) {
-        const legacyCols =
-          "id, code, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at";
         for (const candidate of [hashedUpper, hashedLower, legacyPlain]) {
           const { data, error } = await adminClient
             .from("license_keys")
-            .select(legacyCols)
+            .select(LICENSE_KEYS_LEGACY_VALIDATION_PROJECTION)
             .eq("code", candidate)
             .maybeSingle();
           if (error) {

@@ -18,7 +18,8 @@
 --   3. Idempotence atomique persistante (`public.admin_idempotency_keys`) liée à
 --      `(actor_user_id, scope, resource_id, idempotency_key)` + `request_hash`
 --      canonique + TTL 30 jours (`expires_at`), avec restitution du `result_snapshot`
---      initial lors d'un rejeu identique et rejet `409` en cas de divergence.
+--      initial lors d'un rejeu identique et rejet `409` en cas de divergence de
+--      payload (`plan`/`reason`) sur la même portée/ressource.
 --   4. Durcissement de `public.activate_license_key_atomic` (rejet pass-the-hash,
 --      lookup canonique sur `code_hash` + compatibilité explicite, contrôle
 --      `max_users`/capacité, audit avec `codeMasked` sans fuite, suppression de
@@ -292,11 +293,30 @@ ALTER TABLE public.admin_idempotency_keys
 ALTER TABLE public.admin_idempotency_keys
   DROP CONSTRAINT IF EXISTS uq_admin_idempotency_scope_res_key,
   DROP CONSTRAINT IF EXISTS uq_admin_idempotency_actor_key,
+  DROP CONSTRAINT IF EXISTS uq_admin_idempotency_actor_scope_res_key,
   DROP CONSTRAINT IF EXISTS chk_admin_idempotency_request_hash_hex;
+
+DO $$
+DECLARE
+  v_idemp_dup_count bigint;
+BEGIN
+  SELECT count(*) INTO v_idemp_dup_count
+  FROM (
+    SELECT actor_user_id, scope, resource_id, idempotency_key
+    FROM public.admin_idempotency_keys
+    GROUP BY actor_user_id, scope, resource_id, idempotency_key
+    HAVING count(*) > 1
+  ) dup;
+
+  IF v_idemp_dup_count > 0 THEN
+    RAISE EXCEPTION 'Pre-flight failed: % duplicate (actor_user_id, scope, resource_id, idempotency_key) entries detected in admin_idempotency_keys.', v_idemp_dup_count;
+  END IF;
+END
+$$;
 
 ALTER TABLE public.admin_idempotency_keys
   ADD CONSTRAINT chk_admin_idempotency_request_hash_hex CHECK (request_hash ~ '^[0-9a-f]{64}$'),
-  ADD CONSTRAINT uq_admin_idempotency_actor_key UNIQUE (actor_user_id, idempotency_key);
+  ADD CONSTRAINT uq_admin_idempotency_actor_scope_res_key UNIQUE (actor_user_id, scope, resource_id, idempotency_key);
 
 CREATE INDEX IF NOT EXISTS idx_admin_idempotency_expires_at
   ON public.admin_idempotency_keys (expires_at);
@@ -418,39 +438,42 @@ BEGIN
         v_scope,
         lower(p_subscription_id::text),
         v_action,
-        COALESCE(NULLIF(v_plan, ''), ''),
+        lower(COALESCE(NULLIF(v_plan, ''), '')),
         COALESCE(v_clean_reason, '')
       ),
       'UTF8'
     )), 'hex'));
 
-    -- Verrou transactionnel par acteur+clé avant lecture/mutation pour sérialiser tout rejeu concurrent
+    -- Verrou transactionnel par (actor_user_id, scope, resource_id, idempotency_key)
+    -- pour sérialiser tout rejeu concurrent sans bloquer d'autres acteurs/ressources/actions.
     PERFORM pg_advisory_xact_lock(
-      pg_catalog.hashtext(lower(p_actor_user_id::text) || ':' || v_idemp_key)
+      pg_catalog.hashtext(lower(p_actor_user_id::text) || ':' || v_scope),
+      pg_catalog.hashtext(lower(p_subscription_id::text) || ':' || v_idemp_key)
     );
 
-    -- Purge d'une clé expirée au-delà du TTL de 30 jours
+    -- Purge d'une clé expirée au-delà du TTL de 30 jours sur le même quadrant canonique
     DELETE FROM public.admin_idempotency_keys
     WHERE actor_user_id = p_actor_user_id
+      AND scope = v_scope
+      AND resource_id = p_subscription_id
       AND idempotency_key = v_idemp_key
       AND expires_at <= v_now;
 
     SELECT * INTO v_existing_idemp
     FROM public.admin_idempotency_keys
     WHERE actor_user_id = p_actor_user_id
+      AND scope = v_scope
+      AND resource_id = p_subscription_id
       AND idempotency_key = v_idemp_key
     FOR UPDATE;
 
     IF FOUND THEN
-      IF v_existing_idemp.scope <> v_scope
-         OR v_existing_idemp.resource_id <> p_subscription_id
-         OR v_existing_idemp.request_hash <> v_request_hash
-      THEN
+      IF v_existing_idemp.request_hash <> v_request_hash THEN
         RETURN jsonb_build_object(
           'ok', false,
           'statusCode', 409,
           'code', 'commercial/idempotency-key-payload-mismatch',
-          'error', 'Conflit d''idempotence : cette clé a déjà été utilisée avec une action, une ressource ou des paramètres différents.'
+          'error', 'Conflit d''idempotence : cette clé a déjà été utilisée pour cette action et cette ressource avec des paramètres différents.'
         );
       END IF;
 
@@ -917,6 +940,36 @@ BEGIN
 
   IF NOT COALESCE(v_rls_enabled, false) OR NOT COALESCE(v_rls_forced, false) THEN
     RAISE EXCEPTION 'Post-DDL verification failed: admin_idempotency_keys must have ENABLE and FORCE ROW LEVEL SECURITY.';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint con
+    JOIN pg_class c ON c.oid = con.conrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'admin_idempotency_keys'
+      AND con.conname = 'uq_admin_idempotency_actor_scope_res_key'
+      AND con.contype = 'u'
+      AND (
+        SELECT array_agg(att.attname::text ORDER BY u.ord)
+        FROM unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord)
+        JOIN pg_attribute att ON att.attrelid = c.oid AND att.attnum = u.attnum
+      ) = ARRAY['actor_user_id', 'scope', 'resource_id', 'idempotency_key']
+  ) THEN
+    RAISE EXCEPTION 'Post-DDL verification failed: uq_admin_idempotency_actor_scope_res_key UNIQUE(actor_user_id, scope, resource_id, idempotency_key) missing.';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_constraint con
+    JOIN pg_class c ON c.oid = con.conrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = 'admin_idempotency_keys'
+      AND con.conname = 'uq_admin_idempotency_actor_key'
+  ) THEN
+    RAISE EXCEPTION 'Post-DDL verification failed: legacy restrictive constraint uq_admin_idempotency_actor_key must not exist.';
   END IF;
 END
 $$;

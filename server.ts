@@ -768,7 +768,10 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           req.body?.actor_user_id ??
           req.body?.actorEmail ??
           req.body?.actor_email ??
-          req.headers["x-pdi-actor-id"];
+          req.body?.actorId ??
+          req.body?.actor_id ??
+          req.headers["x-pdi-actor-id"] ??
+          req.headers["x-actor-id"];
         const result = await getSa03Service().mutateSubscription({
           actorSession: session,
           subscriptionId,
@@ -777,7 +780,9 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           idempotencyKey: req.body?.idempotencyKey,
           reason: req.body?.reason,
           forbiddenClientActorOverride:
-            typeof actorOverrideRaw === "string" ? actorOverrideRaw : undefined,
+            actorOverrideRaw !== undefined && actorOverrideRaw !== null
+              ? String(actorOverrideRaw).trim() || "forbidden"
+              : undefined,
         });
         return res.json({ ok: true, ...result });
       } catch (err) {
@@ -842,7 +847,10 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           req.body?.actor_user_id ??
           req.body?.actorEmail ??
           req.body?.actor_email ??
-          req.headers["x-pdi-actor-id"];
+          req.body?.actorId ??
+          req.body?.actor_id ??
+          req.headers["x-pdi-actor-id"] ??
+          req.headers["x-actor-id"];
         const result = await getSa03Service().createLicenseKey({
           actorSession: session,
           plan: req.body?.plan,
@@ -852,7 +860,9 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           assignedToEmail: req.body?.assignedToEmail,
           reason: req.body?.reason,
           forbiddenClientActorOverride:
-            typeof actorOverrideRaw === "string" ? actorOverrideRaw : undefined,
+            actorOverrideRaw !== undefined && actorOverrideRaw !== null
+              ? String(actorOverrideRaw).trim() || "forbidden"
+              : undefined,
         });
         return res.status(201).json({ ok: true, ...result });
       } catch (err) {
@@ -888,7 +898,10 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           req.body?.actor_user_id ??
           req.body?.actorEmail ??
           req.body?.actor_email ??
-          req.headers["x-pdi-actor-id"];
+          req.body?.actorId ??
+          req.body?.actor_id ??
+          req.headers["x-pdi-actor-id"] ??
+          req.headers["x-actor-id"];
         const result = await getSa03Service().mutateLicenseKey({
           actorSession: session,
           licenseId,
@@ -896,7 +909,9 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           assignedToEmail: req.body?.assignedToEmail,
           reason: req.body?.reason,
           forbiddenClientActorOverride:
-            typeof actorOverrideRaw === "string" ? actorOverrideRaw : undefined,
+            actorOverrideRaw !== undefined && actorOverrideRaw !== null
+              ? String(actorOverrideRaw).trim() || "forbidden"
+              : undefined,
         });
         return res.json({ ok: true, ...result });
       } catch (err) {

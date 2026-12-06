@@ -1,7 +1,7 @@
-# SA-03-FIX-01-R2 — Modèle Canonique des Clés de Licence, Idempotence Atomique & Procédure de Déploiement
+# SA-03-FIX-01-R2 / R2-FIX-01 — Modèle Canonique des Clés de Licence, Idempotence Atomique & Procédure de Déploiement
 
 **Projet :** Orthogonal PD&I Studio  
-**Lot :** `SA-03-FIX-01-R2` (Réconciliation applicative + SQL avant migration distante)  
+**Lot :** `SA-03-FIX-01-R2` & `SA-03-FIX-01-R2-FIX-01` (Réconciliation applicative + SQL avant migration distante)  
 **Backend unique :** Supabase (PostgreSQL 17) — Portabilité préservée pour Hostinger KVM 2  
 **Statut d'application :** Code applicatif, migration SQL (`docs/migrations/SA-03_FIX01_LICENSE_HASH_AND_IDEMPOTENCY.sql`) et tests locaux prêts et vérifiés sur `PGlite`. **Aucune migration SQL distante appliquée dans ce lot.**
 
@@ -24,6 +24,21 @@ Chaque nouvelle ligne créée via `createLicenseKey()` (`src/server/supabaseSupe
 3. Insertion atomique des trois colonnes (`code`, `code_hash`, `code_masked`) et relecture explicite post-écriture des colonnes de contrôle.
 4. **Vérification post-écriture bloquante** : si `code` !== `SHA256:<HEX>`, `code_hash` !== hash attendu, ou `code_masked` invalide/vide, le service exécute immédiatement une suppression compensatoire vérifiée (`admin/mutation-verification-failed`, ou `503 admin/rollback-failed` si la suppression échoue) et n'émet jamais le code en clair.
 5. `audit_logs` enregistre uniquement `codeMasked`, `hashAlgorithm: "sha256"` et `canonicalHashStored: true` — jamais la clé brute ni son empreinte.
+
+### 1.3 Projections SQL cloisonnées sur `public.license_keys` (`SA-03-FIX-01-R2-FIX-01`)
+Toute projection partagée incluant `code` ou `code_hash` dans les lectures administratives a été supprimée (`LICENSE_KEYS_SAFE_ADMIN_COLUMNS` retirée). Chaque requête PostgREST sur `public.license_keys` utilise une projection explicite strictement proportionnée à son besoin métier :
+
+| Projection / Constante | Colonnes SQL sélectionnées | Contient `code` / `code_hash` | Usages exacts |
+| :--- | :--- | :--- | :--- |
+| `LICENSE_KEYS_ADMIN_SAFE_PROJECTION` | `id, code_masked, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at` | Non / Non | `listLicenseKeys()`, `getSubscriptionDetail()`, pré-lecture `mutateLicenseKey()` |
+| `LICENSE_KEYS_MUTATION_VERIFY_PROJECTION` | `id, code_masked, status, assigned_to_email, assigned_user_id, expires_at, updated_at` | Non / Non | Vérification post-mutation dans `mutateLicenseKey()` (`assign`, `revoke`, `expire`) |
+| `LICENSE_KEYS_ROLLBACK_VERIFY_PROJECTION` | `id, status, assigned_to_email, assigned_user_id, expires_at` | Non / Non | Vérification compensatoire après échec d'audit dans `mutateLicenseKey()` |
+| `LICENSE_KEYS_CREATE_VERIFY_PROJECTION` | `id, code, code_hash, code_masked, status, plan, expires_at, max_users` | Oui / Oui *(vérification post-insert uniquement)* | `createLicenseKey()` : contrôle d'intégrité interne post-insert (jamais sérialisé ni journalisé) |
+| `LICENSE_KEYS_VALIDATION_INTERNAL_PROJECTION` | `id, code_hash, code_masked, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at` | Non / Oui | `validateLicenseKey()` (lookup canonique serveur sur `code_hash` uniquement) |
+| `LICENSE_KEYS_LEGACY_VALIDATION_PROJECTION` | `id, code, code_masked, type, plan, status, assigned_to_email, assigned_user_id, activated_by_email, activated_by_user_id, activated_at, expires_at, max_users, created_at, updated_at` | Oui / Non | `validateLicenseKey()` (repli legacy explicite si ligne sans `code_hash` ou pré-migration `42703`/`PGRST204`) |
+| `resolveSubscriptionEntitlement` (inline) | `id, status, plan, expires_at` | Non / Non | Vérification de légitimité financière des abonnements liés |
+| `LICENSE_PRECHECK_CANONICAL_PROJECTION` (`supabaseRepositories.ts`) | `id, code_hash, plan, status, assigned_to_email, expires_at` | Non / Oui | `registerUserAccount()` pré-contrôle lecture seule canonique |
+| `LICENSE_PRECHECK_LEGACY_PROJECTION` (`supabaseRepositories.ts`) | `id, code, plan, status, assigned_to_email, expires_at` | Oui / Non | `registerUserAccount()` repli legacy pré-migration |
 
 ---
 
@@ -63,20 +78,23 @@ Toute mutation d'abonnement passée avec `action === "renew"` ou avec un `idempo
 
 ### 3.2 Clé d'idempotence et empreinte canonique de requête (`request_hash`)
 - Table : `public.admin_idempotency_keys` (RLS activée + forcée `FORCE ROW LEVEL SECURITY`, zéro accès `anon` / `authenticated`).
-- Unicité : `UNIQUE (actor_user_id, scope, resource_id, idempotency_key)` (`uq_admin_idempotency_actor_key`), avec `scope = 'sa03_subscription_mutation'`.
+- **Contrat d'unicité canonique réconcilié (`SA-03-FIX-01-R2-FIX-01`)** : `UNIQUE (actor_user_id, scope, resource_id, idempotency_key)` (`uq_admin_idempotency_actor_scope_res_key`), avec `scope = 'subscription_' || v_action` (`'subscription_renew'`, `'subscription_suspend'`, `'subscription_reactivate'`, `'subscription_cancel'`, `'subscription_expire'`, `'subscription_change_plan'`).
+  - *Justification technique* : chacune des quatre composantes est fournie et sémantiquement discriminante dans `sa03_mutate_subscription_atomic` (`p_actor_user_id`, `'subscription_' || v_action`, `p_subscription_id`, `v_idemp_key`). Un même `idempotency_key` utilisé par deux acteurs différents, sur deux ressources distinctes ou pour deux actions distinctes (`scope`) ne crée plus de collision artificielle, tandis que toute réutilisation sur le même quadrant `(actor_user_id, scope, resource_id, idempotency_key)` est strictement sérialisée et contrôlée via `request_hash`.
 - Empreinte canonique `request_hash` (`64` hex SHA-256) calculée sur la chaîne normalisée avec séparateur unitaire ASCII (`\x1f` / `chr(31)`) :
-  - `actor_user_id`
-  - `scope` (`sa03_subscription_mutation`)
-  - `subscription_id`
+  - `lower(actor_user_id)`
+  - `scope` (`'subscription_' || action`)
+  - `lower(subscription_id)`
   - `action`
   - `lower(trim(coalesce(plan, '')))`
   - `trim(coalesce(reason, ''))`
 - **Comportement en exécution SQL (`pg_advisory_xact_lock` + `FOR UPDATE`)** :
-  1. Purge transactionnelle préalable des clés expirées pour ce `(actor_user_id, scope, resource_id, idempotency_key)` (`expires_at <= now()`).
-  2. Vérification dans `admin_idempotency_keys` :
-     - Si la clé existe déjà avec un `request_hash`, un `scope` ou un `resource_id` différent → **rejet `409 commercial/idempotency-key-payload-mismatch`** sans muter `subscriptions`.
+  1. Verrou transactionnel 2 clés 64 bits : `pg_advisory_xact_lock(hashtext(lower(actor) || ':' || scope), hashtext(lower(resource_id) || ':' || idempotency_key))`.
+  2. Purge transactionnelle préalable des clés expirées pour ce quadrant `(actor_user_id, scope, resource_id, idempotency_key)` (`expires_at <= now()`).
+  3. Vérification dans `admin_idempotency_keys` sur `(actor_user_id, scope, resource_id, idempotency_key)` :
+     - Si la clé existe déjà avec un `request_hash` différent (ex. `plan` ou `reason` modifié) → **rejet `409 commercial/idempotency-key-payload-mismatch`** sans muter `subscriptions`.
      - Si la clé existe avec le même `request_hash` → restitution immédiate de `result_snapshot` (`idempotentReplay: true`) sans modifier l'abonnement ni ré-émettre d'audit.
-  3. Sinon : exécution atomique de la mutation d'abonnement + insertion `audit_logs` + enregistrement `admin_idempotency_keys` (`result_snapshot`, `expires_at = now() + interval '30 days'`). En cas d'échec d'audit, PostgreSQL annule l'intégralité de la transaction.
+  4. Sinon : exécution atomique de la mutation d'abonnement + insertion `audit_logs` + enregistrement `admin_idempotency_keys` (`result_snapshot`, `expires_at = now() + interval '30 days'`). En cas d'échec d'audit, PostgreSQL annule l'intégralité de la transaction.
+  5. Garde anti-usurpation d'acteur côté Express (`server.ts`) : tout alias client (`actorUserId`, `actor_user_id`, `actorEmail`, `actor_email`, `actorId`, `actor_id`, `x-pdi-actor-id`, `x-actor-id`) est rejeté en `403 admin/forbidden-client-actor-override`.
 
 ### 3.3 Rétention et purge (`expires_at`)
 - Chaque clé d'idempotence a un TTL de **30 jours** (`expires_at = now() + interval '30 days'`), indexé par `idx_admin_idempotency_expires_at`.
@@ -176,7 +194,7 @@ De plus, sur `public.license_keys` :
   - `email` : `orthogonaleng@gmail.com`
   - `role` : `super_admin`
   - `status` : `active`
-- **Vérifications effectuées dans `SA-03-FIX-01-R2` :**
-  - Aucune modification de `auth.users` ou des données de production.
+- **Vérifications effectuées dans `SA-03-FIX-01-R2` & `SA-03-FIX-01-R2-FIX-01` :**
+  - Aucune modification de `auth.users` ou des données de production ; aucun second compte `super_admin` créé.
   - La migration SQL `SA-03_FIX01_LICENSE_HASH_AND_IDEMPOTENCY.sql` ne modifie ni `public.profiles` ni les politiques RLS d'identité Super Admin.
-  - Les tests `PGlite` (`sa03CommercialManagement.spec.ts` `C3`) et les tests d'intégration HTTP (`B3`) vérifient explicitement que l'enregistrement `7243efe7-113d-45f2-8f2e-044799b25ff0` (`orthogonaleng@gmail.com`, `super_admin`, `active`) demeure strictement inchangé.
+  - Les tests `PGlite` (`sa03CommercialManagement.spec.ts` `C3`) et les tests d'intégration HTTP (`B3`) vérifient explicitement que l'enregistrement `7243efe7-113d-45f2-8f2e-044799b25ff0` (`orthogonaleng@gmail.com`, `super_admin`, `active`) demeure strictement inchangé et unique.

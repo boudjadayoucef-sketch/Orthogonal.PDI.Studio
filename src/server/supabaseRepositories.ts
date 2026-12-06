@@ -4050,9 +4050,14 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
           let keyErr: unknown = null;
           let precheckExecuted = false;
 
+          const LICENSE_PRECHECK_CANONICAL_PROJECTION =
+            "id, code_hash, plan, status, assigned_to_email, expires_at";
+          const LICENSE_PRECHECK_LEGACY_PROJECTION =
+            "id, code, plan, status, assigned_to_email, expires_at";
+
           // 1. Lookup canonique par code_hash (tolère 42703/PGRST204 avant migration SQL)
           const hashSelect = licenseTable.select(
-            "id, code, code_hash, plan, status, assigned_to_email, expires_at"
+            LICENSE_PRECHECK_CANONICAL_PROJECTION
           );
           const hashEq = hashSelect?.eq?.("code_hash", canonicalHash);
           if (typeof hashEq?.maybeSingle === "function") {
@@ -4072,7 +4077,7 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
           if (!keyRow && !keyErr) {
             for (const candidate of [hashedUpper, hashedLower, normalizedKey]) {
               const selectBuilder = licenseTable.select(
-                "id, code, plan, status, assigned_to_email, expires_at"
+                LICENSE_PRECHECK_LEGACY_PROJECTION
               );
               const eqBuilder = selectBuilder?.eq?.("code", candidate);
               if (typeof eqBuilder?.maybeSingle === "function") {
