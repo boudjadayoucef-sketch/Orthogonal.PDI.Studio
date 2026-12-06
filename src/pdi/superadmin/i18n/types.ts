@@ -17,6 +17,7 @@ export interface SuperAdminTranslationDictionary {
   readonly "section.sa01Badge": string;
   readonly "section.sa02Badge": string;
   readonly "section.sa03Badge": string;
+  readonly "section.sa04Badge": string;
   readonly "section.requiredCapability": string;
   readonly "section.targetSource": string;
 
@@ -236,6 +237,54 @@ export interface SuperAdminTranslationDictionary {
   readonly "visits.colLocation": string;
   readonly "visits.colSourcePath": string;
   readonly "visits.colUserAgent": string;
+
+  readonly "settings.title": string;
+  readonly "settings.subtitle": string;
+  readonly "settings.countriesTitle": string;
+  readonly "settings.countriesSubtitle": string;
+  readonly "settings.loading": string;
+  readonly "settings.errorTitle": string;
+  readonly "settings.forbiddenTitle": string;
+  readonly "settings.forbiddenNotice": string;
+  readonly "settings.emptyNotice": string;
+  readonly "settings.invalidConfigTitle": string;
+  readonly "settings.invalidConfigNotice": string;
+  readonly "settings.sourceDatabaseBadge": string;
+  readonly "settings.sourceFallbackBadge": string;
+  readonly "settings.sourceInvalidBadge": string;
+  readonly "settings.allowedKeysLabel": string;
+  readonly "settings.lastUpdatedLabel": string;
+  readonly "settings.updatedByLabel": string;
+  readonly "settings.isPublicLabel": string;
+  readonly "settings.saveButton": string;
+  readonly "settings.savingButton": string;
+  readonly "settings.resetDefaultsButton": string;
+  readonly "settings.saveSuccess": string;
+  readonly "settings.reasonLabel": string;
+  readonly "settings.reasonPlaceholder": string;
+  readonly "settings.searchCountriesPlaceholder": string;
+  readonly "settings.filterAll": string;
+  readonly "settings.filterAllowed": string;
+  readonly "settings.filterBlocked": string;
+  readonly "settings.kpiTotalCountries": string;
+  readonly "settings.kpiAllowedCountries": string;
+  readonly "settings.kpiBlockedCountries": string;
+  readonly "settings.addCountryTitle": string;
+  readonly "settings.addCountryButton": string;
+  readonly "settings.colCountry": string;
+  readonly "settings.colPhoneCode": string;
+  readonly "settings.colGateway": string;
+  readonly "settings.colCurrency": string;
+  readonly "settings.colCities": string;
+  readonly "settings.colAllowed": string;
+  readonly "settings.colActions": string;
+  readonly "settings.statusAllowed": string;
+  readonly "settings.statusBlocked": string;
+  readonly "settings.enableAction": string;
+  readonly "settings.disableAction": string;
+  readonly "settings.removeAction": string;
+  readonly "settings.openCountriesEditor": string;
+  readonly "settings.usdCatalogNotice": string;
 }
 
 export type SuperAdminTranslationKey = keyof SuperAdminTranslationDictionary;

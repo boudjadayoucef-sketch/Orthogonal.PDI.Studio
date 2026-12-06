@@ -306,7 +306,7 @@ describe("SA-02 — A. Contrats, Assainissement, UI SSR & Internationalisation E
       })
     ).toBe(false);
 
-    // 5 sections SA-01/SA-02 + 4 SA-03 opérationnelles et 5 sections restantes en attente
+    // 5 sections SA-01/SA-02 + 4 SA-03 + 2 SA-04 opérationnelles et 3 sections restantes en attente
     expect(SA02_OPERATIONAL_SECTION_IDS).toEqual([
       "overview",
       "users_accounts",
@@ -314,7 +314,7 @@ describe("SA-02 — A. Contrats, Assainissement, UI SSR & Internationalisation E
       "subscriber_usage",
       "audit_logs",
     ]);
-    expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toHaveLength(5);
+    expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toHaveLength(3);
   });
 
   it("A2. assainit strictement tout secret, Bearer, JWT ou token dans les traces d'observabilité", () => {

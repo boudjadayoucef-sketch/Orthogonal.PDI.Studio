@@ -39,6 +39,7 @@ import { Sa03PaymentsSection } from "./Sa03PaymentsSection";
 import { Sa03SubscriptionsSection } from "./Sa03SubscriptionsSection";
 import { Sa03LicenseKeysSection } from "./Sa03LicenseKeysSection";
 import { Sa03CommercialVisitsSection } from "./Sa03CommercialVisitsSection";
+import { Sa04SettingsAndCountriesSection } from "./Sa04SettingsAndCountriesSection";
 
 export interface PdiSupabaseSuperAdminPanelProps {
   currentUserEmail?: string;
@@ -749,7 +750,8 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
               const isSa01 = sec.availability === "operational_sa01";
               const isSa02 = sec.availability === "operational_sa02";
               const isSa03 = sec.availability === "operational_sa03";
-              const isOperational = isSa01 || isSa02 || isSa03;
+              const isSa04 = sec.availability === "operational_sa04";
+              const isOperational = isSa01 || isSa02 || isSa03 || isSa04;
               return (
                 <button
                   key={sec.id}
@@ -795,7 +797,9 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
                         ? tAdmin(locale, "section.sa02Badge")
                         : isSa03
                           ? tAdmin(locale, "section.sa03Badge")
-                          : tAdmin(locale, "section.pendingBadge")}
+                          : isSa04
+                            ? tAdmin(locale, "section.sa04Badge")
+                            : tAdmin(locale, "section.pendingBadge")}
                   </span>
                 </button>
               );
@@ -1005,6 +1009,23 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
             <Sa03CommercialVisitsSection locale={locale} />
           ) : currentSectionDef.id === "subscriber_usage" ? (
             <Sa02SubscriberUsageSection locale={locale} />
+          ) : currentSectionDef.id === "country_restrictions" ? (
+            <Sa04SettingsAndCountriesSection
+              mode="country_restrictions"
+              locale={locale}
+              canManageSettings={grantedCapabilitySet.has("admin.settings.manage")}
+              onSettingsSaved={onRefresh}
+            />
+          ) : currentSectionDef.id === "settings" ? (
+            <Sa04SettingsAndCountriesSection
+              mode="settings"
+              locale={locale}
+              canManageSettings={grantedCapabilitySet.has("admin.settings.manage")}
+              onSettingsSaved={onRefresh}
+              onOpenCountryRestrictions={() =>
+                onSelectSection?.("country_restrictions")
+              }
+            />
           ) : currentSectionDef.id === "audit_logs" ? (
             <div data-testid="supabase-admin-section-audit_logs">
               {renderAuditLogsSection(overview)}

@@ -824,11 +824,9 @@ describe("SA-03 — A. Contrats commerciaux, CSPRNG, UI React SSR (4 sections) &
       "audit_logs",
     ]);
     expect(SA03_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
-      "country_restrictions",
       "feedback",
       "sanity_cms",
       "clarity",
-      "settings",
     ]);
 
     // Machine à états abonnements

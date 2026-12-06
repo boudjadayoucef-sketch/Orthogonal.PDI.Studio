@@ -26,8 +26,14 @@ import {
 import type { PdiAccountType, PdiSubscriptionPlan } from "../../types/pdiAuthTypes.js";
 import {
   getPaymentConfigForCountry,
+  PDI_PRICING_DZD,
+  PDI_PRICING_INTERNATIONAL,
   type PdiPaymentProvider
 } from "../../pdi/payment/pdiPaymentGateway.js";
+import {
+  isCountryEligibilityFailure,
+  type CountryEligibilityResult,
+} from "../../server/supabaseSuperAdminSa04Service.js";
 import type { PendingOrderRepository } from "../webhooks/pendingOrderRepository.js";
 
 export interface VerifiedOrderTokenClaims {
@@ -57,6 +63,7 @@ export interface PendingOrderRouteDeps {
    */
   verifyIdToken?: (token: string) => Promise<VerifiedOrderTokenClaims>;
   resolvePaymentConfig?: typeof getPaymentConfigForCountry;
+  resolveCountryEligibility?: (countryCode: string) => Promise<CountryEligibilityResult>;
   assertDatabaseReady?: () => void;
 }
 
@@ -308,8 +315,61 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
       }
       const countryCode = rawCountryCode.trim().toUpperCase();
 
-      // 4. Resolve authoritative server payment configuration for countryCode
-      const paymentConfig = resolveConfig(countryCode);
+      // 4. Vérification préalable de disponibilité de la base Supabase avant évaluation pays / persistance
+      if (typeof deps.assertDatabaseReady === "function") {
+        deps.assertDatabaseReady();
+      }
+
+      // 5. Enforcement autoritatif des restrictions géographiques & résolution passerelle/devise
+      let resolvedCountryName: string | undefined =
+        typeof body.country === "string" && body.country.trim().length > 0
+          ? body.country.trim()
+          : undefined;
+
+      let paymentConfig: ReturnType<typeof getPaymentConfigForCountry>;
+      if (typeof deps.resolveCountryEligibility === "function") {
+        const eligibility = await deps.resolveCountryEligibility(countryCode);
+        if (isCountryEligibilityFailure(eligibility)) {
+          if (eligibility.statusCode === 503) {
+            return res.status(503).json({
+              error: eligibility.error,
+              code: eligibility.code,
+            });
+          }
+          if (eligibility.statusCode === 403) {
+            return res.status(403).json({
+              error: eligibility.error,
+              code: "payments/country-not-allowed",
+            });
+          }
+          return res.status(400).json({
+            error: eligibility.error,
+            code: eligibility.code,
+          });
+        }
+
+        resolvedCountryName = resolvedCountryName ?? eligibility.country.name;
+        if (deps.resolvePaymentConfig) {
+          paymentConfig = deps.resolvePaymentConfig(countryCode);
+        } else if (eligibility.routing.provider === "slickpay_baridimob") {
+          paymentConfig = {
+            provider: "slickpay_baridimob",
+            currency: "DZD",
+            currencySymbol: "DZD",
+            pricingTable: PDI_PRICING_DZD,
+          };
+        } else {
+          paymentConfig = {
+            provider: "paddle",
+            currency: "EUR",
+            currencySymbol: "€",
+            pricingTable: PDI_PRICING_INTERNATIONAL,
+          };
+        }
+      } else {
+        paymentConfig = resolveConfig(countryCode);
+      }
+
       const pricing = paymentConfig.pricingTable[plan];
       if (!pricing) {
         return res.status(400).json({
@@ -318,7 +378,7 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
         });
       }
 
-      // 5. Validate provider if supplied by client (must be a valid provider AND match server selection)
+      // 6. Validate provider if supplied by client (must be a valid provider AND match server selection)
       if (body.provider !== undefined) {
         if (
           typeof body.provider !== "string" ||
@@ -332,7 +392,7 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
         }
       }
 
-      // 6. Validate currency and amount if supplied by client against server catalog
+      // 7. Validate currency and amount if supplied by client against server catalog
       const authoritativeAmount =
         billingCycle === "yearly" ? pricing.yearlyPrice : pricing.monthlyPrice;
 
@@ -350,11 +410,6 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
         });
       }
 
-      // 7. Vérification préalable de disponibilité de la base Supabase avant persistance
-      if (typeof deps.assertDatabaseReady === "function") {
-        deps.assertDatabaseReady();
-      }
-
       // 8. Create pending order via authoritative repository (ignoring any client-supplied uid/orderId/status)
       const order = await deps.pendingOrderRepository.createPendingOrder({
         verifiedUserUid: verifiedUid,
@@ -366,7 +421,7 @@ export function createPendingOrderRoute(deps: PendingOrderRouteDeps): RequestHan
               ? req.user.name
               : undefined,
         company: typeof body.company === "string" ? body.company.trim() : "",
-        country: typeof body.country === "string" ? body.country.trim() : undefined,
+        country: resolvedCountryName,
         countryCode,
         city: typeof body.city === "string" ? body.city.trim() : "",
         plan,

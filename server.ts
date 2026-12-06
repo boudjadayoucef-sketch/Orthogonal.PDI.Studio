@@ -87,6 +87,12 @@ import {
   SupabaseAdminSa03Error,
   type SupabaseSuperAdminSa03Service,
 } from "./src/server/supabaseSuperAdminSa03Service.js";
+import {
+  createSupabaseSuperAdminSa04Service,
+  evaluateCountryEligibility,
+  SupabaseAdminSa04Error,
+  type SupabaseSuperAdminSa04Service,
+} from "./src/server/supabaseSuperAdminSa04Service.js";
 import { PDI_DEFAULT_COUNTRIES } from "./src/pdi/data/pdiGeoData.js";
 
 export interface PdiServerDependencies {
@@ -95,6 +101,7 @@ export interface PdiServerDependencies {
   supabaseAuthGateway?: SupabaseServerAuthGateway;
   supabaseAdminSa02Service?: SupabaseSuperAdminSa02Service;
   supabaseAdminSa03Service?: SupabaseSuperAdminSa03Service;
+  supabaseAdminSa04Service?: SupabaseSuperAdminSa04Service;
   pendingOrderRepository?: PendingOrderRepository;
   webhookIdempotencyRepository?: WebhookIdempotencyRepository;
   webhookAdminAuth?: WebhookAdminAuth;
@@ -182,6 +189,12 @@ function sendClassifiedServerError(
     });
   }
   if (err instanceof SupabaseAdminSa03Error) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+    });
+  }
+  if (err instanceof SupabaseAdminSa04Error) {
     return res.status(err.statusCode).json({
       error: err.message,
       code: err.code,
@@ -959,17 +972,126 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   );
 
   // =========================================================================
+  // 1-QUATER. ROUTES SUPER ADMIN SA-04 LOT 02 (SETTINGS & COUNTRY RESTRICTIONS)
+  // =========================================================================
+  const getSa04Service = (): SupabaseSuperAdminSa04Service =>
+    deps.supabaseAdminSa04Service ??
+    createSupabaseSuperAdminSa04Service(getSupabaseAdminClient());
+
+  app.get(
+    "/api/admin/supabase/settings",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.settings.manage"),
+    async (_req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const payload = await getSa04Service().listSettings();
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load administrative settings.",
+          "settings/list-failed"
+        );
+      }
+    }
+  );
+
+  app.put(
+    "/api/admin/supabase/settings/:key",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.settings.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({
+            error: "Unauthorized",
+            code: "auth/missing-session",
+          });
+        }
+        const key = String(req.params.key ?? "").trim();
+        const actorOverrideRaw =
+          req.body?.actorUserId ??
+          req.body?.actor_user_id ??
+          req.body?.actorEmail ??
+          req.body?.actor_email ??
+          req.body?.actorId ??
+          req.body?.actor_id ??
+          req.headers["x-pdi-actor-id"] ??
+          req.headers["x-actor-id"];
+
+        const result = await getSa04Service().updateSetting({
+          actorSession: session,
+          key,
+          body: req.body,
+          forbiddenClientActorOverride:
+            actorOverrideRaw !== undefined && actorOverrideRaw !== null
+              ? String(actorOverrideRaw).trim() || "forbidden"
+              : undefined,
+        });
+        return res.json({ ok: true, ...result });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to update administrative setting.",
+          "settings/update-failed"
+        );
+      }
+    }
+  );
+
+  // =========================================================================
   // 2. ROUTES PUBLIQUES & INSCRIPTION / LICENCES / FEEDBACK (100 % SUPABASE)
   // =========================================================================
   app.get("/api/public/countries", async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    let adminClient: SupabaseClient;
     try {
-      const adminClient = getSupabaseAdminClient();
+      adminClient = getSupabaseAdminClient();
+    } catch (err) {
+      if (
+        err instanceof ServerDatabaseUnavailableError ||
+        err instanceof SupabaseAdminConfigError
+      ) {
+        // Fallback déterministe uniquement si l'instance serveur n'a pas de config Supabase active
+        return res.json({
+          ok: true,
+          countries: PDI_DEFAULT_COUNTRIES,
+          sourceStatus: "default_fallback",
+        });
+      }
+      return sendClassifiedServerError(
+        res,
+        err,
+        "Failed to resolve public countries configuration.",
+        "settings/country-restrictions-unavailable"
+      );
+    }
+
+    try {
       const business = createSupabaseBusinessActionsService(adminClient);
-      const countries = await business.getPublicCountryRestrictions();
-      return res.json({ ok: true, countries });
-    } catch {
-      // Fallback gracieux vers la table géographique par défaut si Supabase n'est pas configuré
-      return res.json({ ok: true, countries: PDI_DEFAULT_COUNTRIES });
+      const result = await business.getPublicCountryRestrictions();
+      return res.json({
+        ok: true,
+        countries: result.countries,
+        sourceStatus: result.sourceStatus,
+      });
+    } catch (err) {
+      // Fail-closed strict : toute erreur DB ou config corrompue en base renvoie 503
+      return sendClassifiedServerError(
+        res,
+        err,
+        "Country restrictions configuration is unavailable.",
+        "settings/country-restrictions-unavailable"
+      );
     }
   });
 
@@ -1316,6 +1438,8 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
       verifySupabaseToken: verifySupabaseTokenForRoutes,
       expectedSupabaseUrl: runtimeEnv.SUPABASE_URL || runtimeEnv.VITE_SUPABASE_URL,
       assertDatabaseReady: assertSupabasePersistenceReady,
+      resolveCountryEligibility: (countryCode) =>
+        evaluateCountryEligibility(getSupabaseAdminClient(), countryCode),
     })
   );
 

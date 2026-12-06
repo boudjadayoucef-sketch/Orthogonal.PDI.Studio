@@ -61,7 +61,13 @@ import {
   normalizeLicenseCodeForHash,
   toHashedLicenseStorageCode,
 } from "./supabaseSuperAdminSa03Service.js";
-import { PDI_DEFAULT_COUNTRIES, type PdiCountryConfig } from "../pdi/data/pdiGeoData.js";
+import {
+  evaluateCountryEligibility,
+  getCanonicalCountryRestrictionsState,
+  isCountryEligibilityFailure,
+  SupabaseAdminSa04Error,
+} from "./supabaseSuperAdminSa04Service.js";
+import type { PdiCountryConfig } from "../pdi/data/pdiGeoData.js";
 
 /** UUID immuable du Super Admin principal (protection absolue contre toute altération). */
 export const PROTECTED_PRIMARY_SUPER_ADMIN_UUID =
@@ -3988,10 +3994,41 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
         typeof input.requestedPlan === "string" && allowedPlans.has(input.requestedPlan)
           ? input.requestedPlan
           : "basic";
+      if (
+        input.countryCode !== undefined &&
+        input.countryCode !== null &&
+        (typeof input.countryCode !== "string" ||
+          !/^[A-Za-z]{2}$/.test(input.countryCode.trim()))
+      ) {
+        return {
+          ok: false as const,
+          statusCode: 400,
+          code: "auth/invalid-country-code",
+          error: "Code pays ISO alpha-2 valide requis (2 lettres, ex: DZ, FR).",
+        };
+      }
+
       const countryCode =
         typeof input.countryCode === "string" && /^[A-Za-z]{2}$/.test(input.countryCode.trim())
           ? input.countryCode.trim().toUpperCase()
           : "FR";
+
+      // SA-04 LOT 02 : Enforcement serveur autoritatif des restrictions géographiques
+      // avant toute vérification de licence ou création de compte dans Supabase Auth.
+      const countryEligibility = await evaluateCountryEligibility(adminClient, countryCode);
+      if (isCountryEligibilityFailure(countryEligibility)) {
+        return {
+          ok: false as const,
+          statusCode: countryEligibility.statusCode,
+          code:
+            countryEligibility.statusCode === 403
+              ? "auth/country-not-allowed"
+              : countryEligibility.code,
+          error: countryEligibility.error,
+        };
+      }
+      const resolvedCountry = countryEligibility.country;
+      const resolvedRouting = countryEligibility.routing;
 
       const rawActivationKey =
         typeof input.activationKey === "string" ? input.activationKey.trim() : "";
@@ -4191,11 +4228,11 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
             name: cleanName,
             display_name: cleanName,
             company: input.company?.trim() || null,
-            country: input.country?.trim() || null,
-            country_code: countryCode,
+            country: input.country?.trim() || resolvedCountry.name,
+            country_code: resolvedCountry.code,
             city: input.city?.trim() || null,
-            payment_gateway: countryCode === "DZ" ? "slickpay_baridimob" : "paddle",
-            currency: countryCode === "DZ" ? "DZD" : "EUR",
+            payment_gateway: resolvedRouting.provider,
+            currency: resolvedRouting.profileCurrency,
             // Sécurité Zero-Trust : toute auto-inscription est STRICTEMENT `client` / `pending_activation`
             role: "client",
             account_type: requestedPlan,
@@ -4383,26 +4420,29 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
       return data;
     },
 
-    async getPublicCountryRestrictions(): Promise<PdiCountryConfig[]> {
-      const { data, error } = await adminClient
-        .from("app_settings")
-        .select("value")
-        .eq("key", "country_restrictions")
-        .eq("is_public", true)
-        .maybeSingle();
-
-      if (error || !data || !data.value) {
-        return PDI_DEFAULT_COUNTRIES;
+    async getPublicCountryRestrictions(): Promise<{
+      countries: readonly PdiCountryConfig[];
+      sourceStatus: "database" | "default_fallback";
+    }> {
+      const state = await getCanonicalCountryRestrictionsState(adminClient);
+      if (state.status === "source_unavailable") {
+        throw new SupabaseAdminSa04Error(
+          "settings/country-restrictions-unavailable",
+          503,
+          `Regional country restrictions configuration is temporarily unavailable: ${state.errorMessage}`
+        );
       }
-
-      const raw = data.value as { countries?: PdiCountryConfig[] } | PdiCountryConfig[];
-      if (Array.isArray(raw) && raw.length > 0) {
-        return raw;
+      if (state.status === "invalid_config") {
+        throw new SupabaseAdminSa04Error(
+          "settings/country-restrictions-invalid",
+          503,
+          `Stored country restrictions configuration is invalid: ${state.errorMessage}`
+        );
       }
-      if (!Array.isArray(raw) && Array.isArray(raw.countries) && raw.countries.length > 0) {
-        return raw.countries;
-      }
-      return PDI_DEFAULT_COUNTRIES;
+      return {
+        countries: state.value.countries,
+        sourceStatus: state.status,
+      };
     },
   };
 }

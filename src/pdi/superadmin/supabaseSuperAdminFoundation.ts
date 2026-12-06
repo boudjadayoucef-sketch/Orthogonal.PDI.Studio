@@ -34,6 +34,7 @@ export type SupabaseAdminCapability =
 export type SupabaseAdminCapabilityLotStatus =
   | "operational_sa01"
   | "operational_sa03"
+  | "operational_sa04"
   | "contract_ready_next_lots";
 
 export interface SupabaseAdminCapabilityDescriptor {
@@ -105,8 +106,8 @@ const CAPABILITY_LIST: readonly SupabaseAdminCapabilityDescriptor[] = [
     label: "Gestion des paramètres administratifs",
     category: "gestion",
     description:
-      "Contrats de configuration applicative, restrictions géographiques (public.app_settings) et maintenance Storage.",
-    lotStatus: "contract_ready_next_lots",
+      "Gestion autoritative des paramètres applicatifs whitelistes et des restrictions géographiques (public.app_settings).",
+    lotStatus: "operational_sa04",
     allowedRoles: ["super_admin"],
   },
 ] as const;
@@ -249,6 +250,7 @@ export type SupabaseSuperAdminSectionAvailability =
   | "operational_sa01"
   | "operational_sa02"
   | "operational_sa03"
+  | "operational_sa04"
   | "pending_development";
 
 export interface SupabaseSuperAdminSectionDefinition {
@@ -301,11 +303,12 @@ export const SUPABASE_SUPER_ADMIN_SECTIONS: readonly SupabaseSuperAdminSectionDe
     order: 4,
     label: "Country Restrictions",
     titleFr: "Restrictions géographiques",
-    availability: "pending_development",
+    availability: "operational_sa04",
     requiredCapability: "admin.settings.manage",
-    dataSourceLabel: "Table public.app_settings (country_restrictions)",
+    dataSourceLabel:
+      "Table public.app_settings (key = 'country_restrictions' via /api/admin/supabase/settings)",
     description:
-      "Module d'administration des pays autorisés et passerelles régionales (public.app_settings) prévu dans un lot ultérieur.",
+      "Administration autoritative des pays autorisés à l'inscription et aux commandes, avec routage passerelle/devise (Slick-Pay / Paddle) et journalisation fail-closed.",
   },
   {
     id: "payments",
@@ -415,11 +418,12 @@ export const SUPABASE_SUPER_ADMIN_SECTIONS: readonly SupabaseSuperAdminSectionDe
     order: 14,
     label: "Settings",
     titleFr: "Paramètres administratifs",
-    availability: "pending_development",
+    availability: "operational_sa04",
     requiredCapability: "admin.settings.manage",
-    dataSourceLabel: "Table public.app_settings",
+    dataSourceLabel:
+      "Table public.app_settings (via GET/PUT /api/admin/supabase/settings)",
     description:
-      "Module de configuration globale et paramètres système (public.app_settings) prévu dans un lot ultérieur.",
+      "Gestion contrôlée par liste blanche des paramètres applicatifs (public.app_settings) avec validation stricte, rejet des secrets et audit fail-closed.",
   },
 ] as const;
 
@@ -441,16 +445,28 @@ export const SA03_OPERATIONAL_SECTION_IDS: readonly SupabaseSuperAdminSectionId[
       sec.availability === "operational_sa03"
   ).map((sec) => sec.id);
 
-export const SA03_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
+export const SA04_OPERATIONAL_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
+  SUPABASE_SUPER_ADMIN_SECTIONS.filter(
+    (sec) =>
+      sec.availability === "operational_sa01" ||
+      sec.availability === "operational_sa02" ||
+      sec.availability === "operational_sa03" ||
+      sec.availability === "operational_sa04"
+  ).map((sec) => sec.id);
+
+export const SA04_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
   SUPABASE_SUPER_ADMIN_SECTIONS.filter((sec) => sec.availability === "pending_development").map(
     (sec) => sec.id
   );
 
+export const SA03_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
+  SA04_PENDING_DEVELOPMENT_SECTION_IDS;
+
 export const SA02_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
-  SA03_PENDING_DEVELOPMENT_SECTION_IDS;
+  SA04_PENDING_DEVELOPMENT_SECTION_IDS;
 
 export const SA01_PENDING_DEVELOPMENT_SECTION_IDS: readonly SupabaseSuperAdminSectionId[] =
-  SA03_PENDING_DEVELOPMENT_SECTION_IDS;
+  SA04_PENDING_DEVELOPMENT_SECTION_IDS;
 
 export const SA02_PROFILE_ROLES = [
   "super_admin",

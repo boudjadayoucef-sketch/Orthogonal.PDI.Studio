@@ -582,14 +582,46 @@ describe("MIG-06 — 3. Serveur Express HTTP réel (100 % Supabase, Protection S
     const mockSupabaseAdmin = {
       from: (table: string) => {
         if (table === "app_settings") {
+          const validAppSettingResponse = async () => ({
+            data: {
+              key: "country_restrictions",
+              is_public: true,
+              value: {
+                version: 1,
+                countries: [
+                  {
+                    code: "DZ",
+                    name: "Algérie",
+                    flag: "🇩🇿",
+                    phoneCode: "+213",
+                    currency: "DZD",
+                    currencySymbol: "DZD",
+                    paymentGateway: "slickpay_baridimob",
+                    allowed: true,
+                    defaultCities: ["Alger", "Oran"],
+                  },
+                  {
+                    code: "FR",
+                    name: "France",
+                    flag: "🇫🇷",
+                    phoneCode: "+33",
+                    currency: "EUR",
+                    currencySymbol: "€",
+                    paymentGateway: "paddle",
+                    allowed: true,
+                    defaultCities: ["Paris", "Lyon"],
+                  },
+                ],
+              },
+            },
+            error: null,
+          });
           return {
             select: () => ({
               eq: () => ({
+                maybeSingle: validAppSettingResponse,
                 eq: () => ({
-                  maybeSingle: async () => ({
-                    data: { value: { countries: [{ code: "DZ", name: "Algérie", enabled: true }] } },
-                    error: null,
-                  }),
+                  maybeSingle: validAppSettingResponse,
                 }),
               }),
             }),
