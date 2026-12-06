@@ -20,6 +20,8 @@ import {
   isAllowedSa04SettingKey,
   isPlainRecord,
   isSa04ValidationFailure,
+  normalizeCanonicalCountryCode,
+  resolveSa04CountryFromCatalog,
   resolveSa04GatewayAndCurrency,
   SA04_ALLOWED_SETTINGS_KEYS,
   SA04_FORBIDDEN_ACTOR_OVERRIDE_FIELDS,
@@ -61,11 +63,11 @@ export type Sa04ErrorCode =
 
 export class SupabaseAdminSa04Error extends Error {
   public readonly code: Sa04ErrorCode;
-  public readonly statusCode: 400 | 403 | 404 | 503;
+  public readonly statusCode: 400 | 403 | 404 | 503 | 409;
 
   constructor(
     code: Sa04ErrorCode,
-    statusCode: 400 | 403 | 404 | 503,
+    statusCode: 400 | 403 | 404 | 503 | 409,
     message: string
   ) {
     super(message);
@@ -172,6 +174,7 @@ export interface Sa04AdminSettingItem {
   readonly updatedByEmail: string | null;
   readonly createdAt: string | null;
   readonly updatedAt: string | null;
+  readonly versionToken?: string;
   readonly sourceStatus: Sa04SettingsConfigSourceStatus;
   readonly validationError: string | null;
   readonly schemaVersion: 1;
@@ -188,6 +191,9 @@ export interface Sa04UpdateSettingInput {
   readonly key: string;
   readonly body: unknown;
   readonly forbiddenClientActorOverride?: unknown;
+  readonly expectedUpdatedAt?: string | null;
+  readonly expectedVersionToken?: string | null;
+  readonly expectAbsent?: boolean;
 }
 
 export interface Sa04UpdateSettingResult {
@@ -195,6 +201,11 @@ export interface Sa04UpdateSettingResult {
   readonly auditRecorded: boolean;
   readonly auditEventId: string | null;
   readonly previousSourceStatus: Sa04SettingsConfigSourceStatus;
+}
+
+function computeSettingVersionToken(row: Sa04RawAppSettingRow | null): string {
+  if (!row || !row.updated_at) return "absent_v0";
+  return `${row.updated_at}:${String(row.is_public ?? true)}`;
 }
 
 function hasForbiddenActorOverrideInBody(body: Record<string, unknown>): boolean {
@@ -243,8 +254,6 @@ async function readAppSettingRow(
       };
     };
 
-    // Compatibilité stricte avec certains mocks unitaires isolés d'autres modules (ex: mig06P0Fixes)
-    // qui ne simulent pas encore `app_settings.select`. Un client Supabase réel expose toujours `.select`.
     if (!table || typeof table.select !== "function") {
       return { ok: true, row: null, mockSkipped: true };
     }
@@ -357,16 +366,13 @@ export async function getCanonicalCountryRestrictionsState(
 
 /**
  * Évalue si un pays est autorisé côté serveur pour inscription ou commande de paiement.
- * Applique un comportement strict fail-closed si la source est invalide ou indisponible.
  */
 export async function evaluateCountryEligibility(
   adminClient: SupabaseClient,
   rawCountryCode: unknown
 ): Promise<CountryEligibilityResult> {
-  if (
-    typeof rawCountryCode !== "string" ||
-    !COUNTRY_CODE_REGEX.test(rawCountryCode.trim())
-  ) {
+  const normalized = normalizeCanonicalCountryCode(rawCountryCode);
+  if (!normalized.ok) {
     return {
       ok: false,
       statusCode: 400,
@@ -377,7 +383,6 @@ export async function evaluateCountryEligibility(
     };
   }
 
-  const normalizedCode = rawCountryCode.trim().toUpperCase();
   const state = await getCanonicalCountryRestrictionsState(adminClient);
 
   if (state.status === "source_unavailable") {
@@ -404,24 +409,27 @@ export async function evaluateCountryEligibility(
     };
   }
 
-  const matchedCountry =
-    state.value.countries.find((item) => item.code === normalizedCode) ?? null;
-  if (!matchedCountry || matchedCountry.allowed !== true) {
+  const catalogResult = resolveSa04CountryFromCatalog(
+    state.value.countries,
+    normalized.code
+  );
+  if (!catalogResult.ok) {
+    const failed = catalogResult as any;
     return {
       ok: false,
-      statusCode: 403,
-      code: "country/not-allowed",
-      error: `Service registration and orders are currently unavailable for country '${normalizedCode}'.`,
+      statusCode: failed.statusCode,
+      code: failed.code,
+      error: failed.error,
       sourceStatus: state.status,
-      country: matchedCountry,
+      country: failed.country,
     };
   }
 
   return {
     ok: true,
-    country: matchedCountry,
+    country: catalogResult.country,
     sourceStatus: state.status,
-    routing: resolveSa04GatewayAndCurrency(matchedCountry),
+    routing: catalogResult.routing,
   };
 }
 
@@ -460,69 +468,6 @@ async function resolveProfileEmailsByIds(
   return emailMap;
 }
 
-function summarizeCountryDiffForAudit(
-  previousState: CanonicalCountryRestrictionsState,
-  nextValue: Sa04CountryRestrictionsValue
-): {
-  previousAllowedCount: number | null;
-  previousTotalCount: number | null;
-  nextAllowedCount: number;
-  nextTotalCount: number;
-  toggledCountryCodes: string[];
-  addedCountryCodes: string[];
-  removedCountryCodes: string[];
-} {
-  const prevCountries = previousState.value?.countries ?? null;
-  const prevByCode = new Map<string, Sa04CountryConfig>();
-  if (prevCountries) {
-    for (const c of prevCountries) {
-      prevByCode.set(c.code, c);
-    }
-  }
-
-  const nextByCode = new Map<string, Sa04CountryConfig>();
-  for (const c of nextValue.countries) {
-    nextByCode.set(c.code, c);
-  }
-
-  const toggledCountryCodes: string[] = [];
-  const addedCountryCodes: string[] = [];
-  const removedCountryCodes: string[] = [];
-
-  for (const nextItem of nextValue.countries) {
-    const prevItem = prevByCode.get(nextItem.code);
-    if (!prevItem) {
-      addedCountryCodes.push(nextItem.code);
-    } else if (
-      prevItem.allowed !== nextItem.allowed ||
-      prevItem.paymentGateway !== nextItem.paymentGateway ||
-      prevItem.currency !== nextItem.currency
-    ) {
-      toggledCountryCodes.push(nextItem.code);
-    }
-  }
-
-  if (prevCountries) {
-    for (const prevItem of prevCountries) {
-      if (!nextByCode.has(prevItem.code)) {
-        removedCountryCodes.push(prevItem.code);
-      }
-    }
-  }
-
-  return {
-    previousAllowedCount: prevCountries
-      ? prevCountries.filter((c) => c.allowed).length
-      : null,
-    previousTotalCount: prevCountries ? prevCountries.length : null,
-    nextAllowedCount: nextValue.countries.filter((c) => c.allowed).length,
-    nextTotalCount: nextValue.countries.length,
-    toggledCountryCodes: toggledCountryCodes.slice(0, 25),
-    addedCountryCodes: addedCountryCodes.slice(0, 25),
-    removedCountryCodes: removedCountryCodes.slice(0, 25),
-  };
-}
-
 export interface SupabaseSuperAdminSa04Service {
   getCanonicalCountryRestrictionsState(): Promise<CanonicalCountryRestrictionsState>;
   evaluateCountryEligibility(countryCode: unknown): Promise<CountryEligibilityResult>;
@@ -555,6 +500,17 @@ export function createSupabaseSuperAdminSa04Service(
         ? await resolveProfileEmailsByIds(adminClient, [state.updatedBy])
         : new Map<string, string>();
 
+      const rawRowForToken: Sa04RawAppSettingRow | null = state.rowExists
+        ? {
+            key: "country_restrictions",
+            value: state.value,
+            is_public: state.isPublic,
+            updated_by: state.updatedBy,
+            created_at: state.createdAt,
+            updated_at: state.updatedAt,
+          }
+        : null;
+
       const item: Sa04AdminSettingItem = {
         key: "country_restrictions",
         titleEn: descriptor.titleEn,
@@ -567,6 +523,7 @@ export function createSupabaseSuperAdminSa04Service(
         updatedByEmail: state.updatedBy ? emailMap.get(state.updatedBy) ?? null : null,
         createdAt: state.createdAt,
         updatedAt: state.updatedAt,
+        versionToken: computeSettingVersionToken(rawRowForToken),
         sourceStatus: state.status,
         validationError:
           state.status === "invalid_config" ? state.errorMessage : null,
@@ -708,6 +665,7 @@ export function createSupabaseSuperAdminSa04Service(
         );
       }
 
+      // Lecture préalable de l'état existant pour capturer previousSourceStatus et calculer expectedUpdatedAt si non fourni
       const existingRead = await readAppSettingRow(adminClient, rawKey);
       if (isReadAppSettingRowFailure(existingRead)) {
         throw new SupabaseAdminSa04Error(
@@ -719,113 +677,88 @@ export function createSupabaseSuperAdminSa04Service(
 
       const previousRow = existingRead.row;
       const previousState = resolveStateFromRow(previousRow);
-      const nowIso = new Date().toISOString();
 
-      const upsertPayload = {
-        key: rawKey,
-        value: valueValidation.data,
-        is_public: isPublic,
-        updated_by: input.actorSession.userId,
-        updated_at: nowIso,
-      };
+      let expectedUpdatedAt: string | null = null;
+      if (input.expectedUpdatedAt !== undefined) {
+        expectedUpdatedAt = input.expectedUpdatedAt ?? null;
+      } else if (input.expectedVersionToken) {
+        const parts = input.expectedVersionToken.split(":");
+        expectedUpdatedAt = parts[0] && parts[0] !== "absent_v0" ? parts[0] : null;
+      } else {
+        expectedUpdatedAt = previousRow?.updated_at ?? null;
+      }
 
-      const { data: savedRow, error: upsertErr } = await adminClient
-        .from("app_settings")
-        .upsert(upsertPayload, { onConflict: "key" })
-        .select("key, value, is_public, updated_by, created_at, updated_at")
-        .single();
+      const expectAbsent = input.expectAbsent ?? (previousRow === null);
 
-      if (upsertErr || !savedRow) {
+      // Appel de la RPC atomique PostgreSQL `public.sa04_update_app_setting_atomic`
+      let rpcData: any = null;
+      let rpcError: any = null;
+      try {
+        const rpcCall = await adminClient.rpc("sa04_update_app_setting_atomic", {
+          p_actor_user_id: input.actorSession.userId,
+          p_key: rawKey,
+          p_value: valueValidation.data,
+          p_is_public: isPublic,
+          p_reason: cleanReason,
+          p_expected_updated_at: expectedUpdatedAt,
+          p_expected_value: previousRow?.value ?? null,
+          p_expected_is_public: previousRow?.is_public ?? null,
+          p_expect_absent: expectAbsent,
+        });
+        rpcData = rpcCall.data;
+        rpcError = rpcCall.error;
+      } catch (err: any) {
+        rpcError = err;
+      }
+
+      // Si la RPC atomique n'est pas encore déployée sur la base distante (ex: PGRST202 / 42883),
+      // nous levons 503 FAIL-CLOSED (zéro fallback non-atomique).
+      if (
+        rpcError ||
+        !rpcData ||
+        typeof rpcData !== "object" ||
+        (rpcData.ok === false && rpcData.statusCode === 42883)
+      ) {
+        const errObj = rpcError ?? rpcData;
+        const errMessage = sanitizeSupabaseAdminError(errObj?.message || errObj || "RPC unavailable");
+        const pgCode = String((errObj as any)?.code ?? "");
+        if (pgCode === "42883" || pgCode === "PGRST202" || /function public\.sa04_update_app_setting_atomic.*does not exist/i.test(errMessage)) {
+          throw new SupabaseAdminSa04Error(
+            "settings/country-restrictions-unavailable",
+            503,
+            "Atomic settings RPC 'sa04_update_app_setting_atomic' is not installed in Supabase DB. Apply migration SA-04_LOT02_FIX01."
+          );
+        }
+        if (rpcData && typeof rpcData === "object" && rpcData.ok === false) {
+          const status = rpcData.statusCode === 409 ? 409 : rpcData.statusCode === 403 ? 403 : 400;
+          throw new SupabaseAdminSa04Error(
+            rpcData.code === "settings/version-conflict" ? "settings/setting-update-failed" : "settings/setting-update-failed",
+            status,
+            rpcData.error || "Atomic setting update rejected by database."
+          );
+        }
         throw new SupabaseAdminSa04Error(
           "settings/setting-update-failed",
           503,
-          `Failed to persist setting '${rawKey}': ${sanitizeSupabaseAdminError(
-            upsertErr ?? "empty response"
-          )}`
+          `Failed to execute atomic setting update RPC: ${errMessage}`
         );
       }
 
-      const auditSummary = summarizeCountryDiffForAudit(
-        previousState,
-        valueValidation.data
-      );
-
-      let auditEventId: string | null = null;
-      try {
-        const auditRecord = await recordSupabaseAdminAuditEvent(adminClient, {
-          actorSession: input.actorSession,
-          action: "admin.settings.update",
-          resourceType: "app_settings",
-          resourceId: rawKey,
-          severity: "info",
-          outcome: "success",
-          capability: "admin.settings.manage",
-          context: {
-            settingKey: rawKey,
-            isPublic,
-            previousSourceStatus: previousState.status,
-            ...auditSummary,
-            ...(cleanReason ? { reason: cleanReason } : {}),
-          },
-        });
-        auditEventId = auditRecord.id;
-      } catch (auditErr) {
-        // Fail-closed strict : toute modification sans trace dans public.audit_logs est annulée
-        try {
-          if (previousRow) {
-            const { error: restoreErr } = await adminClient
-              .from("app_settings")
-              .upsert(
-                {
-                  key: rawKey,
-                  value: previousRow.value,
-                  is_public: previousRow.is_public ?? true,
-                  updated_by: previousRow.updated_by ?? null,
-                  updated_at: previousRow.updated_at ?? nowIso,
-                },
-                { onConflict: "key" }
-              );
-            if (restoreErr) {
-              throw restoreErr;
-            }
-          } else {
-            const { error: deleteErr } = await adminClient
-              .from("app_settings")
-              .delete()
-              .eq("key", rawKey);
-            if (deleteErr) {
-              throw deleteErr;
-            }
-          }
-        } catch (rollbackErr) {
-          throw new SupabaseAdminSa04Error(
-            "admin/rollback-failed",
-            503,
-            `Audit write failed and compensating rollback of app_settings failed: ${sanitizeSupabaseAdminError(
-              rollbackErr
-            )}`
-          );
-        }
-
-        if (auditErr instanceof SupabaseAdminAuditError) {
-          throw new SupabaseAdminSa04Error(
-            "admin/audit-write-failed",
-            503,
-            auditErr.message
-          );
-        }
+      if (rpcData.ok === false) {
+        const httpStatus = Number(rpcData.statusCode) === 409 ? 409 : Number(rpcData.statusCode) === 503 ? 503 : Number(rpcData.statusCode) || 400;
+        const errCode = rpcData.code === "admin/audit-write-failed" ? "admin/audit-write-failed" : "settings/setting-update-failed";
         throw new SupabaseAdminSa04Error(
-          "admin/audit-write-failed",
-          503,
-          `Audit write failed: ${sanitizeSupabaseAdminError(auditErr)}`
+          errCode as any,
+          httpStatus as any,
+          rpcData.error || "Concurrent modification or version conflict detected."
         );
       }
 
-      const typedSaved = savedRow as Sa04RawAppSettingRow;
-      const savedState = resolveStateFromRow(typedSaved);
+      const savedRow = rpcData.setting as Sa04RawAppSettingRow;
+      const savedState = resolveStateFromRow(savedRow);
       const descriptor = SA04_SETTINGS_DESCRIPTORS[rawKey];
-      const emailMap = typedSaved.updated_by
-        ? await resolveProfileEmailsByIds(adminClient, [typedSaved.updated_by])
+      const emailMap = savedRow.updated_by
+        ? await resolveProfileEmailsByIds(adminClient, [savedRow.updated_by])
         : new Map<string, string>();
 
       return {
@@ -836,31 +769,33 @@ export function createSupabaseSuperAdminSa04Service(
           descriptionEn: descriptor.descriptionEn,
           descriptionFr: descriptor.descriptionFr,
           value: savedState.value ?? valueValidation.data,
-          isPublic: Boolean(typedSaved.is_public),
+          isPublic: Boolean(savedRow.is_public),
           updatedBy:
-            typeof typedSaved.updated_by === "string"
-              ? typedSaved.updated_by
+            typeof savedRow.updated_by === "string"
+              ? savedRow.updated_by
               : input.actorSession.userId,
           updatedByEmail:
-            typeof typedSaved.updated_by === "string"
-              ? emailMap.get(typedSaved.updated_by) ?? input.actorSession.email
+            typeof savedRow.updated_by === "string"
+              ? emailMap.get(savedRow.updated_by) ?? input.actorSession.email
               : input.actorSession.email,
           createdAt:
-            typeof typedSaved.created_at === "string"
-              ? typedSaved.created_at
+            typeof savedRow.created_at === "string"
+              ? savedRow.created_at
               : null,
           updatedAt:
-            typeof typedSaved.updated_at === "string"
-              ? typedSaved.updated_at
-              : nowIso,
+            typeof savedRow.updated_at === "string"
+              ? savedRow.updated_at
+              : new Date().toISOString(),
+          versionToken: computeSettingVersionToken(savedRow),
           sourceStatus: "database",
           validationError: null,
           schemaVersion: 1,
         },
         auditRecorded: true,
-        auditEventId,
+        auditEventId: typeof rpcData.auditEventId === "string" ? rpcData.auditEventId : null,
         previousSourceStatus: previousState.status,
       };
     },
   };
 }
+

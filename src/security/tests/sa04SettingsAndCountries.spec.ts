@@ -269,6 +269,96 @@ function createSa04InMemoryEnv() {
         insert: async () => ({ data: null, error: null }),
       };
     },
+    rpc: vi.fn(async (fnName: string, params: Record<string, any>) => {
+      if (fnName === "sa04_update_app_setting_atomic") {
+        if (failAppSettingsRead) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 503,
+              code: "settings/country-restrictions-unavailable",
+              error: "Database error",
+            },
+            error: null,
+          };
+        }
+        const key = params.p_key;
+        const existing = appSettings.get(key) ?? null;
+        const expectAbsent = Boolean(params.p_expect_absent);
+        const expectedUpdatedAt = params.p_expected_updated_at;
+
+        if (expectAbsent && existing !== null) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 409,
+              code: "settings/version-conflict",
+              error: `Setting '${key}' already exists, expected absent.`,
+            },
+            error: null,
+          };
+        }
+
+        if (!expectAbsent && existing !== null && expectedUpdatedAt) {
+          if (existing.updated_at !== expectedUpdatedAt) {
+            return {
+              data: {
+                ok: false,
+                statusCode: 409,
+                code: "settings/version-conflict",
+                error: `Version conflict: expected updated_at '${expectedUpdatedAt}', found '${existing.updated_at}'.`,
+              },
+              error: null,
+            };
+          }
+        }
+
+        if (failAuditInsert) {
+          return {
+            data: {
+              ok: false,
+              statusCode: 503,
+              code: "admin/audit-write-failed",
+              error: "audit_logs write blocked (transaction rolled back)",
+            },
+            error: null,
+          };
+        }
+
+        const now = new Date().toISOString();
+        const nextRow: InMemoryAppSettingRow = {
+          key,
+          value: structuredClone(params.p_value),
+          is_public: Boolean(params.p_is_public),
+          updated_by: params.p_actor_user_id,
+          created_at: existing?.created_at ?? now,
+          updated_at: now,
+        };
+        appSettings.set(key, nextRow);
+
+        const auditId = `audit-${auditLogs.length + 1}`;
+        auditLogs.push({
+          id: auditId,
+          actor_user_id: params.p_actor_user_id,
+          event_type: "admin.settings.update",
+          resource_type: "app_settings",
+          resource_id: key,
+          severity: "info",
+          metadata: { reason: params.p_reason, settingKey: key },
+          created_at: now,
+        });
+
+        return {
+          data: {
+            ok: true,
+            setting: { ...nextRow },
+            auditEventId: auditId,
+          },
+          error: null,
+        };
+      }
+      return { data: null, error: { message: `Unknown RPC function ${fnName}` } };
+    }),
   } as any;
 
   const tokenDirectory = new Map<

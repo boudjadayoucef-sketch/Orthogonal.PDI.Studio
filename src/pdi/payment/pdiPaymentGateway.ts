@@ -1,4 +1,9 @@
 import type { PdiAccountType, PdiSubscriptionPlan } from "../../types/pdiAuthTypes.js";
+import { PDI_DEFAULT_COUNTRIES } from "../data/pdiGeoData.js";
+import {
+  resolveSa04CountryFromCatalog,
+  type Sa04GatewayCurrencyResolution,
+} from "../superadmin/sa04SettingsFoundation.js";
 
 export type PdiPaymentProvider = "slickpay_baridimob" | "paddle";
 
@@ -193,21 +198,23 @@ export const PDI_PRICING_INTERNATIONAL: Record<PdiAccountType, PdiPlanPricing> =
 };
 
 /**
- * Determine payment gateway and pricing configuration based on country code
+ * Résout de façon unique le catalogue tarifaire et la devise de commande
+ * à partir d'un routage SA-04 déjà résolu.
  */
-export function getPaymentConfigForCountry(countryCode: string): {
+export function resolvePaymentConfigFromRouting(
+  routing: Pick<Sa04GatewayCurrencyResolution, "provider" | "orderCurrency">
+): {
   provider: PdiPaymentProvider;
-  currency: "DZD" | "EUR" | "USD";
+  currency: "DZD" | "EUR";
   currencySymbol: string;
   pricingTable: Record<PdiAccountType, PdiPlanPricing>;
 } {
-  const code = (countryCode || "DZ").toUpperCase().trim();
-  if (code === "DZ" || code === "ALGERIA" || code === "ALGÉRIE") {
+  if (routing.provider === "slickpay_baridimob") {
     return {
       provider: "slickpay_baridimob",
       currency: "DZD",
       currencySymbol: "DZD",
-      pricingTable: PDI_PRICING_DZD
+      pricingTable: PDI_PRICING_DZD,
     };
   }
 
@@ -215,8 +222,26 @@ export function getPaymentConfigForCountry(countryCode: string): {
     provider: "paddle",
     currency: "EUR",
     currencySymbol: "€",
-    pricingTable: PDI_PRICING_INTERNATIONAL
+    pricingTable: PDI_PRICING_INTERNATIONAL,
   };
+}
+
+/**
+ * Determine payment gateway and pricing configuration based on a strict ISO alpha-2 country code.
+ * Uses the single canonical SA-04 resolver (`resolveSa04CountryFromCatalog`) against `PDI_DEFAULT_COUNTRIES`
+ * without silent `"DZ"` default or non-ISO string aliases.
+ */
+export function getPaymentConfigForCountry(countryCode: string): {
+  provider: PdiPaymentProvider;
+  currency: "DZD" | "EUR" | "USD";
+  currencySymbol: string;
+  pricingTable: Record<PdiAccountType, PdiPlanPricing>;
+} {
+  const resolution = resolveSa04CountryFromCatalog(PDI_DEFAULT_COUNTRIES, countryCode);
+  if (!resolution.ok) {
+    throw new Error((resolution as { error: string }).error);
+  }
+  return resolvePaymentConfigFromRouting(resolution.routing);
 }
 
 /**

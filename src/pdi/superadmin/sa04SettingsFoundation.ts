@@ -65,6 +65,7 @@ export interface Sa04SettingSummary {
   readonly updatedByEmail: string | null;
   readonly createdAt: string | null;
   readonly updatedAt: string | null;
+  readonly versionToken?: string;
   readonly sourceStatus: Sa04SettingsConfigSourceStatus;
   readonly schemaVersion: 1;
 }
@@ -560,3 +561,144 @@ export function resolveSa04GatewayAndCurrency(
         : null,
   };
 }
+
+export type CanonicalCountryCodeNormalizationResult =
+  | {
+      readonly ok: true;
+      readonly code: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: "country/invalid-code";
+      readonly error: string;
+    };
+
+/**
+ * Normalisation et validation déterministe d'un code pays ISO alpha-2 :
+ * - Chaîne obligatoire non vide (aucune déduction IP/locale ni valeur par défaut silencieuse)
+ * - Suppression des espaces périphériques et mise en majuscules
+ * - Validation stricte ISO alpha-2 (`^[A-Z]{2}$`, rejet des chaînes vides, ambiguës ou noms complets)
+ */
+export function normalizeCanonicalCountryCode(
+  rawCountryCode: unknown
+): CanonicalCountryCodeNormalizationResult {
+  if (typeof rawCountryCode !== "string") {
+    return {
+      ok: false,
+      code: "country/invalid-code",
+      error: "Invalid or missing countryCode parameter (2-letter ISO alpha-2 code required).",
+    };
+  }
+
+  const trimmed = rawCountryCode.trim();
+  if (!COUNTRY_CODE_REGEX.test(trimmed)) {
+    return {
+      ok: false,
+      code: "country/invalid-code",
+      error: "Invalid countryCode parameter (2-letter ISO alpha-2 code required).",
+    };
+  }
+
+  return {
+    ok: true,
+    code: trimmed.toUpperCase(),
+  };
+}
+
+/**
+ * Vérifie que le nom de pays éventuellement envoyé par le client ne contredit pas
+ * le nom canonique dérivé du code ISO côté serveur.
+ */
+export function doesClientCountryNameMatch(
+  rawClientCountryName: unknown,
+  canonicalCountryName: string
+): boolean {
+  if (rawClientCountryName === undefined || rawClientCountryName === null) {
+    return true;
+  }
+  if (typeof rawClientCountryName !== "string") {
+    return false;
+  }
+  const trimmed = rawClientCountryName.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  return (
+    trimmed.toLocaleLowerCase("fr") ===
+    canonicalCountryName.trim().toLocaleLowerCase("fr")
+  );
+}
+
+export type CanonicalCountryCatalogResolutionResult =
+  | {
+      readonly ok: true;
+      readonly country: Sa04CountryConfig;
+      readonly countryCode: string;
+      readonly countryName: string;
+      readonly routing: Sa04GatewayCurrencyResolution;
+    }
+  | {
+      readonly ok: false;
+      readonly statusCode: 400 | 403;
+      readonly code:
+        | "country/invalid-code"
+        | "country/name-mismatch"
+        | "country/not-allowed";
+      readonly error: string;
+      readonly country: Sa04CountryConfig | null;
+    };
+
+/**
+ * Résolveur métier canonique unique pays -> éligibilité, nom canonique, passerelle et devise.
+ * Utilisé à l'identique par /api/public/countries, l'inscription, les commandes et la config paiement.
+ */
+export function resolveSa04CountryFromCatalog(
+  countries: readonly Sa04CountryConfig[],
+  rawCountryCode: unknown,
+  options: { clientCountryName?: unknown } = {}
+): CanonicalCountryCatalogResolutionResult {
+  const normalized = normalizeCanonicalCountryCode(rawCountryCode);
+  if (!normalized.ok) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "country/invalid-code",
+      error: (normalized as { error: string }).error,
+      country: null,
+    };
+  }
+
+  const matchedCountry =
+    countries.find((item) => item.code.toUpperCase() === normalized.code) ?? null;
+
+  if (!matchedCountry || matchedCountry.allowed !== true) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: "country/not-allowed",
+      error: `Service registration and orders are currently unavailable for country '${normalized.code}'.`,
+      country: matchedCountry,
+    };
+  }
+
+  if (
+    !doesClientCountryNameMatch(options.clientCountryName, matchedCountry.name)
+  ) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "country/name-mismatch",
+      error: `Client-supplied country '${String(options.clientCountryName)}' does not match canonical country '${matchedCountry.name}' for code '${matchedCountry.code}'.`,
+      country: matchedCountry,
+    };
+  }
+
+  return {
+    ok: true,
+    country: matchedCountry,
+    countryCode: matchedCountry.code,
+    countryName: matchedCountry.name,
+    routing: resolveSa04GatewayAndCurrency(matchedCountry),
+  };
+}
+

@@ -200,6 +200,12 @@ function sendClassifiedServerError(
       code: err.code,
     });
   }
+  if (err instanceof SupabaseAdminSa04Error) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+    });
+  }
   const classified = classifyServerDatabaseError(err);
   if (classified) {
     return res.status(classified.httpStatus).json({
