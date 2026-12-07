@@ -1,7 +1,7 @@
 -- =============================================================================
--- ORTHOGONAL PD&I STUDIO — SA-04 LOT 02 FIX-01 R3 (WORKFLOW 4.3)
+-- ORTHOGONAL PD&I STUDIO — SA-04 LOT 02 FIX-01 R4 (WORKFLOW 4.3)
 -- Migration additive : Atomicité PostgreSQL Settings/Audit & Concurrence Optimiste
--- Version R3 Hardened (PostgreSQL 17 compliant, syntax and ACL corrections)
+-- Version R4 Hardened (PostgreSQL 17 compliant, strict ACL & exception-free JSONB validation)
 -- =============================================================================
 -- Portée stricte (ADDITIVE ONLY) :
 --   - Ne modifie et ne rejoue aucune migration historique (MIG-02, MIG-06, SA-03).
@@ -27,22 +27,22 @@ BEGIN;
 DO $$
 BEGIN
   IF to_regclass('public.app_settings') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 PRECHECK FAILED: table public.app_settings is missing.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 PRECHECK FAILED: table public.app_settings is missing.'
       USING ERRCODE = '55000';
   END IF;
 
   IF to_regclass('public.audit_logs') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 PRECHECK FAILED: table public.audit_logs is missing.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 PRECHECK FAILED: table public.audit_logs is missing.'
       USING ERRCODE = '55000';
   END IF;
 
   IF to_regclass('public.profiles') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 PRECHECK FAILED: table public.profiles is missing.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 PRECHECK FAILED: table public.profiles is missing.'
       USING ERRCODE = '55000';
   END IF;
 
   IF to_regclass('auth.users') IS NULL OR to_regprocedure('auth.role()') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 PRECHECK FAILED: auth.users or auth.role() is missing.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 PRECHECK FAILED: auth.users or auth.role() is missing.'
       USING ERRCODE = '55000';
   END IF;
 END
@@ -165,7 +165,7 @@ BEGIN
     );
   END IF;
 
-  -- 4. Validation structurelle SQL en profondeur de `p_value`
+  -- 4. Validation structurelle SQL en profondeur de `p_value` (FIX B : branches séquentielles sans exception)
   IF p_value IS NULL OR jsonb_typeof(p_value) <> 'object' THEN
     RETURN jsonb_build_object(
       'ok', false,
@@ -188,31 +188,25 @@ BEGIN
     );
   END IF;
 
-  -- Validation stricte de version (nombre JSON 1 uniquement, rejet chaînes, décimaux non entiers, booléens, etc.)
-  IF NOT (p_value ? 'version')
-     OR jsonb_typeof(p_value -> 'version') <> 'number'
-     OR (p_value -> 'version')::numeric <> 1::numeric
-     OR (p_value -> 'version')::numeric <> trunc((p_value -> 'version')::numeric)
-  THEN
-    RETURN jsonb_build_object(
-      'ok', false,
-      'statusCode', 400,
-      'code', 'settings/invalid-payload',
-      'error', 'country_restrictions.version must strictly equal JSON number 1.'
-    );
+  -- Validation stricte de version (nombre JSON 1 uniquement, rejet chaînes, décimaux, booléens, etc.)
+  IF NOT (p_value ? 'version') THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.version is missing.');
+  END IF;
+  IF jsonb_typeof(p_value -> 'version') <> 'number' THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.version must be a JSON number.');
+  END IF;
+  IF (p_value -> 'version')::numeric <> 1::numeric OR (p_value -> 'version')::numeric <> trunc((p_value -> 'version')::numeric) THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.version must strictly equal integer 1.');
   END IF;
 
-  IF NOT (p_value ? 'countries')
-     OR jsonb_typeof(p_value -> 'countries') <> 'array'
-     OR jsonb_array_length(p_value -> 'countries') = 0
-     OR jsonb_array_length(p_value -> 'countries') > 250
-  THEN
-    RETURN jsonb_build_object(
-      'ok', false,
-      'statusCode', 400,
-      'code', 'settings/invalid-payload',
-      'error', 'country_restrictions.countries must be a non-empty array (max 250 entries).'
-    );
+  IF NOT (p_value ? 'countries') THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.countries is missing.');
+  END IF;
+  IF jsonb_typeof(p_value -> 'countries') <> 'array' THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.countries must be a JSON array.');
+  END IF;
+  IF jsonb_array_length(p_value -> 'countries') = 0 OR jsonb_array_length(p_value -> 'countries') > 250 THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.countries must be a non-empty array (max 250 entries).');
   END IF;
 
   v_next_countries := p_value -> 'countries';
@@ -233,7 +227,12 @@ BEGIN
     FROM jsonb_object_keys(v_country_elem) AS k
     WHERE k NOT IN ('code', 'name', 'flag', 'phoneCode', 'currency', 'currencySymbol', 'paymentGateway', 'allowed', 'defaultCities');
 
-    v_c_code := btrim(COALESCE(v_country_elem ->> 'code', ''));
+    -- code
+    IF NOT (v_country_elem ? 'code') OR jsonb_typeof(v_country_elem -> 'code') <> 'string' THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'Country entry requires a string code property.');
+    END IF;
+    v_c_code := btrim(v_country_elem ->> 'code');
+
     IF v_extra_keys IS NOT NULL AND array_length(v_extra_keys, 1) > 0 THEN
       RETURN jsonb_build_object(
         'ok', false,
@@ -316,7 +315,7 @@ BEGIN
       );
     END IF;
 
-    -- defaultCities (stricte validation : tableau JSON, chaque élément chaîne JSON non vide, pas de doublons)
+    -- defaultCities (stricte validation sans exception)
     IF NOT (v_country_elem ? 'defaultCities') OR jsonb_typeof(v_country_elem -> 'defaultCities') <> 'array' OR jsonb_array_length(v_country_elem -> 'defaultCities') = 0 THEN
       RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a non-empty defaultCities array.', v_c_code));
     END IF;
@@ -565,7 +564,7 @@ GRANT EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(
 ) TO service_role;
 
 -- -----------------------------------------------------------------------------
--- 3. AUTO-VÉRIFICATION TRANSACTIONNELLE POST-DDL AVANT COMMIT (R3 HARDENED)
+-- 3. AUTO-VÉRIFICATION TRANSACTIONNELLE POST-DDL AVANT COMMIT (R4 HARDENED - FIX A)
 -- -----------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -585,7 +584,7 @@ BEGIN
     AND p.proname = 'sa04_update_app_setting_atomic';
 
   IF v_fn_count <> 1 THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 VERIFICATION FAILED: expected exactly 1 definition of public.sa04_update_app_setting_atomic (found %).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: expected exactly 1 definition of public.sa04_update_app_setting_atomic (found %).',
       v_fn_count
       USING ERRCODE = '55000';
   END IF;
@@ -602,19 +601,18 @@ BEGIN
     AND p.proname = 'sa04_update_app_setting_atomic';
 
   IF v_proc.prosecdef IS DISTINCT FROM true THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 VERIFICATION FAILED: public.sa04_update_app_setting_atomic must be SECURITY DEFINER.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: public.sa04_update_app_setting_atomic must be SECURITY DEFINER.'
       USING ERRCODE = '55000';
   END IF;
 
   IF NOT ('search_path=pg_catalog, public, auth' = ANY(v_proc.proconfig)) THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 VERIFICATION FAILED: public.sa04_update_app_setting_atomic lacks search_path=pg_catalog, public, auth.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: public.sa04_update_app_setting_atomic lacks search_path=pg_catalog, public, auth.'
       USING ERRCODE = '55000';
   END IF;
 
-  -- Vérification stricte des ACLs via aclexplode (Correction B R3) sans utiliser de colonnes inexistantes
+  -- 1. Inspection rigoureuse de proacl via aclexplode()
   IF v_proc.proacl IS NOT NULL THEN
     FOR v_acl_item IN SELECT * FROM pg_catalog.aclexplode(v_proc.proacl) LOOP
-      -- grantee 0 représente PUBLIC dans PostgreSQL
       IF v_acl_item.grantee = 0 AND v_acl_item.privilege_type = 'EXECUTE' THEN
         v_has_public_exec := true;
       END IF;
@@ -630,13 +628,35 @@ BEGIN
     END LOOP;
   END IF;
 
+  -- 2. Vérification des privilèges effectifs via has_function_privilege() pour robustesse maximale
+  BEGIN
+    IF pg_catalog.to_regrole('anon') IS NOT NULL AND pg_catalog.has_function_privilege('anon', v_proc.oid, 'EXECUTE') THEN
+      v_has_anon_exec := true;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END;
+
+  BEGIN
+    IF pg_catalog.to_regrole('authenticated') IS NOT NULL AND pg_catalog.has_function_privilege('authenticated', v_proc.oid, 'EXECUTE') THEN
+      v_has_auth_exec := true;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END;
+
+  BEGIN
+    IF pg_catalog.to_regrole('service_role') IS NOT NULL AND pg_catalog.has_function_privilege('service_role', v_proc.oid, 'EXECUTE') THEN
+      v_has_service_exec := true;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END;
+
   IF v_has_public_exec OR v_has_anon_exec OR v_has_auth_exec THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 VERIFICATION FAILED: PUBLIC, anon, or authenticated must NOT have EXECUTE on public.sa04_update_app_setting_atomic.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: PUBLIC, anon, or authenticated must NOT have EXECUTE on public.sa04_update_app_setting_atomic.'
       USING ERRCODE = '55000';
   END IF;
 
   IF NOT v_has_service_exec THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 VERIFICATION FAILED: service_role must have explicit EXECUTE privilege on public.sa04_update_app_setting_atomic.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: service_role must have explicit EXECUTE privilege on public.sa04_update_app_setting_atomic.'
       USING ERRCODE = '55000';
   END IF;
 
@@ -650,7 +670,7 @@ BEGIN
   IF v_app_settings_cols IS DISTINCT FROM ARRAY[
     'key', 'value', 'is_public', 'updated_by', 'created_at', 'updated_at'
   ]::text[] THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R3 VERIFICATION FAILED: public.app_settings columns must remain unchanged (%).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: public.app_settings columns must remain unchanged (%).',
       v_app_settings_cols
       USING ERRCODE = '55000';
   END IF;
