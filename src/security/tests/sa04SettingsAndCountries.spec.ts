@@ -8,10 +8,12 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { PGlite } from "@electric-sql/pglite";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { startServer, type StartedPdiServer } from "../../../server.ts";
+import { MIG06_MIGRATION_FILES } from "../../db/supabaseSchema.ts";
 import { PDI_DEFAULT_COUNTRIES } from "../../pdi/data/pdiGeoData.ts";
 import {
   cloneDefaultCountryRestrictionsValue,
@@ -1312,6 +1314,525 @@ describe("SA-04 LOT 02 — Settings Management, Country Restrictions & Portabili
         expect(src).not.toContain("vercelHandler");
         expect(src).not.toContain("firebase-admin");
       }
+    });
+  });
+
+  // =========================================================================
+  // 6. TESTS D'INTÉGRATION POSTGRESQL RÉELS (PGLITE WASM) — SA-04 FIX-01 R5
+  // =========================================================================
+  describe("9.6 PostgreSQL réel local (PGlite) — Migration R5, ACL Fail-Closed, JSONB sans exception & Atomicité", () => {
+    const MIGRATION_PATH = path.join(
+      ROOT,
+      "docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql"
+    );
+
+    async function createBootstrappedSa04Pg(): Promise<PGlite> {
+      const db = new PGlite();
+      await db.exec(`
+        CREATE ROLE anon NOLOGIN;
+        CREATE ROLE authenticated NOLOGIN;
+        CREATE ROLE service_role NOLOGIN BYPASSRLS;
+        CREATE ROLE authenticator NOINHERIT NOLOGIN;
+        GRANT anon, authenticated, service_role TO authenticator;
+
+        CREATE SCHEMA IF NOT EXISTS auth;
+        CREATE TABLE auth.users (
+          id uuid PRIMARY KEY,
+          email text UNIQUE,
+          email_confirmed_at timestamptz
+        );
+        CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+          SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+        $$;
+        CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$
+          SELECT COALESCE(NULLIF(current_setting('request.jwt.claim.role', true), ''), 'anon');
+        $$;
+
+        CREATE SCHEMA IF NOT EXISTS storage;
+        CREATE TABLE storage.buckets (
+          id text PRIMARY KEY,
+          name text NOT NULL,
+          public boolean NOT NULL DEFAULT false,
+          file_size_limit bigint,
+          allowed_mime_types text[]
+        );
+        CREATE TABLE storage.objects (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          bucket_id text NOT NULL REFERENCES storage.buckets(id),
+          name text NOT NULL,
+          owner uuid,
+          created_at timestamptz DEFAULT now()
+        );
+        ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+        CREATE OR REPLACE FUNCTION storage.foldername(name text) RETURNS text[] LANGUAGE sql IMMUTABLE AS $$
+          SELECT string_to_array(name, '/');
+        $$;
+
+        GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+        GRANT USAGE ON SCHEMA storage TO authenticated, service_role;
+
+        CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+        RETURNS event_trigger
+        LANGUAGE plpgsql
+        SECURITY DEFINER
+        SET search_path = pg_catalog
+        AS $rls$
+        DECLARE
+          cmd record;
+        BEGIN
+          FOR cmd IN
+            SELECT *
+            FROM pg_event_trigger_ddl_commands()
+            WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+              AND object_type IN ('table', 'partitioned table')
+          LOOP
+            IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') THEN
+              BEGIN
+                EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+              EXCEPTION
+                WHEN OTHERS THEN NULL;
+              END;
+            END IF;
+          END LOOP;
+        END;
+        $rls$;
+        GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO PUBLIC, anon, authenticated;
+        CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable();
+      `);
+
+      for (const relPath of MIG06_MIGRATION_FILES) {
+        const sql = fs.readFileSync(path.join(ROOT, relPath), "utf8");
+        await db.exec(sql);
+      }
+
+      await setPgSession(db, "service_role", null);
+      await db.exec(`
+        INSERT INTO auth.users (id, email, email_confirmed_at) VALUES
+          ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', now()),
+          ('${STAFF_ADMIN_UUID}', 'staff@orthogonal.dz', now()),
+          ('${CLIENT_UUID}', 'client@orthogonal.fr', now()),
+          ('${UNCONFIRMED_SUPER_ADMIN_UUID}', 'unconfirmed@orthogonal.dz', NULL),
+          ('${SUSPENDED_SUPER_ADMIN_UUID}', 'suspended@orthogonal.dz', now());
+
+        INSERT INTO public.profiles (id, email, name, role, status, account_type, subscription_plan) VALUES
+          ('${SUPER_ADMIN_UUID}', '${SUPER_ADMIN_EMAIL}', 'Primary Super Admin', 'super_admin', 'active', 'enterprise', 'lifetime'),
+          ('${STAFF_ADMIN_UUID}', 'staff@orthogonal.dz', 'Staff Admin', 'admin', 'active', 'pro', 'yearly'),
+          ('${CLIENT_UUID}', 'client@orthogonal.fr', 'Client User', 'client', 'active', 'pro', 'yearly'),
+          ('${UNCONFIRMED_SUPER_ADMIN_UUID}', 'unconfirmed@orthogonal.dz', 'Unconfirmed SA', 'super_admin', 'active', 'enterprise', 'yearly'),
+          ('${SUSPENDED_SUPER_ADMIN_UUID}', 'suspended@orthogonal.dz', 'Suspended SA', 'super_admin', 'suspended', 'enterprise', 'yearly');
+      `);
+
+      return db;
+    }
+
+    async function setPgSession(
+      db: PGlite,
+      role: "anon" | "authenticated" | "service_role",
+      uid: string | null,
+      jwtRoleClaim: string = role
+    ) {
+      await db.query("SELECT set_config('request.jwt.claim.role', $1, false)", [jwtRoleClaim]);
+      await db.query("SELECT set_config('request.jwt.claim.sub', $1, false)", [uid ?? ""]);
+      if (role === "service_role") {
+        await db.exec("RESET ROLE;");
+      } else if (role === "authenticated") {
+        await db.exec("SET ROLE authenticated;");
+      } else {
+        await db.exec("SET ROLE anon;");
+      }
+    }
+
+    function extractPostDdlVerificationSql(migrationSql: string): string {
+      const marker = "-- 3. AUTO-VÉRIFICATION TRANSACTIONNELLE POST-DDL AVANT COMMIT";
+      const idx = migrationSql.indexOf(marker);
+      if (idx === -1) {
+        throw new Error("Missing Section 3 verification block in migration SQL");
+      }
+      const afterMarker = migrationSql.slice(idx);
+      const commitIdx = afterMarker.lastIndexOf("COMMIT;");
+      return (commitIdx === -1 ? afterMarker : afterMarker.slice(0, commitIdx)).trim();
+    }
+
+    let db: PGlite;
+    let migrationSql: string;
+    let verificationBlockSql: string;
+
+    beforeAll(async () => {
+      migrationSql = fs.readFileSync(MIGRATION_PATH, "utf8");
+      verificationBlockSql = extractPostDdlVerificationSql(migrationSql);
+      db = await createBootstrappedSa04Pg();
+      // Exécution initiale + ré-exécution idempotente de SA-04_LOT02_FIX01 R5
+      await db.exec(migrationSql);
+      await db.exec(migrationSql);
+    }, 30_000);
+
+    afterAll(async () => {
+      if (db) {
+        await db.close();
+      }
+    });
+
+    beforeEach(async () => {
+      await setPgSession(db, "service_role", null);
+      await db.exec("DELETE FROM public.audit_logs;");
+      await db.exec("DELETE FROM public.app_settings;");
+    });
+
+    it("vérifie les attributs PostgreSQL (SECURITY DEFINER, search_path, proacl non-null, RLS inchangé) et interdit PUBLIC/anon/authenticated", async () => {
+      expect(migrationSql).not.toMatch(/EXCEPTION\s+WHEN\s+OTHERS\s+THEN\s+NULL/i);
+
+      const procRes = await db.query<{
+        prosecdef: boolean;
+        proconfig: string[];
+        proacl: string | null;
+        identity_args: string;
+      }>(`
+        SELECT
+          p.prosecdef,
+          p.proconfig,
+          p.proacl::text AS proacl,
+          pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public'
+          AND p.proname = 'sa04_update_app_setting_atomic';
+      `);
+      expect(procRes.rows).toHaveLength(1);
+      expect(procRes.rows[0].prosecdef).toBe(true);
+      expect(procRes.rows[0].proconfig).toEqual(["search_path=pg_catalog, public, auth"]);
+      expect(procRes.rows[0].proacl).not.toBeNull();
+
+      const aclRes = await db.query<{
+        grantee_oid: number;
+        grantee_name: string | null;
+        privilege_type: string;
+        is_grantable: boolean;
+      }>(`
+        SELECT
+          a.grantee::integer AS grantee_oid,
+          CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE r.rolname END AS grantee_name,
+          a.privilege_type,
+          a.is_grantable
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) AS a
+        LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+        WHERE n.nspname = 'public'
+          AND p.proname = 'sa04_update_app_setting_atomic'
+        ORDER BY grantee_oid;
+      `);
+
+      const grantees = aclRes.rows.map((r) => r.grantee_name);
+      expect(grantees).not.toContain("PUBLIC");
+      expect(grantees).not.toContain("anon");
+      expect(grantees).not.toContain("authenticated");
+      expect(grantees).not.toContain("authenticator");
+      const serviceAcl = aclRes.rows.find((r) => r.grantee_name === "service_role");
+      expect(serviceAcl).toBeDefined();
+      expect(serviceAcl?.privilege_type).toBe("EXECUTE");
+      expect(serviceAcl?.is_grantable).toBe(false);
+
+      const effRes = await db.query<{
+        anon_exec: boolean;
+        auth_exec: boolean;
+        service_exec: boolean;
+      }>(`
+        SELECT
+          pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_exec,
+          pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE') AS auth_exec,
+          pg_catalog.has_function_privilege('service_role', p.oid, 'EXECUTE') AS service_exec
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proname = 'sa04_update_app_setting_atomic';
+      `);
+      expect(effRes.rows[0]).toEqual({
+        anon_exec: false,
+        auth_exec: false,
+        service_exec: true,
+      });
+
+      const validPayload = JSON.stringify(cloneDefaultCountryRestrictionsValue());
+
+      // Exécution réelle sous anon -> permission denied
+      await setPgSession(db, "anon", null);
+      await expect(
+        db.query(
+          "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb)",
+          [SUPER_ADMIN_UUID, validPayload]
+        )
+      ).rejects.toThrow(/permission denied/i);
+
+      // Exécution réelle sous authenticated (même avec claim JWT spoofé 'service_role') -> permission denied
+      await setPgSession(db, "authenticated", SUPER_ADMIN_UUID, "service_role");
+      await expect(
+        db.query(
+          "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb)",
+          [SUPER_ADMIN_UUID, validPayload]
+        )
+      ).rejects.toThrow(/permission denied/i);
+
+      // Exécution sans rôle PG restreint mais claim JWT 'authenticated' -> erreur 42501 interne
+      await setPgSession(db, "service_role", SUPER_ADMIN_UUID, "authenticated");
+      await expect(
+        db.query(
+          "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb)",
+          [SUPER_ADMIN_UUID, validPayload]
+        )
+      ).rejects.toThrow(/strictly restricted to service_role/i);
+    });
+
+    it("échoue en fail-closed si PUBLIC/anon/authenticated/role-inattendu/WITH GRANT OPTION ou escalade NOINHERIT/INHERIT est présent", async () => {
+      const isoDb = await createBootstrappedSa04Pg();
+      try {
+        await isoDb.exec(migrationSql);
+
+        const scenarios: Array<{ label: string; sql: string; cleanupSql: string }> = [
+          {
+            label: "GRANT EXECUTE TO PUBLIC",
+            sql: "GRANT EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) TO PUBLIC;",
+            cleanupSql: "REVOKE EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) FROM PUBLIC;",
+          },
+          {
+            label: "GRANT EXECUTE TO authenticated",
+            sql: "GRANT EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) TO authenticated;",
+            cleanupSql: "REVOKE EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) FROM authenticated;",
+          },
+          {
+            label: "GRANT EXECUTE TO authenticator (unexpected grantee)",
+            sql: "GRANT EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) TO authenticator;",
+            cleanupSql: "REVOKE EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) FROM authenticator;",
+          },
+          {
+            label: "GRANT service_role TO authenticated WITH INHERIT FALSE (SET ROLE escalation)",
+            sql: "GRANT service_role TO authenticated WITH INHERIT FALSE, SET TRUE;",
+            cleanupSql: "REVOKE service_role FROM authenticated;",
+          },
+          {
+            label: "GRANT service_role TO anon WITH INHERIT TRUE",
+            sql: "GRANT service_role TO anon WITH INHERIT TRUE;",
+            cleanupSql: "REVOKE service_role FROM anon;",
+          },
+          {
+            label: "GRANT EXECUTE TO service_role WITH GRANT OPTION",
+            sql: "GRANT EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) TO service_role WITH GRANT OPTION;",
+            cleanupSql:
+              "REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) FROM service_role;",
+          },
+        ];
+
+        for (const scenario of scenarios) {
+          await isoDb.exec(scenario.sql);
+          await expect(
+            isoDb.exec(verificationBlockSql),
+            `Expected fail-closed verification error for: ${scenario.label}`
+          ).rejects.toThrow(/SA-04 FIX-01 R5 VERIFICATION FAILED/i);
+          await isoDb.exec(scenario.cleanupSql);
+          // Confirmer que la vérification repasse après nettoyage
+          await isoDb.exec(verificationBlockSql);
+        }
+
+        // Tester proacl IS NULL (ACL par défaut PostgreSQL = EXECUTE pour PUBLIC)
+        const fnCreateStart = migrationSql.indexOf(
+          "CREATE OR REPLACE FUNCTION public.sa04_update_app_setting_atomic"
+        );
+        const fnCreateEnd = migrationSql.indexOf(
+          "REVOKE ALL ON FUNCTION public.sa04_update_app_setting_atomic"
+        );
+        const fnOnlySql = migrationSql.slice(fnCreateStart, fnCreateEnd).trim();
+        await isoDb.exec(
+          "DROP FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean);"
+        );
+        await isoDb.exec(fnOnlySql);
+        await expect(
+          isoDb.exec(verificationBlockSql),
+          "Expected fail-closed verification error when proacl IS NULL"
+        ).rejects.toThrow(/proacl is NULL/i);
+      } finally {
+        await isoDb.close();
+      }
+    }, 30_000);
+
+    it("valide séquentiellement tout payload JSONB malformé sans lever d'exception SQL brute (FIX B)", async () => {
+      await setPgSession(db, "service_role", null);
+      const baseCountries = cloneDefaultCountryRestrictionsValue().countries;
+      const validDz = baseCountries[0];
+
+      const malformedPayloads: Array<{ label: string; payload: unknown }> = [
+        { label: "null payload", payload: null },
+        { label: "array root", payload: [validDz] },
+        { label: "scalar root", payload: "bad" },
+        { label: "unknown root key", payload: { version: 1, countries: [validDz], extra: true } },
+        { label: "missing version", payload: { countries: [validDz] } },
+        { label: "string version", payload: { version: "1", countries: [validDz] } },
+        { label: "decimal version", payload: { version: 1.5, countries: [validDz] } },
+        { label: "boolean version", payload: { version: true, countries: [validDz] } },
+        { label: "null version", payload: { version: null, countries: [validDz] } },
+        { label: "countries object", payload: { version: 1, countries: {} } },
+        { label: "countries empty", payload: { version: 1, countries: [] } },
+        { label: "country scalar element", payload: { version: 1, countries: [123] } },
+        { label: "unknown country key", payload: { version: 1, countries: [{ ...validDz, hack: 1 }] } },
+        { label: "lowercase code", payload: { version: 1, countries: [{ ...validDz, code: "dz" }] } },
+        { label: "duplicate code", payload: { version: 1, countries: [validDz, validDz] } },
+        { label: "numeric name", payload: { version: 1, countries: [{ ...validDz, name: 123 }] } },
+        { label: "empty name", payload: { version: 1, countries: [{ ...validDz, name: "   " }] } },
+        { label: "numeric phoneCode", payload: { version: 1, countries: [{ ...validDz, phoneCode: 213 }] } },
+        { label: "invalid currency", payload: { version: 1, countries: [{ ...validDz, currency: 978 }] } },
+        { label: "mismatched currencySymbol", payload: { version: 1, countries: [{ ...validDz, currencySymbol: "€" }] } },
+        { label: "inconsistent gateway/currency", payload: { version: 1, countries: [{ ...validDz, paymentGateway: "paddle" }] } },
+        { label: "coerced string allowed", payload: { version: 1, countries: [{ ...validDz, allowed: "true" }] } },
+        { label: "defaultCities number", payload: { version: 1, countries: [{ ...validDz, defaultCities: 123 }] } },
+        { label: "defaultCities null", payload: { version: 1, countries: [{ ...validDz, defaultCities: null }] } },
+        { label: "defaultCities empty array", payload: { version: 1, countries: [{ ...validDz, defaultCities: [] }] } },
+        { label: "defaultCities numeric element", payload: { version: 1, countries: [{ ...validDz, defaultCities: [123] }] } },
+        { label: "defaultCities null element", payload: { version: 1, countries: [{ ...validDz, defaultCities: [null] }] } },
+        { label: "defaultCities empty string", payload: { version: 1, countries: [{ ...validDz, defaultCities: ["  "] }] } },
+        { label: "defaultCities case-insensitive duplicate", payload: { version: 1, countries: [{ ...validDz, defaultCities: ["Algiers", "algiers"] }] } },
+      ];
+
+      for (const item of malformedPayloads) {
+        const res = await db.query<{ res: { ok: boolean; statusCode: number; code: string } }>(
+          "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'bad payload test') AS res",
+          [SUPER_ADMIN_UUID, item.payload === null ? null : JSON.stringify(item.payload)]
+        );
+        expect(res.rows[0].res.ok, `Expected rejection for ${item.label}`).toBe(false);
+        expect(res.rows[0].res.statusCode, `Expected 400 for ${item.label}`).toBe(400);
+        expect(res.rows[0].res.code, `Expected settings/invalid-payload for ${item.label}`).toBe(
+          "settings/invalid-payload"
+        );
+      }
+
+      const counts = await db.query<{ settings_cnt: number; audit_cnt: number }>(`
+        SELECT
+          (SELECT count(*)::integer FROM public.app_settings) AS settings_cnt,
+          (SELECT count(*)::integer FROM public.audit_logs) AS audit_cnt;
+      `);
+      expect(counts.rows[0]).toEqual({ settings_cnt: 0, audit_cnt: 0 });
+    });
+
+    it("garantit l'atomicité PostgreSQL app_settings + audit_logs, le contrôle de concurrence optimiste (409) et le ROLLBACK réel si audit_logs échoue", async () => {
+      await setPgSession(db, "service_role", null);
+      const initialVal = cloneDefaultCountryRestrictionsValue();
+
+      // 1. Acteurs non autorisés rejetés (403) sans aucune écriture
+      for (const badActorId of [
+        null,
+        CLIENT_UUID,
+        STAFF_ADMIN_UUID,
+        UNCONFIRMED_SUPER_ADMIN_UUID,
+        SUSPENDED_SUPER_ADMIN_UUID,
+      ]) {
+        const deniedRes = await db.query<{ res: { ok: boolean; statusCode: number; code: string } }>(
+          "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'actor check') AS res",
+          [badActorId, JSON.stringify(initialVal)]
+        );
+        expect(deniedRes.rows[0].res.ok).toBe(false);
+        expect(deniedRes.rows[0].res.statusCode).toBe(403);
+        expect(deniedRes.rows[0].res.code).toBe("admin/unverified-actor-session");
+      }
+
+      // 2. Création initiale (default_fallback -> database)
+      const createRes = await db.query<{
+        res: {
+          ok: boolean;
+          statusCode: number;
+          previousSourceStatus: string;
+          auditEventId: string;
+          setting: { key: string; updated_at: string; is_public: boolean; updated_by: string };
+        };
+      }>(
+        "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'Initial SA-04 R5 write', NULL, NULL, NULL, true) AS res",
+        [SUPER_ADMIN_UUID, JSON.stringify(initialVal)]
+      );
+      expect(createRes.rows[0].res.ok).toBe(true);
+      expect(createRes.rows[0].res.statusCode).toBe(200);
+      expect(createRes.rows[0].res.previousSourceStatus).toBe("default_fallback");
+      expect(createRes.rows[0].res.setting.updated_by).toBe(SUPER_ADMIN_UUID);
+
+      const firstUpdatedAt = createRes.rows[0].res.setting.updated_at;
+
+      // 3. Conflit de concurrence si p_expect_absent=true ou expected_updated_at obsolète -> 409
+      const conflictAbsent = await db.query<{ res: { ok: boolean; statusCode: number; code: string } }>(
+        "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'race', NULL, NULL, NULL, true) AS res",
+        [SUPER_ADMIN_UUID, JSON.stringify(initialVal)]
+      );
+      expect(conflictAbsent.rows[0].res.statusCode).toBe(409);
+      expect(conflictAbsent.rows[0].res.code).toBe("settings/version-conflict");
+
+      const conflictStale = await db.query<{ res: { ok: boolean; statusCode: number; code: string } }>(
+        "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'stale', '2020-01-01T00:00:00Z'::timestamptz, NULL, NULL, false) AS res",
+        [SUPER_ADMIN_UUID, JSON.stringify(initialVal)]
+      );
+      expect(conflictStale.rows[0].res.statusCode).toBe(409);
+      expect(conflictStale.rows[0].res.code).toBe("settings/version-conflict");
+
+      // 4. Mise à jour valide avec expected_updated_at exact
+      const updatedVal = {
+        version: 1 as const,
+        countries: initialVal.countries.map((c) =>
+          c.code === "FR" ? { ...c, allowed: true } : c
+        ),
+      };
+      const updateRes = await db.query<{
+        res: { ok: boolean; statusCode: number; previousSourceStatus: string; setting: { updated_at: string } };
+      }>(
+        "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'Enable FR', $3::timestamptz, NULL, NULL, false) AS res",
+        [SUPER_ADMIN_UUID, JSON.stringify(updatedVal), firstUpdatedAt]
+      );
+      expect(updateRes.rows[0].res.ok).toBe(true);
+      expect(updateRes.rows[0].res.previousSourceStatus).toBe("database");
+
+      // 5. Simulation d'échec d'écriture dans `public.audit_logs` via trigger PostgreSQL réel -> ROLLBACK total
+      await db.exec(`
+        CREATE OR REPLACE FUNCTION public.test_fail_audit_insert()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'Simulated audit_logs failure' USING ERRCODE = '42501';
+        END;
+        $$;
+        CREATE TRIGGER trg_test_fail_audit_insert
+        BEFORE INSERT ON public.audit_logs
+        FOR EACH ROW EXECUTE FUNCTION public.test_fail_audit_insert();
+      `);
+
+      const blockedFrVal = {
+        version: 1 as const,
+        countries: initialVal.countries.map((c) =>
+          c.code === "FR" ? { ...c, allowed: false } : c
+        ),
+      };
+
+      try {
+        await expect(
+          db.query(
+            "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'Should rollback', $3::timestamptz, NULL, NULL, false) AS res",
+            [SUPER_ADMIN_UUID, JSON.stringify(blockedFrVal), updateRes.rows[0].res.setting.updated_at]
+          )
+        ).rejects.toThrow(/Simulated audit_logs failure/i);
+      } finally {
+        await db.exec(`
+          DROP TRIGGER IF EXISTS trg_test_fail_audit_insert ON public.audit_logs;
+          DROP FUNCTION IF EXISTS public.test_fail_audit_insert();
+        `);
+      }
+
+      // Vérifier que app_settings est revenu à l'état FR.allowed = true (ROLLBACK atomique réel)
+      const persisted = await db.query<{ value: { countries: Array<{ code: string; allowed: boolean }> } }>(
+        "SELECT value FROM public.app_settings WHERE key = 'country_restrictions'"
+      );
+      const frEntry = persisted.rows[0].value.countries.find((c) => c.code === "FR");
+      expect(frEntry?.allowed).toBe(true);
+
+      // Le Super Admin principal est intact
+      const saRow = await db.query<{ id: string; email: string; role: string; status: string }>(
+        "SELECT id, email, role, status FROM public.profiles WHERE id = $1",
+        [SUPER_ADMIN_UUID]
+      );
+      expect(saRow.rows[0]).toEqual({
+        id: SUPER_ADMIN_UUID,
+        email: SUPER_ADMIN_EMAIL,
+        role: "super_admin",
+        status: "active",
+      });
     });
   });
 });

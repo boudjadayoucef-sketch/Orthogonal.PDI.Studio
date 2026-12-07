@@ -1,7 +1,7 @@
 -- =============================================================================
--- ORTHOGONAL PD&I STUDIO — SA-04 LOT 02 FIX-01 R4 (WORKFLOW 4.3)
+-- ORTHOGONAL PD&I STUDIO — SA-04 LOT 02 FIX-01 R5 (WORKFLOW 4.3)
 -- Migration additive : Atomicité PostgreSQL Settings/Audit & Concurrence Optimiste
--- Version R4 Hardened (PostgreSQL 17 compliant, strict ACL & exception-free JSONB validation)
+-- Version R5 Hardened (PostgreSQL 17 compliant, Fail-Closed ACL & Sequential JSONB)
 -- =============================================================================
 -- Portée stricte (ADDITIVE ONLY) :
 --   - Ne modifie et ne rejoue aucune migration historique (MIG-02, MIG-06, SA-03).
@@ -12,37 +12,50 @@
 --       1. Vérification stricte du rôle `service_role` (JWT + GUC).
 --       2. Vérification autoritative de l'acteur dans `public.profiles` (`super_admin` + `active`)
 --          et `auth.users` (`email_confirmed_at IS NOT NULL`).
---       3. Whitelist de clé (`country_restrictions`), `is_public = true`, validation SQL stricte.
+--       3. Whitelist de clé (`country_restrictions`), `is_public = true`, validation SQL
+--          strictement séquentielle sans exception sur payload JSONB arbitraire.
 --       4. Verrou transactionnel exclusif (`pg_advisory_xact_lock` + `SELECT ... FOR UPDATE`)
 --          et contrôle de concurrence optimiste -> `409 Conflict` (`settings/version-conflict`).
 --       5. Écriture de `public.app_settings` et insertion obligatoire de `public.audit_logs`
 --          dans la même transaction (tout échec d'audit provoque un ROLLBACK natif).
+--   - Auto-vérification pré-COMMIT strictement fail-closed :
+--       * Zéro capture silencieuse d'erreur dans les contrôles ACL
+--       * Inspection `proacl IS NOT NULL`, `aclexplode(COALESCE(proacl, acldefault(...)))`,
+--         `has_function_privilege()`, `pg_has_role()` et `pg_auth_members` (INHERIT + SET ROLE).
 -- =============================================================================
 
 BEGIN;
 
 -- -----------------------------------------------------------------------------
--- 1. PRÉCONTRÔLES DE SCHÉMA REQUIS
+-- 1. PRÉCONTRÔLES DE SCHÉMA ET RÔLES REQUIS (FAIL-CLOSED)
 -- -----------------------------------------------------------------------------
 DO $$
 BEGIN
   IF to_regclass('public.app_settings') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 PRECHECK FAILED: table public.app_settings is missing.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: table public.app_settings is missing.'
       USING ERRCODE = '55000';
   END IF;
 
   IF to_regclass('public.audit_logs') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 PRECHECK FAILED: table public.audit_logs is missing.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: table public.audit_logs is missing.'
       USING ERRCODE = '55000';
   END IF;
 
   IF to_regclass('public.profiles') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 PRECHECK FAILED: table public.profiles is missing.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: table public.profiles is missing.'
       USING ERRCODE = '55000';
   END IF;
 
   IF to_regclass('auth.users') IS NULL OR to_regprocedure('auth.role()') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 PRECHECK FAILED: auth.users or auth.role() is missing.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: auth.users or auth.role() is missing.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF pg_catalog.to_regrole('anon') IS NULL
+     OR pg_catalog.to_regrole('authenticated') IS NULL
+     OR pg_catalog.to_regrole('service_role') IS NULL
+  THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: required roles (anon, authenticated, service_role) must exist.'
       USING ERRCODE = '55000';
   END IF;
 END
@@ -82,7 +95,9 @@ DECLARE
   v_prev_countries jsonb := '[]'::jsonb;
   v_has_prev_countries boolean := false;
   v_next_countries jsonb;
+  v_countries_len integer;
   v_country_elem jsonb;
+  v_version_num numeric;
   v_c_code text;
   v_c_name text;
   v_c_flag text;
@@ -90,8 +105,8 @@ DECLARE
   v_c_currency text;
   v_c_symbol text;
   v_c_gateway text;
-  v_c_allowed boolean;
   v_c_cities jsonb;
+  v_cities_len integer;
   v_city_elem jsonb;
   v_city_val text;
   v_seen_codes text[] := ARRAY[]::text[];
@@ -106,11 +121,14 @@ DECLARE
   v_metadata jsonb;
   v_extra_keys text[];
 BEGIN
-  -- 1. Garde stricte service_role sans dépendance à public.is_service_role() ni current_user
-  IF auth.role() IS DISTINCT FROM 'service_role'
-     OR COALESCE(NULLIF(btrim(current_setting('role', true)), ''), 'none') IN ('authenticated', 'anon')
-  THEN
+  -- 1. Garde stricte service_role (JWT + GUC), sans helper faillible
+  IF auth.role() IS DISTINCT FROM 'service_role' THEN
     RAISE EXCEPTION 'Forbidden: sa04_update_app_setting_atomic is strictly restricted to service_role.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  IF COALESCE(NULLIF(btrim(current_setting('role', true)), ''), 'none') IN ('authenticated', 'anon') THEN
+    RAISE EXCEPTION 'Forbidden: sa04_update_app_setting_atomic cannot run under authenticated or anon session role.'
       USING ERRCODE = '42501';
   END IF;
 
@@ -132,16 +150,39 @@ BEGIN
   FROM public.profiles
   WHERE id = p_actor_user_id;
 
-  IF NOT FOUND
-     OR v_actor_confirmed IS NULL
-     OR v_actor_profile.role <> 'super_admin'
-     OR v_actor_profile.status <> 'active'
-  THEN
+  IF NOT FOUND THEN
     RETURN jsonb_build_object(
       'ok', false,
       'statusCode', 403,
       'code', 'admin/unverified-actor-session',
       'error', 'Forbidden: Verified active super_admin session required.'
+    );
+  END IF;
+
+  IF v_actor_confirmed IS NULL THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'statusCode', 403,
+      'code', 'admin/unverified-actor-session',
+      'error', 'Forbidden: Super admin email confirmation required.'
+    );
+  END IF;
+
+  IF v_actor_profile.role <> 'super_admin' THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'statusCode', 403,
+      'code', 'admin/unverified-actor-session',
+      'error', 'Forbidden: super_admin role required.'
+    );
+  END IF;
+
+  IF v_actor_profile.status <> 'active' THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'statusCode', 403,
+      'code', 'admin/unverified-actor-session',
+      'error', 'Forbidden: Active super_admin status required.'
     );
   END IF;
 
@@ -165,8 +206,19 @@ BEGIN
     );
   END IF;
 
-  -- 4. Validation structurelle SQL en profondeur de `p_value` (FIX B : branches séquentielles sans exception)
-  IF p_value IS NULL OR jsonb_typeof(p_value) <> 'object' THEN
+  -- 4. Validation structurelle SQL strictement séquentielle de `p_value` (FIX B)
+  --    Aucune expression booléenne combinée (AND/OR) ne garde une fonction sensible au type
+  --    afin qu'aucun réordonnancement du planificateur PostgreSQL ne puisse provoquer d'exception.
+  IF p_value IS NULL THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'statusCode', 400,
+      'code', 'settings/invalid-payload',
+      'error', 'country_restrictions value must not be null.'
+    );
+  END IF;
+
+  IF jsonb_typeof(p_value) <> 'object' THEN
     RETURN jsonb_build_object(
       'ok', false,
       'statusCode', 400,
@@ -179,37 +231,47 @@ BEGIN
   FROM jsonb_object_keys(p_value) AS k
   WHERE k NOT IN ('version', 'countries');
 
-  IF v_extra_keys IS NOT NULL AND array_length(v_extra_keys, 1) > 0 THEN
-    RETURN jsonb_build_object(
-      'ok', false,
-      'statusCode', 400,
-      'code', 'settings/invalid-payload',
-      'error', format('country_restrictions value contains unsupported properties: %s', v_extra_keys::text)
-    );
+  IF v_extra_keys IS NOT NULL THEN
+    IF array_length(v_extra_keys, 1) > 0 THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'statusCode', 400,
+        'code', 'settings/invalid-payload',
+        'error', format('country_restrictions value contains unsupported properties: %s', v_extra_keys::text)
+      );
+    END IF;
   END IF;
 
-  -- Validation stricte de version (nombre JSON 1 uniquement, rejet chaînes, décimaux, booléens, etc.)
+  -- Validation stricte de version (nombre JSON entier 1 uniquement)
   IF NOT (p_value ? 'version') THEN
     RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.version is missing.');
   END IF;
   IF jsonb_typeof(p_value -> 'version') <> 'number' THEN
     RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.version must be a JSON number.');
   END IF;
-  IF (p_value -> 'version')::numeric <> 1::numeric OR (p_value -> 'version')::numeric <> trunc((p_value -> 'version')::numeric) THEN
+  v_version_num := (p_value -> 'version')::numeric;
+  IF v_version_num <> 1::numeric THEN
     RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.version must strictly equal integer 1.');
   END IF;
+  IF v_version_num <> trunc(v_version_num) THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.version must be an integer.');
+  END IF;
 
+  -- Validation stricte de countries (tableau non vide, max 250 entrées)
   IF NOT (p_value ? 'countries') THEN
     RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.countries is missing.');
   END IF;
   IF jsonb_typeof(p_value -> 'countries') <> 'array' THEN
     RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.countries must be a JSON array.');
   END IF;
-  IF jsonb_array_length(p_value -> 'countries') = 0 OR jsonb_array_length(p_value -> 'countries') > 250 THEN
-    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.countries must be a non-empty array (max 250 entries).');
-  END IF;
-
   v_next_countries := p_value -> 'countries';
+  v_countries_len := jsonb_array_length(v_next_countries);
+  IF v_countries_len = 0 THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.countries must be a non-empty array.');
+  END IF;
+  IF v_countries_len > 250 THEN
+    RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'country_restrictions.countries cannot exceed 250 entries.');
+  END IF;
 
   FOR v_country_elem IN
     SELECT elem FROM jsonb_array_elements(v_next_countries) AS elem
@@ -227,19 +289,24 @@ BEGIN
     FROM jsonb_object_keys(v_country_elem) AS k
     WHERE k NOT IN ('code', 'name', 'flag', 'phoneCode', 'currency', 'currencySymbol', 'paymentGateway', 'allowed', 'defaultCities');
 
-    -- code
-    IF NOT (v_country_elem ? 'code') OR jsonb_typeof(v_country_elem -> 'code') <> 'string' THEN
+    -- code (obligatoire, chaîne ISO alpha-2 majuscule unique)
+    IF NOT (v_country_elem ? 'code') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'Country entry requires a code property.');
+    END IF;
+    IF jsonb_typeof(v_country_elem -> 'code') <> 'string' THEN
       RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', 'Country entry requires a string code property.');
     END IF;
     v_c_code := btrim(v_country_elem ->> 'code');
 
-    IF v_extra_keys IS NOT NULL AND array_length(v_extra_keys, 1) > 0 THEN
-      RETURN jsonb_build_object(
-        'ok', false,
-        'statusCode', 400,
-        'code', 'settings/invalid-payload',
-        'error', format('Country ''%s'' contains unsupported properties: %s', v_c_code, v_extra_keys::text)
-      );
+    IF v_extra_keys IS NOT NULL THEN
+      IF array_length(v_extra_keys, 1) > 0 THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'statusCode', 400,
+          'code', 'settings/invalid-payload',
+          'error', format('Country ''%s'' contains unsupported properties: %s', v_c_code, v_extra_keys::text)
+        );
+      END IF;
     END IF;
 
     IF v_c_code !~ '^[A-Z]{2}$' THEN
@@ -261,52 +328,119 @@ BEGIN
     END IF;
     v_seen_codes := array_append(v_seen_codes, v_c_code);
 
-    -- name
-    IF NOT (v_country_elem ? 'name') OR jsonb_typeof(v_country_elem -> 'name') <> 'string' OR btrim(v_country_elem ->> 'name') = '' THEN
-      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a valid non-empty string name.', v_c_code));
+    -- name (obligatoire, chaîne 1..80 caractères)
+    IF NOT (v_country_elem ? 'name') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a name property.', v_c_code));
+    END IF;
+    IF jsonb_typeof(v_country_elem -> 'name') <> 'string' THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a string name.', v_c_code));
+    END IF;
+    v_c_name := btrim(v_country_elem ->> 'name');
+    IF char_length(v_c_name) < 1 THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' name must not be empty.', v_c_code));
+    END IF;
+    IF char_length(v_c_name) > 80 THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' name must not exceed 80 characters.', v_c_code));
     END IF;
 
-    -- flag
-    IF NOT (v_country_elem ? 'flag') OR jsonb_typeof(v_country_elem -> 'flag') <> 'string' OR btrim(v_country_elem ->> 'flag') = '' THEN
-      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a valid non-empty string flag.', v_c_code));
+    -- flag (obligatoire, chaîne 1..16 caractères)
+    IF NOT (v_country_elem ? 'flag') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a flag property.', v_c_code));
+    END IF;
+    IF jsonb_typeof(v_country_elem -> 'flag') <> 'string' THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a string flag.', v_c_code));
+    END IF;
+    v_c_flag := btrim(v_country_elem ->> 'flag');
+    IF char_length(v_c_flag) < 1 THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' flag must not be empty.', v_c_code));
+    END IF;
+    IF char_length(v_c_flag) > 16 THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' flag must not exceed 16 characters.', v_c_code));
     END IF;
 
-    -- phoneCode
-    IF NOT (v_country_elem ? 'phoneCode') OR jsonb_typeof(v_country_elem -> 'phoneCode') <> 'string' OR (v_country_elem ->> 'phoneCode') !~ '^\+[0-9]{1,6}$' THEN
+    -- phoneCode (obligatoire, chaîne +digits)
+    IF NOT (v_country_elem ? 'phoneCode') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a phoneCode property.', v_c_code));
+    END IF;
+    IF jsonb_typeof(v_country_elem -> 'phoneCode') <> 'string' THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a string phoneCode.', v_c_code));
+    END IF;
+    v_c_phone := btrim(v_country_elem ->> 'phoneCode');
+    IF v_c_phone !~ '^\+[0-9]{1,6}$' THEN
       RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a valid phoneCode string (e.g. +213).', v_c_code));
     END IF;
 
-    -- currency
-    IF NOT (v_country_elem ? 'currency') OR jsonb_typeof(v_country_elem -> 'currency') <> 'string' OR (v_country_elem ->> 'currency') NOT IN ('DZD', 'EUR', 'USD') THEN
-      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires currency to be DZD, EUR, or USD.', v_c_code));
+    -- currency (obligatoire, DZD | EUR | USD)
+    IF NOT (v_country_elem ? 'currency') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a currency property.', v_c_code));
+    END IF;
+    IF jsonb_typeof(v_country_elem -> 'currency') <> 'string' THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a string currency.', v_c_code));
     END IF;
     v_c_currency := v_country_elem ->> 'currency';
-
-    -- currencySymbol
-    IF NOT (v_country_elem ? 'currencySymbol') OR jsonb_typeof(v_country_elem -> 'currencySymbol') <> 'string' OR btrim(v_country_elem ->> 'currencySymbol') = '' THEN
-      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a valid non-empty currencySymbol.', v_c_code));
+    IF v_c_currency NOT IN ('DZD', 'EUR', 'USD') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires currency to be DZD, EUR, or USD.', v_c_code));
     END IF;
 
-    -- paymentGateway
-    IF NOT (v_country_elem ? 'paymentGateway') OR jsonb_typeof(v_country_elem -> 'paymentGateway') <> 'string' OR (v_country_elem ->> 'paymentGateway') NOT IN ('slickpay_baridimob', 'paddle') THEN
-      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires paymentGateway to be slickpay_baridimob or paddle.', v_c_code));
+    -- currencySymbol (obligatoire, cohérent avec currency)
+    IF NOT (v_country_elem ? 'currencySymbol') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a currencySymbol property.', v_c_code));
+    END IF;
+    IF jsonb_typeof(v_country_elem -> 'currencySymbol') <> 'string' THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a string currencySymbol.', v_c_code));
+    END IF;
+    v_c_symbol := btrim(v_country_elem ->> 'currencySymbol');
+    IF v_c_currency = 'DZD' THEN
+      IF v_c_symbol <> 'DZD' THEN
+        RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' currencySymbol must equal ''DZD'' for currency DZD.', v_c_code));
+      END IF;
+    ELSIF v_c_currency = 'EUR' THEN
+      IF v_c_symbol <> '€' THEN
+        RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' currencySymbol must equal ''€'' for currency EUR.', v_c_code));
+      END IF;
+    ELSIF v_c_currency = 'USD' THEN
+      IF v_c_symbol <> '$' THEN
+        RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' currencySymbol must equal ''$'' for currency USD.', v_c_code));
+      END IF;
+    END IF;
+
+    -- paymentGateway (obligatoire, cohérent avec currency)
+    IF NOT (v_country_elem ? 'paymentGateway') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a paymentGateway property.', v_c_code));
+    END IF;
+    IF jsonb_typeof(v_country_elem -> 'paymentGateway') <> 'string' THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a string paymentGateway.', v_c_code));
     END IF;
     v_c_gateway := v_country_elem ->> 'paymentGateway';
-
-    -- Consistency gateway <-> currency
-    IF (v_c_gateway = 'slickpay_baridimob' AND v_c_currency <> 'DZD')
-       OR (v_c_gateway = 'paddle' AND v_c_currency = 'DZD')
-    THEN
-      RETURN jsonb_build_object(
-        'ok', false,
-        'statusCode', 400,
-        'code', 'settings/invalid-payload',
-        'error', format('Country ''%s'' has inconsistent paymentGateway and currency.', v_c_code)
-      );
+    IF v_c_gateway NOT IN ('slickpay_baridimob', 'paddle') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires paymentGateway to be slickpay_baridimob or paddle.', v_c_code));
     END IF;
 
-    -- allowed
-    IF NOT (v_country_elem ? 'allowed') OR jsonb_typeof(v_country_elem -> 'allowed') <> 'boolean' THEN
+    IF v_c_gateway = 'slickpay_baridimob' THEN
+      IF v_c_currency <> 'DZD' THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'statusCode', 400,
+          'code', 'settings/invalid-payload',
+          'error', format('Country ''%s'' has inconsistent paymentGateway (slickpay_baridimob) and currency (%s).', v_c_code, v_c_currency)
+        );
+      END IF;
+    ELSIF v_c_gateway = 'paddle' THEN
+      IF v_c_currency = 'DZD' THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'statusCode', 400,
+          'code', 'settings/invalid-payload',
+          'error', format('Country ''%s'' has inconsistent paymentGateway (paddle) and currency (DZD).', v_c_code)
+        );
+      END IF;
+    END IF;
+
+    -- allowed (obligatoire, booléen JSON strict)
+    IF NOT (v_country_elem ? 'allowed') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires an allowed property.', v_c_code));
+    END IF;
+    IF jsonb_typeof(v_country_elem -> 'allowed') <> 'boolean' THEN
       RETURN jsonb_build_object(
         'ok', false,
         'statusCode', 400,
@@ -315,25 +449,39 @@ BEGIN
       );
     END IF;
 
-    -- defaultCities (stricte validation sans exception)
-    IF NOT (v_country_elem ? 'defaultCities') OR jsonb_typeof(v_country_elem -> 'defaultCities') <> 'array' OR jsonb_array_length(v_country_elem -> 'defaultCities') = 0 THEN
-      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a non-empty defaultCities array.', v_c_code));
+    -- defaultCities (obligatoire, tableau JSON non vide <= 150 de chaînes 1..100, sans doublons insensibles à la casse)
+    IF NOT (v_country_elem ? 'defaultCities') THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a defaultCities property.', v_c_code));
+    END IF;
+    IF jsonb_typeof(v_country_elem -> 'defaultCities') <> 'array' THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' defaultCities must be a JSON array.', v_c_code));
     END IF;
 
     v_c_cities := v_country_elem -> 'defaultCities';
+    v_cities_len := jsonb_array_length(v_c_cities);
+    IF v_cities_len = 0 THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' requires a non-empty defaultCities array.', v_c_code));
+    END IF;
+    IF v_cities_len > 150 THEN
+      RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' defaultCities cannot exceed 150 entries.', v_c_code));
+    END IF;
+
     v_seen_cities := ARRAY[]::text[];
     FOR v_city_elem IN SELECT elem FROM jsonb_array_elements(v_c_cities) AS elem LOOP
       IF jsonb_typeof(v_city_elem) <> 'string' THEN
         RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' contains a non-string defaultCity element.', v_c_code));
       END IF;
       v_city_val := btrim(v_city_elem #>> '{}');
-      IF v_city_val = '' THEN
+      IF char_length(v_city_val) < 1 THEN
         RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' has an empty defaultCity name.', v_c_code));
       END IF;
-      IF v_city_val = ANY(v_seen_cities) THEN
+      IF char_length(v_city_val) > 100 THEN
+        RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' defaultCity exceeds 100 characters.', v_c_code));
+      END IF;
+      IF lower(v_city_val) = ANY(v_seen_cities) THEN
         RETURN jsonb_build_object('ok', false, 'statusCode', 400, 'code', 'settings/invalid-payload', 'error', format('Country ''%s'' has duplicate defaultCity ''%s''.', v_c_code, v_city_val));
       END IF;
-      v_seen_cities := array_append(v_seen_cities, v_city_val);
+      v_seen_cities := array_append(v_seen_cities, lower(v_city_val));
     END LOOP;
   END LOOP;
 
@@ -383,24 +531,37 @@ BEGIN
     END IF;
   END IF;
 
-  -- 7. Calcul du diff d'audit
+  -- 7. Calcul du diff d'audit (branches séquentielles sur v_existing)
   IF NOT v_has_existing THEN
     v_prev_source_status := 'default_fallback';
   ELSE
     IF jsonb_typeof(v_existing.value) = 'array' THEN
       v_prev_countries := v_existing.value;
       v_has_prev_countries := true;
-    ELSIF jsonb_typeof(v_existing.value) = 'object'
-          AND jsonb_typeof(v_existing.value -> 'countries') = 'array' THEN
-      v_prev_countries := v_existing.value -> 'countries';
-      v_has_prev_countries := true;
+    ELSIF jsonb_typeof(v_existing.value) = 'object' THEN
+      IF (v_existing.value ? 'countries') THEN
+        IF jsonb_typeof(v_existing.value -> 'countries') = 'array' THEN
+          v_prev_countries := v_existing.value -> 'countries';
+          v_has_prev_countries := true;
+        ELSE
+          v_prev_countries := '[]'::jsonb;
+          v_has_prev_countries := false;
+        END IF;
+      ELSE
+        v_prev_countries := '[]'::jsonb;
+        v_has_prev_countries := false;
+      END IF;
     ELSE
       v_prev_countries := '[]'::jsonb;
       v_has_prev_countries := false;
     END IF;
 
-    IF v_existing.is_public = true AND v_has_prev_countries THEN
-      v_prev_source_status := 'database';
+    IF v_existing.is_public = true THEN
+      IF v_has_prev_countries THEN
+        v_prev_source_status := 'database';
+      ELSE
+        v_prev_source_status := 'invalid_config';
+      END IF;
     ELSE
       v_prev_source_status := 'invalid_config';
     END IF;
@@ -409,7 +570,9 @@ BEGIN
   IF v_has_prev_countries THEN
     SELECT
       count(*)::integer,
-      count(*) FILTER (WHERE (elem -> 'allowed') = 'true'::jsonb)::integer
+      count(*) FILTER (
+        WHERE CASE WHEN jsonb_typeof(elem) = 'object' THEN (elem -> 'allowed') = 'true'::jsonb ELSE false END
+      )::integer
     INTO v_prev_total_count, v_prev_allowed_count
     FROM jsonb_array_elements(v_prev_countries) AS elem
     WHERE jsonb_typeof(elem) = 'object';
@@ -431,7 +594,10 @@ BEGIN
         SELECT 1
         FROM jsonb_array_elements(v_prev_countries) AS p(elem)
         WHERE jsonb_typeof(p.elem) = 'object'
-          AND upper(btrim(COALESCE(p.elem ->> 'code', ''))) = upper(btrim(n.elem ->> 'code'))
+          AND CASE
+                WHEN jsonb_typeof(p.elem) = 'object' THEN upper(btrim(COALESCE(p.elem ->> 'code', '')))
+                ELSE ''
+              END = upper(btrim(n.elem ->> 'code'))
       )
       ORDER BY n.ord
       LIMIT 25
@@ -443,11 +609,17 @@ BEGIN
       SELECT upper(btrim(p.elem ->> 'code')) AS code_val
       FROM jsonb_array_elements(v_prev_countries) WITH ORDINALITY AS p(elem, ord)
       WHERE jsonb_typeof(p.elem) = 'object'
-        AND btrim(COALESCE(p.elem ->> 'code', '')) <> ''
+        AND CASE
+              WHEN jsonb_typeof(p.elem) = 'object' THEN btrim(COALESCE(p.elem ->> 'code', '')) <> ''
+              ELSE false
+            END
         AND NOT EXISTS (
           SELECT 1
           FROM jsonb_array_elements(v_next_countries) AS n(elem)
-          WHERE upper(btrim(n.elem ->> 'code')) = upper(btrim(COALESCE(p.elem ->> 'code', '')))
+          WHERE upper(btrim(n.elem ->> 'code')) = CASE
+            WHEN jsonb_typeof(p.elem) = 'object' THEN upper(btrim(COALESCE(p.elem ->> 'code', '')))
+            ELSE ''
+          END
         )
       ORDER BY p.ord
       LIMIT 25
@@ -460,7 +632,10 @@ BEGIN
       FROM jsonb_array_elements(v_next_countries) WITH ORDINALITY AS n(elem, ord)
       JOIN jsonb_array_elements(v_prev_countries) AS p(elem)
         ON jsonb_typeof(p.elem) = 'object'
-       AND upper(btrim(COALESCE(p.elem ->> 'code', ''))) = upper(btrim(n.elem ->> 'code'))
+       AND CASE
+             WHEN jsonb_typeof(p.elem) = 'object' THEN upper(btrim(COALESCE(p.elem ->> 'code', '')))
+             ELSE ''
+           END = upper(btrim(n.elem ->> 'code'))
       WHERE (p.elem -> 'allowed') IS DISTINCT FROM (n.elem -> 'allowed')
          OR (p.elem ->> 'paymentGateway') IS DISTINCT FROM (n.elem ->> 'paymentGateway')
          OR (p.elem ->> 'currency') IS DISTINCT FROM (n.elem ->> 'currency')
@@ -564,19 +739,27 @@ GRANT EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(
 ) TO service_role;
 
 -- -----------------------------------------------------------------------------
--- 3. AUTO-VÉRIFICATION TRANSACTIONNELLE POST-DDL AVANT COMMIT (R4 HARDENED - FIX A)
+-- 3. AUTO-VÉRIFICATION TRANSACTIONNELLE POST-DDL AVANT COMMIT (R5 FAIL-CLOSED - FIX A)
 -- -----------------------------------------------------------------------------
 DO $$
 DECLARE
   v_fn_count integer;
   v_proc record;
-  v_app_settings_cols text[];
+  v_identity_args text;
+  v_stripped_src text;
+  v_anon_oid oid;
+  v_auth_oid oid;
+  v_service_role_oid oid;
   v_acl_item record;
-  v_has_public_exec boolean := false;
-  v_has_anon_exec boolean := false;
-  v_has_auth_exec boolean := false;
-  v_has_service_exec boolean := false;
+  v_has_service_acl boolean := false;
+  v_acl_grantees oid[] := ARRAY[]::oid[];
+  v_target_role oid;
+  v_escalation_path_count integer := 0;
+  v_app_settings_cols text[];
+  v_rls_row record;
+  v_policy_count integer := 0;
 BEGIN
+  -- 3.1 Existence unique & signature exacte de la fonction
   SELECT count(*)::integer INTO v_fn_count
   FROM pg_catalog.pg_proc p
   JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
@@ -584,82 +767,188 @@ BEGIN
     AND p.proname = 'sa04_update_app_setting_atomic';
 
   IF v_fn_count <> 1 THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: expected exactly 1 definition of public.sa04_update_app_setting_atomic (found %).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: expected exactly 1 definition of public.sa04_update_app_setting_atomic (found %).',
       v_fn_count
       USING ERRCODE = '55000';
   END IF;
 
   SELECT
     p.oid,
+    p.proowner,
     p.prosecdef,
     coalesce(p.proconfig, ARRAY[]::text[]) AS proconfig,
-    p.proacl AS proacl
+    p.proacl,
+    p.prosrc
   INTO v_proc
   FROM pg_catalog.pg_proc p
   JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
   WHERE n.nspname = 'public'
     AND p.proname = 'sa04_update_app_setting_atomic';
 
+  v_identity_args := pg_catalog.pg_get_function_identity_arguments(v_proc.oid);
+  IF v_identity_args IS DISTINCT FROM 'p_actor_user_id uuid, p_key text, p_value jsonb, p_is_public boolean, p_reason text, p_expected_updated_at timestamp with time zone, p_expected_value jsonb, p_expected_is_public boolean, p_expect_absent boolean' THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: unexpected identity signature (%).',
+      v_identity_args
+      USING ERRCODE = '55000';
+  END IF;
+
   IF v_proc.prosecdef IS DISTINCT FROM true THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: public.sa04_update_app_setting_atomic must be SECURITY DEFINER.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: public.sa04_update_app_setting_atomic must be SECURITY DEFINER.'
       USING ERRCODE = '55000';
   END IF;
 
   IF NOT ('search_path=pg_catalog, public, auth' = ANY(v_proc.proconfig)) THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: public.sa04_update_app_setting_atomic lacks search_path=pg_catalog, public, auth.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: public.sa04_update_app_setting_atomic lacks search_path=pg_catalog, public, auth.'
       USING ERRCODE = '55000';
   END IF;
 
-  -- 1. Inspection rigoureuse de proacl via aclexplode()
-  IF v_proc.proacl IS NOT NULL THEN
-    FOR v_acl_item IN SELECT * FROM pg_catalog.aclexplode(v_proc.proacl) LOOP
-      IF v_acl_item.grantee = 0 AND v_acl_item.privilege_type = 'EXECUTE' THEN
-        v_has_public_exec := true;
-      END IF;
-      IF v_acl_item.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'anon') AND v_acl_item.privilege_type = 'EXECUTE' THEN
-        v_has_anon_exec := true;
-      END IF;
-      IF v_acl_item.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'authenticated') AND v_acl_item.privilege_type = 'EXECUTE' THEN
-        v_has_auth_exec := true;
-      END IF;
-      IF v_acl_item.grantee = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = 'service_role') AND v_acl_item.privilege_type = 'EXECUTE' THEN
-        v_has_service_exec := true;
-      END IF;
-    END LOOP;
-  END IF;
-
-  -- 2. Vérification des privilèges effectifs via has_function_privilege() pour robustesse maximale
-  BEGIN
-    IF pg_catalog.to_regrole('anon') IS NOT NULL AND pg_catalog.has_function_privilege('anon', v_proc.oid, 'EXECUTE') THEN
-      v_has_anon_exec := true;
-    END IF;
-  EXCEPTION WHEN OTHERS THEN NULL;
-  END;
-
-  BEGIN
-    IF pg_catalog.to_regrole('authenticated') IS NOT NULL AND pg_catalog.has_function_privilege('authenticated', v_proc.oid, 'EXECUTE') THEN
-      v_has_auth_exec := true;
-    END IF;
-  EXCEPTION WHEN OTHERS THEN NULL;
-  END;
-
-  BEGIN
-    IF pg_catalog.to_regrole('service_role') IS NOT NULL AND pg_catalog.has_function_privilege('service_role', v_proc.oid, 'EXECUTE') THEN
-      v_has_service_exec := true;
-    END IF;
-  EXCEPTION WHEN OTHERS THEN NULL;
-  END;
-
-  IF v_has_public_exec OR v_has_anon_exec OR v_has_auth_exec THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: PUBLIC, anon, or authenticated must NOT have EXECUTE on public.sa04_update_app_setting_atomic.'
+  IF (SELECT count(*) FROM unnest(v_proc.proconfig) AS cfg WHERE cfg LIKE 'search_path=%') <> 1 THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: conflicting search_path configuration in proconfig.'
       USING ERRCODE = '55000';
   END IF;
 
-  IF NOT v_has_service_exec THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: service_role must have explicit EXECUTE privilege on public.sa04_update_app_setting_atomic.'
+  -- 3.2 Vérification du corps sans commentaires SQL (rejet des commentaires trompeurs)
+  v_stripped_src := pg_catalog.regexp_replace(
+    pg_catalog.regexp_replace(v_proc.prosrc, '/\*.*?\*/', '', 'g'),
+    '--[^\n]*',
+    '',
+    'g'
+  );
+
+  IF v_stripped_src NOT LIKE '%auth.role() IS DISTINCT FROM ''service_role''%' THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: missing auth.role() service_role guard in function body.'
       USING ERRCODE = '55000';
   END IF;
 
+  IF v_stripped_src ~* '\mis_service_role\M' OR v_stripped_src ~* '\mcurrent_user\M' THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: forbidden helper (is_service_role / current_user) found in function body.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 3.3 Résolution fail-closed des rôles requis (aucune capture silencieuse d'erreur)
+  v_anon_oid := pg_catalog.to_regrole('anon');
+  v_auth_oid := pg_catalog.to_regrole('authenticated');
+  v_service_role_oid := pg_catalog.to_regrole('service_role');
+
+  IF v_anon_oid IS NULL OR v_auth_oid IS NULL OR v_service_role_oid IS NULL THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: missing required role (anon=%, authenticated=%, service_role=%).',
+      v_anon_oid, v_auth_oid, v_service_role_oid
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 3.4 proacl ne doit jamais être NULL (sinon ACL par défaut = EXECUTE à PUBLIC)
+  IF v_proc.proacl IS NULL THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: proacl is NULL (default EXECUTE to PUBLIC is active).'
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 3.5 Inspection exhaustive de chaque entrée aclexplode(COALESCE(proacl, acldefault(...)))
+  FOR v_acl_item IN
+    SELECT grantor, grantee, privilege_type, is_grantable
+    FROM pg_catalog.aclexplode(
+      COALESCE(v_proc.proacl, pg_catalog.acldefault('f', v_proc.proowner))
+    )
+  LOOP
+    -- PUBLIC correspond à grantee = 0 dans pg_catalog.aclexplode()
+    IF v_acl_item.grantee = 0 THEN
+      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: PUBLIC (grantee=0) holds privilege % on sa04_update_app_setting_atomic.',
+        v_acl_item.privilege_type
+        USING ERRCODE = '55000';
+    END IF;
+
+    IF v_acl_item.grantee = v_anon_oid OR v_acl_item.grantee = v_auth_oid THEN
+      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: anon or authenticated (oid=%) holds explicit ACL privilege %.',
+        v_acl_item.grantee, v_acl_item.privilege_type
+        USING ERRCODE = '55000';
+    END IF;
+
+    IF v_acl_item.grantee = v_service_role_oid THEN
+      IF v_acl_item.privilege_type <> 'EXECUTE' THEN
+        RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: unexpected privilege % granted to service_role.',
+          v_acl_item.privilege_type
+          USING ERRCODE = '55000';
+      END IF;
+      IF v_acl_item.is_grantable IS DISTINCT FROM false THEN
+        RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: service_role must NOT hold WITH GRANT OPTION on sa04_update_app_setting_atomic.'
+          USING ERRCODE = '55000';
+      END IF;
+      v_has_service_acl := true;
+    ELSIF v_acl_item.grantee <> v_proc.proowner THEN
+      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: unexpected ACL grantee oid=% privilege=% on sa04_update_app_setting_atomic.',
+        v_acl_item.grantee, v_acl_item.privilege_type
+        USING ERRCODE = '55000';
+    END IF;
+
+    IF NOT (v_acl_item.grantee = ANY(v_acl_grantees)) THEN
+      v_acl_grantees := array_append(v_acl_grantees, v_acl_item.grantee);
+    END IF;
+  END LOOP;
+
+  IF NOT v_has_service_acl THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: service_role lacks explicit EXECUTE entry in proacl.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 3.6 Privilèges effectifs via has_function_privilege() (sans EXCEPTION swallowing)
+  IF pg_catalog.has_function_privilege(v_anon_oid, v_proc.oid, 'EXECUTE') THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: anon has effective EXECUTE privilege.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF pg_catalog.has_function_privilege(v_auth_oid, v_proc.oid, 'EXECUTE') THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: authenticated has effective EXECUTE privilege.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF NOT pg_catalog.has_function_privilege(v_service_role_oid, v_proc.oid, 'EXECUTE') THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: service_role lacks effective EXECUTE privilege.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 3.7 Vérification transitive des appartenances de rôles (INHERIT / SET ROLE / pg_auth_members)
+  --     Empêche toute escalade anon/authenticated -> service_role, proowner ou tout grantee ACL.
+  FOR v_target_role IN
+    SELECT DISTINCT r_oid
+    FROM unnest(array_cat(ARRAY[v_service_role_oid, v_proc.proowner], v_acl_grantees)) AS r_oid
+    WHERE r_oid <> 0
+  LOOP
+    IF pg_catalog.pg_has_role(v_anon_oid, v_target_role, 'MEMBER')
+       OR pg_catalog.pg_has_role(v_anon_oid, v_target_role, 'USAGE')
+    THEN
+      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: anon has role membership/usage path to privileged role oid=%.' ,
+        v_target_role
+        USING ERRCODE = '55000';
+    END IF;
+
+    IF pg_catalog.pg_has_role(v_auth_oid, v_target_role, 'MEMBER')
+       OR pg_catalog.pg_has_role(v_auth_oid, v_target_role, 'USAGE')
+    THEN
+      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: authenticated has role membership/usage path to privileged role oid=%.' ,
+        v_target_role
+        USING ERRCODE = '55000';
+    END IF;
+  END LOOP;
+
+  WITH RECURSIVE reachable_roles AS (
+    SELECT m.roleid, m.member, m.inherit_option, m.set_option
+    FROM pg_catalog.pg_auth_members m
+    WHERE m.member IN (v_anon_oid, v_auth_oid)
+    UNION
+    SELECT m.roleid, r.member, (r.inherit_option AND m.inherit_option), (r.set_option OR m.set_option)
+    FROM pg_catalog.pg_auth_members m
+    JOIN reachable_roles r ON m.member = r.roleid
+  )
+  SELECT count(*)::integer INTO v_escalation_path_count
+  FROM reachable_roles rr
+  WHERE rr.roleid = ANY(array_cat(ARRAY[v_service_role_oid, v_proc.proowner], v_acl_grantees));
+
+  IF v_escalation_path_count > 0 THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: detected % pg_auth_members escalation path(s) from anon/authenticated to privileged role.',
+      v_escalation_path_count
+      USING ERRCODE = '55000';
+  END IF;
+
+  -- 3.8 Intégrité inchangée des tables `public.app_settings` & `public.audit_logs` (colonnes, RLS, politiques)
   SELECT array_agg(a.attname::text ORDER BY a.attnum)
   INTO v_app_settings_cols
   FROM pg_catalog.pg_attribute a
@@ -670,8 +959,54 @@ BEGIN
   IF v_app_settings_cols IS DISTINCT FROM ARRAY[
     'key', 'value', 'is_public', 'updated_by', 'created_at', 'updated_at'
   ]::text[] THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R4 VERIFICATION FAILED: public.app_settings columns must remain unchanged (%).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: public.app_settings columns must remain unchanged (%).',
       v_app_settings_cols
+      USING ERRCODE = '55000';
+  END IF;
+
+  FOR v_rls_row IN
+    SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname IN ('app_settings', 'audit_logs')
+  LOOP
+    IF NOT v_rls_row.relrowsecurity OR NOT v_rls_row.relforcerowsecurity THEN
+      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: ENABLE + FORCE ROW LEVEL SECURITY must remain active on public.%.',
+        v_rls_row.relname
+        USING ERRCODE = '55000';
+    END IF;
+  END LOOP;
+
+  SELECT count(*)::integer INTO v_policy_count
+  FROM pg_catalog.pg_policies
+  WHERE schemaname = 'public'
+    AND tablename = 'app_settings'
+    AND policyname IN (
+      'app_settings_service_role_all',
+      'app_settings_select_public_or_super_admin',
+      'app_settings_insert_super_admin_only',
+      'app_settings_update_super_admin_only'
+    );
+
+  IF v_policy_count <> 4 THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: expected 4 intact RLS policies on public.app_settings (found %).',
+      v_policy_count
+      USING ERRCODE = '55000';
+  END IF;
+
+  SELECT count(*)::integer INTO v_policy_count
+  FROM pg_catalog.pg_policies
+  WHERE schemaname = 'public'
+    AND tablename = 'audit_logs'
+    AND policyname IN (
+      'audit_logs_service_role_all',
+      'audit_logs_select_super_admin_only'
+    );
+
+  IF v_policy_count <> 2 THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: expected 2 intact RLS policies on public.audit_logs (found %).',
+      v_policy_count
       USING ERRCODE = '55000';
   END IF;
 END
