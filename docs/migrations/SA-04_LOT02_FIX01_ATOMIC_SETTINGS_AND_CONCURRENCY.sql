@@ -1,7 +1,7 @@
 -- =============================================================================
--- ORTHOGONAL PD&I STUDIO — SA-04 LOT 02 FIX-01 R5 (WORKFLOW 4.3)
+-- ORTHOGONAL PD&I STUDIO — SA-04 LOT 02 FIX-01 R6 (WORKFLOW 4.3)
 -- Migration additive : Atomicité PostgreSQL Settings/Audit & Concurrence Optimiste
--- Version R5 Hardened (PostgreSQL 17 compliant, Fail-Closed ACL & Sequential JSONB)
+-- Version R6 Hardened (PostgreSQL 17 compliant, search_path=pg_catalog,pg_temp, Fail-Closed ACL & Sequential JSONB)
 -- =============================================================================
 -- Portée stricte (ADDITIVE ONLY) :
 --   - Ne modifie et ne rejoue aucune migration historique (MIG-02, MIG-06, SA-03).
@@ -31,23 +31,23 @@ BEGIN;
 -- -----------------------------------------------------------------------------
 DO $$
 BEGIN
-  IF to_regclass('public.app_settings') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: table public.app_settings is missing.'
+  IF pg_catalog.to_regclass('public.app_settings') IS NULL THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 PRECHECK FAILED: table public.app_settings is missing.'
       USING ERRCODE = '55000';
   END IF;
 
-  IF to_regclass('public.audit_logs') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: table public.audit_logs is missing.'
+  IF pg_catalog.to_regclass('public.audit_logs') IS NULL THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 PRECHECK FAILED: table public.audit_logs is missing.'
       USING ERRCODE = '55000';
   END IF;
 
-  IF to_regclass('public.profiles') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: table public.profiles is missing.'
+  IF pg_catalog.to_regclass('public.profiles') IS NULL THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 PRECHECK FAILED: table public.profiles is missing.'
       USING ERRCODE = '55000';
   END IF;
 
-  IF to_regclass('auth.users') IS NULL OR to_regprocedure('auth.role()') IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: auth.users or auth.role() is missing.'
+  IF pg_catalog.to_regclass('auth.users') IS NULL OR pg_catalog.to_regprocedure('auth.role()') IS NULL THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 PRECHECK FAILED: auth.users or auth.role() is missing.'
       USING ERRCODE = '55000';
   END IF;
 
@@ -55,7 +55,7 @@ BEGIN
      OR pg_catalog.to_regrole('authenticated') IS NULL
      OR pg_catalog.to_regrole('service_role') IS NULL
   THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 PRECHECK FAILED: required roles (anon, authenticated, service_role) must exist.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 PRECHECK FAILED: required roles (anon, authenticated, service_role) must exist.'
       USING ERRCODE = '55000';
   END IF;
 END
@@ -78,7 +78,7 @@ CREATE OR REPLACE FUNCTION public.sa04_update_app_setting_atomic(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, public, auth
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
   v_now timestamptz := now();
@@ -486,7 +486,7 @@ BEGIN
   END LOOP;
 
   -- 5. Sérialisation exclusive par clé + verrou ligne FOR UPDATE
-  PERFORM pg_advisory_xact_lock(
+  PERFORM pg_catalog.pg_advisory_xact_lock(
     pg_catalog.hashtext('sa04_app_settings_lock'),
     pg_catalog.hashtext(v_key)
   );
@@ -739,7 +739,7 @@ GRANT EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(
 ) TO service_role;
 
 -- -----------------------------------------------------------------------------
--- 3. AUTO-VÉRIFICATION TRANSACTIONNELLE POST-DDL AVANT COMMIT (R5 FAIL-CLOSED - FIX A)
+-- 3. AUTO-VÉRIFICATION TRANSACTIONNELLE POST-DDL AVANT COMMIT (R6 FAIL-CLOSED - FIX A)
 -- -----------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -767,7 +767,7 @@ BEGIN
     AND p.proname = 'sa04_update_app_setting_atomic';
 
   IF v_fn_count <> 1 THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: expected exactly 1 definition of public.sa04_update_app_setting_atomic (found %).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: expected exactly 1 definition of public.sa04_update_app_setting_atomic (found %).',
       v_fn_count
       USING ERRCODE = '55000';
   END IF;
@@ -787,23 +787,25 @@ BEGIN
 
   v_identity_args := pg_catalog.pg_get_function_identity_arguments(v_proc.oid);
   IF v_identity_args IS DISTINCT FROM 'p_actor_user_id uuid, p_key text, p_value jsonb, p_is_public boolean, p_reason text, p_expected_updated_at timestamp with time zone, p_expected_value jsonb, p_expected_is_public boolean, p_expect_absent boolean' THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: unexpected identity signature (%).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: unexpected identity signature (%).',
       v_identity_args
       USING ERRCODE = '55000';
   END IF;
 
   IF v_proc.prosecdef IS DISTINCT FROM true THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: public.sa04_update_app_setting_atomic must be SECURITY DEFINER.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: public.sa04_update_app_setting_atomic must be SECURITY DEFINER.'
       USING ERRCODE = '55000';
   END IF;
 
-  IF NOT ('search_path=pg_catalog, public, auth' = ANY(v_proc.proconfig)) THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: public.sa04_update_app_setting_atomic lacks search_path=pg_catalog, public, auth.'
+  IF NOT ('search_path=pg_catalog, pg_temp' = ANY(v_proc.proconfig)) THEN
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: public.sa04_update_app_setting_atomic lacks search_path=pg_catalog, pg_temp (found %).',
+      v_proc.proconfig
       USING ERRCODE = '55000';
   END IF;
 
   IF (SELECT count(*) FROM unnest(v_proc.proconfig) AS cfg WHERE cfg LIKE 'search_path=%') <> 1 THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: conflicting search_path configuration in proconfig.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: conflicting search_path configuration in proconfig (%).',
+      v_proc.proconfig
       USING ERRCODE = '55000';
   END IF;
 
@@ -816,12 +818,12 @@ BEGIN
   );
 
   IF v_stripped_src NOT LIKE '%auth.role() IS DISTINCT FROM ''service_role''%' THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: missing auth.role() service_role guard in function body.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: missing auth.role() service_role guard in function body.'
       USING ERRCODE = '55000';
   END IF;
 
   IF v_stripped_src ~* '\mis_service_role\M' OR v_stripped_src ~* '\mcurrent_user\M' THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: forbidden helper (is_service_role / current_user) found in function body.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: forbidden helper (is_service_role / current_user) found in function body.'
       USING ERRCODE = '55000';
   END IF;
 
@@ -831,14 +833,14 @@ BEGIN
   v_service_role_oid := pg_catalog.to_regrole('service_role');
 
   IF v_anon_oid IS NULL OR v_auth_oid IS NULL OR v_service_role_oid IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: missing required role (anon=%, authenticated=%, service_role=%).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: missing required role (anon=%, authenticated=%, service_role=%).',
       v_anon_oid, v_auth_oid, v_service_role_oid
       USING ERRCODE = '55000';
   END IF;
 
   -- 3.4 proacl ne doit jamais être NULL (sinon ACL par défaut = EXECUTE à PUBLIC)
   IF v_proc.proacl IS NULL THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: proacl is NULL (default EXECUTE to PUBLIC is active).'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: proacl is NULL (default EXECUTE to PUBLIC is active).'
       USING ERRCODE = '55000';
   END IF;
 
@@ -851,30 +853,30 @@ BEGIN
   LOOP
     -- PUBLIC correspond à grantee = 0 dans pg_catalog.aclexplode()
     IF v_acl_item.grantee = 0 THEN
-      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: PUBLIC (grantee=0) holds privilege % on sa04_update_app_setting_atomic.',
+      RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: PUBLIC (grantee=0) holds privilege % on sa04_update_app_setting_atomic.',
         v_acl_item.privilege_type
         USING ERRCODE = '55000';
     END IF;
 
     IF v_acl_item.grantee = v_anon_oid OR v_acl_item.grantee = v_auth_oid THEN
-      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: anon or authenticated (oid=%) holds explicit ACL privilege %.',
+      RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: anon or authenticated (oid=%) holds explicit ACL privilege %.',
         v_acl_item.grantee, v_acl_item.privilege_type
         USING ERRCODE = '55000';
     END IF;
 
     IF v_acl_item.grantee = v_service_role_oid THEN
       IF v_acl_item.privilege_type <> 'EXECUTE' THEN
-        RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: unexpected privilege % granted to service_role.',
+        RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: unexpected privilege % granted to service_role.',
           v_acl_item.privilege_type
           USING ERRCODE = '55000';
       END IF;
       IF v_acl_item.is_grantable IS DISTINCT FROM false THEN
-        RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: service_role must NOT hold WITH GRANT OPTION on sa04_update_app_setting_atomic.'
+        RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: service_role must NOT hold WITH GRANT OPTION on sa04_update_app_setting_atomic.'
           USING ERRCODE = '55000';
       END IF;
       v_has_service_acl := true;
     ELSIF v_acl_item.grantee <> v_proc.proowner THEN
-      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: unexpected ACL grantee oid=% privilege=% on sa04_update_app_setting_atomic.',
+      RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: unexpected ACL grantee oid=% privilege=% on sa04_update_app_setting_atomic.',
         v_acl_item.grantee, v_acl_item.privilege_type
         USING ERRCODE = '55000';
     END IF;
@@ -885,23 +887,23 @@ BEGIN
   END LOOP;
 
   IF NOT v_has_service_acl THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: service_role lacks explicit EXECUTE entry in proacl.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: service_role lacks explicit EXECUTE entry in proacl.'
       USING ERRCODE = '55000';
   END IF;
 
   -- 3.6 Privilèges effectifs via has_function_privilege() (sans EXCEPTION swallowing)
   IF pg_catalog.has_function_privilege(v_anon_oid, v_proc.oid, 'EXECUTE') THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: anon has effective EXECUTE privilege.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: anon has effective EXECUTE privilege.'
       USING ERRCODE = '55000';
   END IF;
 
   IF pg_catalog.has_function_privilege(v_auth_oid, v_proc.oid, 'EXECUTE') THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: authenticated has effective EXECUTE privilege.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: authenticated has effective EXECUTE privilege.'
       USING ERRCODE = '55000';
   END IF;
 
   IF NOT pg_catalog.has_function_privilege(v_service_role_oid, v_proc.oid, 'EXECUTE') THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: service_role lacks effective EXECUTE privilege.'
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: service_role lacks effective EXECUTE privilege.'
       USING ERRCODE = '55000';
   END IF;
 
@@ -915,7 +917,7 @@ BEGIN
     IF pg_catalog.pg_has_role(v_anon_oid, v_target_role, 'MEMBER')
        OR pg_catalog.pg_has_role(v_anon_oid, v_target_role, 'USAGE')
     THEN
-      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: anon has role membership/usage path to privileged role oid=%.' ,
+      RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: anon has role membership/usage path to privileged role oid=%.' ,
         v_target_role
         USING ERRCODE = '55000';
     END IF;
@@ -923,7 +925,7 @@ BEGIN
     IF pg_catalog.pg_has_role(v_auth_oid, v_target_role, 'MEMBER')
        OR pg_catalog.pg_has_role(v_auth_oid, v_target_role, 'USAGE')
     THEN
-      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: authenticated has role membership/usage path to privileged role oid=%.' ,
+      RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: authenticated has role membership/usage path to privileged role oid=%.' ,
         v_target_role
         USING ERRCODE = '55000';
     END IF;
@@ -943,7 +945,7 @@ BEGIN
   WHERE rr.roleid = ANY(array_cat(ARRAY[v_service_role_oid, v_proc.proowner], v_acl_grantees));
 
   IF v_escalation_path_count > 0 THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: detected % pg_auth_members escalation path(s) from anon/authenticated to privileged role.',
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: detected % pg_auth_members escalation path(s) from anon/authenticated to privileged role.',
       v_escalation_path_count
       USING ERRCODE = '55000';
   END IF;
@@ -959,7 +961,7 @@ BEGIN
   IF v_app_settings_cols IS DISTINCT FROM ARRAY[
     'key', 'value', 'is_public', 'updated_by', 'created_at', 'updated_at'
   ]::text[] THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: public.app_settings columns must remain unchanged (%).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: public.app_settings columns must remain unchanged (%).',
       v_app_settings_cols
       USING ERRCODE = '55000';
   END IF;
@@ -972,7 +974,7 @@ BEGIN
       AND c.relname IN ('app_settings', 'audit_logs')
   LOOP
     IF NOT v_rls_row.relrowsecurity OR NOT v_rls_row.relforcerowsecurity THEN
-      RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: ENABLE + FORCE ROW LEVEL SECURITY must remain active on public.%.',
+      RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: ENABLE + FORCE ROW LEVEL SECURITY must remain active on public.%.',
         v_rls_row.relname
         USING ERRCODE = '55000';
     END IF;
@@ -990,7 +992,7 @@ BEGIN
     );
 
   IF v_policy_count <> 4 THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: expected 4 intact RLS policies on public.app_settings (found %).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: expected 4 intact RLS policies on public.app_settings (found %).',
       v_policy_count
       USING ERRCODE = '55000';
   END IF;
@@ -1005,7 +1007,7 @@ BEGIN
     );
 
   IF v_policy_count <> 2 THEN
-    RAISE EXCEPTION 'SA-04 FIX-01 R5 VERIFICATION FAILED: expected 2 intact RLS policies on public.audit_logs (found %).',
+    RAISE EXCEPTION 'SA-04 FIX-01 R6 VERIFICATION FAILED: expected 2 intact RLS policies on public.audit_logs (found %).',
       v_policy_count
       USING ERRCODE = '55000';
   END IF;

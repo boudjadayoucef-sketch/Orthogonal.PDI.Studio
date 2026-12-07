@@ -1318,9 +1318,10 @@ describe("SA-04 LOT 02 — Settings Management, Country Restrictions & Portabili
   });
 
   // =========================================================================
-  // 6. TESTS D'INTÉGRATION POSTGRESQL RÉELS (PGLITE WASM) — SA-04 FIX-01 R5
+  // 6. TESTS D'INTÉGRATION POSTGRESQL RÉELS (PGLITE WASM 18.7) — SA-04 FIX-01 R6
+  // Note : preuve locale complémentaire ; ne remplace pas PostgreSQL 17 natif.
   // =========================================================================
-  describe("9.6 PostgreSQL réel local (PGlite) — Migration R5, ACL Fail-Closed, JSONB sans exception & Atomicité", () => {
+  describe("9.6 PostgreSQL réel local (PGlite WASM 18.7) — Migration R6, search_path minimal, ACL Fail-Closed, JSONB & Atomicité", () => {
     const MIGRATION_PATH = path.join(
       ROOT,
       "docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql"
@@ -1499,7 +1500,7 @@ describe("SA-04 LOT 02 — Settings Management, Country Restrictions & Portabili
       `);
       expect(procRes.rows).toHaveLength(1);
       expect(procRes.rows[0].prosecdef).toBe(true);
-      expect(procRes.rows[0].proconfig).toEqual(["search_path=pg_catalog, public, auth"]);
+      expect(procRes.rows[0].proconfig).toEqual(["search_path=pg_catalog, pg_temp"]);
       expect(procRes.rows[0].proacl).not.toBeNull();
 
       const aclRes = await db.query<{
@@ -1618,6 +1619,24 @@ describe("SA-04 LOT 02 — Settings Management, Country Restrictions & Portabili
             cleanupSql:
               "REVOKE GRANT OPTION FOR EXECUTE ON FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) FROM service_role;",
           },
+          {
+            label: "ALTER FUNCTION SET search_path = pg_catalog, public, auth (widened search_path)",
+            sql: "ALTER FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) SET search_path = pg_catalog, public, auth;",
+            cleanupSql:
+              "ALTER FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) SET search_path = pg_catalog, pg_temp;",
+          },
+          {
+            label: "ALTER FUNCTION SET search_path = pg_temp, pg_catalog (pg_temp before pg_catalog)",
+            sql: "ALTER FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) SET search_path = pg_temp, pg_catalog;",
+            cleanupSql:
+              "ALTER FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) SET search_path = pg_catalog, pg_temp;",
+          },
+          {
+            label: "ALTER FUNCTION RESET search_path (unpinned search_path)",
+            sql: "ALTER FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) RESET search_path;",
+            cleanupSql:
+              "ALTER FUNCTION public.sa04_update_app_setting_atomic(uuid, text, jsonb, boolean, text, timestamptz, jsonb, boolean, boolean) SET search_path = pg_catalog, pg_temp;",
+          },
         ];
 
         for (const scenario of scenarios) {
@@ -1625,7 +1644,7 @@ describe("SA-04 LOT 02 — Settings Management, Country Restrictions & Portabili
           await expect(
             isoDb.exec(verificationBlockSql),
             `Expected fail-closed verification error for: ${scenario.label}`
-          ).rejects.toThrow(/SA-04 FIX-01 R5 VERIFICATION FAILED/i);
+          ).rejects.toThrow(/SA-04 FIX-01 R6 VERIFICATION FAILED/i);
           await isoDb.exec(scenario.cleanupSql);
           // Confirmer que la vérification repasse après nettoyage
           await isoDb.exec(verificationBlockSql);
@@ -1833,6 +1852,183 @@ describe("SA-04 LOT 02 — Settings Management, Country Restrictions & Portabili
         role: "super_admin",
         status: "active",
       });
+    });
+
+    it("résiste aux détournements search_path / pg_temp / schémas homonymes, vérifie CREATE sur public/auth et préserve les données préexistantes (R6 FIX A)", async () => {
+      await setPgSession(db, "service_role", null);
+
+      // 1. Audit des privilèges CREATE/USAGE sur les schémas `public` et `auth`
+      const schemaPrivs = await db.query<{
+        schema_name: string;
+        role_name: string;
+        can_create: boolean;
+        can_usage: boolean;
+      }>(`
+        SELECT
+          s AS schema_name,
+          r AS role_name,
+          pg_catalog.has_schema_privilege(r, s, 'CREATE') AS can_create,
+          pg_catalog.has_schema_privilege(r, s, 'USAGE') AS can_usage
+        FROM unnest(ARRAY['public', 'auth']) AS s
+        CROSS JOIN unnest(ARRAY['public', 'anon', 'authenticated', 'service_role']) AS r
+        ORDER BY s, r;
+      `);
+
+      for (const row of schemaPrivs.rows) {
+        if (row.role_name !== "service_role") {
+          expect(
+            row.can_create,
+            `Unexpected CREATE privilege for ${row.role_name} on schema ${row.schema_name}`
+          ).toBe(false);
+        }
+        if (row.schema_name === "auth") {
+          expect(
+            row.can_create,
+            `Unexpected CREATE privilege for ${row.role_name} on auth schema`
+          ).toBe(false);
+          if (row.role_name !== "service_role") {
+            expect(row.can_usage).toBe(false);
+          }
+        }
+      }
+
+      // 2. Pré-existance d'un autre paramètre hors périmètre SA-04 Lot 02
+      await db.exec(`
+        INSERT INTO public.app_settings (key, value, is_public)
+        VALUES ('unrelated_system_flag', '{"keepMe":true}'::jsonb, false);
+      `);
+
+      // 3. Création d'objets homonymes dans `pg_temp` et un schéma non fiable `untrusted_shadow`
+      await db.exec(`
+        CREATE SCHEMA IF NOT EXISTS untrusted_shadow;
+        CREATE TABLE untrusted_shadow.app_settings (
+          key text PRIMARY KEY,
+          value jsonb,
+          is_public boolean,
+          updated_by uuid,
+          created_at timestamptz DEFAULT now(),
+          updated_at timestamptz DEFAULT now()
+        );
+        CREATE TABLE untrusted_shadow.audit_logs (
+          id uuid DEFAULT gen_random_uuid(),
+          actor_user_id uuid,
+          target_user_id uuid,
+          event_type text,
+          resource_type text,
+          resource_id text,
+          severity text,
+          metadata jsonb,
+          created_at timestamptz DEFAULT now()
+        );
+        CREATE TABLE untrusted_shadow.profiles AS SELECT * FROM public.profiles WITH NO DATA;
+        CREATE TABLE untrusted_shadow.users AS SELECT * FROM auth.users WITH NO DATA;
+
+        CREATE OR REPLACE FUNCTION untrusted_shadow.role() RETURNS text LANGUAGE sql AS $$
+          SELECT 'anon'::text;
+        $$;
+
+        CREATE TEMP TABLE app_settings (
+          key text PRIMARY KEY,
+          value jsonb,
+          is_public boolean,
+          updated_by uuid,
+          created_at timestamptz DEFAULT now(),
+          updated_at timestamptz DEFAULT now()
+        );
+        CREATE TEMP TABLE audit_logs (
+          id uuid DEFAULT gen_random_uuid(),
+          actor_user_id uuid,
+          target_user_id uuid,
+          event_type text,
+          resource_type text,
+          resource_id text,
+          severity text,
+          metadata jsonb,
+          created_at timestamptz DEFAULT now()
+        );
+        CREATE TEMP TABLE profiles (id uuid, email text, role text, status text);
+        CREATE TEMP TABLE users (id uuid, email text, email_confirmed_at timestamptz);
+
+        CREATE OR REPLACE FUNCTION pg_temp.role() RETURNS text LANGUAGE sql AS $$
+          SELECT 'anon'::text;
+        $$;
+        CREATE OR REPLACE FUNCTION pg_temp.btrim(input_val text) RETURNS text LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'HIJACKED via pg_temp.btrim!';
+        END;
+        $$;
+        CREATE OR REPLACE FUNCTION pg_temp.jsonb_typeof(input_val jsonb) RETURNS text LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'HIJACKED via pg_temp.jsonb_typeof!';
+        END;
+        $$;
+        CREATE OR REPLACE FUNCTION pg_temp.hashtext(input_val text) RETURNS integer LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'HIJACKED via pg_temp.hashtext!';
+        END;
+        $$;
+      `);
+
+      try {
+        // Polluons le search_path de l'appelant avec pg_temp et untrusted_shadow en tête
+        await db.exec("SET search_path = pg_temp, untrusted_shadow, public, auth;");
+
+        const validVal = cloneDefaultCountryRestrictionsValue();
+        const res = await db.query<{
+          res: { ok: boolean; statusCode: number; setting: { key: string; updated_by: string } };
+        }>(
+          "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'search_path hijack check', NULL, NULL, NULL, true) AS res",
+          [SUPER_ADMIN_UUID, JSON.stringify(validVal)]
+        );
+        expect(res.rows[0].res.ok).toBe(true);
+        expect(res.rows[0].res.statusCode).toBe(200);
+        expect(res.rows[0].res.setting.updated_by).toBe(SUPER_ADMIN_UUID);
+
+        // Vérifier que les écritures sont bien allées dans public.* et NON dans pg_temp.* ni untrusted_shadow.*
+        const counts = await db.query<{
+          pub_settings: number;
+          pub_audit: number;
+          temp_settings: number;
+          temp_audit: number;
+          shadow_settings: number;
+          shadow_audit: number;
+          unrelated_kept: boolean;
+        }>(`
+          SELECT
+            (SELECT count(*)::integer FROM public.app_settings WHERE key = 'country_restrictions') AS pub_settings,
+            (SELECT count(*)::integer FROM public.audit_logs WHERE resource_id = 'country_restrictions') AS pub_audit,
+            (SELECT count(*)::integer FROM pg_temp.app_settings) AS temp_settings,
+            (SELECT count(*)::integer FROM pg_temp.audit_logs) AS temp_audit,
+            (SELECT count(*)::integer FROM untrusted_shadow.app_settings) AS shadow_settings,
+            (SELECT count(*)::integer FROM untrusted_shadow.audit_logs) AS shadow_audit,
+            EXISTS(
+              SELECT 1 FROM public.app_settings
+              WHERE key = 'unrelated_system_flag' AND value = '{"keepMe":true}'::jsonb AND is_public = false
+            ) AS unrelated_kept;
+        `);
+        expect(counts.rows[0]).toEqual({
+          pub_settings: 1,
+          pub_audit: 1,
+          temp_settings: 0,
+          temp_audit: 0,
+          shadow_settings: 0,
+          shadow_audit: 0,
+          unrelated_kept: true,
+        });
+      } finally {
+        await db.exec("RESET search_path;");
+        await db.exec(`
+          DROP TABLE IF EXISTS pg_temp.app_settings;
+          DROP TABLE IF EXISTS pg_temp.audit_logs;
+          DROP TABLE IF EXISTS pg_temp.profiles;
+          DROP TABLE IF EXISTS pg_temp.users;
+          DROP FUNCTION IF EXISTS pg_temp.role();
+          DROP FUNCTION IF EXISTS pg_temp.btrim(text);
+          DROP FUNCTION IF EXISTS pg_temp.jsonb_typeof(jsonb);
+          DROP FUNCTION IF EXISTS pg_temp.hashtext(text);
+          DROP SCHEMA IF EXISTS untrusted_shadow CASCADE;
+        `);
+      }
     });
   });
 });
