@@ -1,0 +1,182 @@
+name: SA-04 Lot 02 FIX-01 — PostgreSQL 17 Native Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql'
+      - 'src/security/tests/sa04SettingsAndCountries.spec.ts'
+      - 'src/security/tests/sa04Postgres17Native.spec.ts'
+      - '.github/workflows/sa04-pg17-validation.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql'
+      - 'src/security/tests/sa04SettingsAndCountries.spec.ts'
+      - 'src/security/tests/sa04Postgres17Native.spec.ts'
+      - '.github/workflows/sa04-pg17-validation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pg17-native-validation:
+    name: Native PostgreSQL 17 Isolated Validation (Tests A-G)
+    runs-on: ubuntu-latest
+
+    env:
+      # Image officielle postgres:17-alpine épinglée par digest SHA-256 immuable (index OCI multi-arch)
+      # Résolu depuis registry-1.docker.io/v2/library/postgres/manifests/17-alpine (PG_VERSION=17.12, linux/amd64 digest sha256:e80acae3f1109e8e4533618b594918936f2858c63afc7204c4773148a673add8)
+      PG17_IMAGE: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+      PG17_CONTAINER_NAME: sa04-pg17-isolated
+      PG17_DB_NAME: sa04_pg17_isolated
+      PG17_USER: postgres
+      R6_COMMIT_SHA: ec1217ff1bfdf3df0ef434649ae09fb675c9afbb
+      R6_SQL_SHA256: eb92ea9a3bdf527262f86339b35f05908b9ab37e4424a2e7af5eb883cb945b0e
+      R6_SPEC_SHA256: e0cbddcf9b4d248d8fa8f385cee07cc59f2bce03e69de2b7cd2cff87dba687f0
+
+    steps:
+      - name: Checkout full Git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify R6 commit ancestry & immutable R6 file SHA-256 checksums
+        run: |
+          set -euo pipefail
+          echo "=== 1. GIT BASELINE & R6 ANCESTRY CHECK ==="
+          HEAD_SHA=$(git rev-parse HEAD)
+          echo "Tested HEAD: ${HEAD_SHA}"
+          git cat-file -e "${R6_COMMIT_SHA}^{commit}"
+          git merge-base --is-ancestor "${R6_COMMIT_SHA}" HEAD
+          echo "Confirmed: R6 commit ${R6_COMMIT_SHA} is an ancestor of HEAD."
+
+          echo "=== 2. R6 FILES IMMUTABILITY SINCE R6 COMMIT ==="
+          git diff --exit-code "${R6_COMMIT_SHA}" HEAD -- \
+            docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql \
+            src/security/tests/sa04SettingsAndCountries.spec.ts
+
+          echo "=== 3. R6 SHA-256 VERIFICATION ==="
+          printf "%s  %s\n%s  %s\n" \
+            "${R6_SQL_SHA256}" "docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql" \
+            "${R6_SPEC_SHA256}" "src/security/tests/sa04SettingsAndCountries.spec.ts" | sha256sum -c -
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies (npm ci)
+        run: npm ci
+
+      - name: Start isolated native PostgreSQL 17 container (pinned digest, ephemeral password)
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+
+          EPHEMERAL_PG_PW=$(openssl rand -hex 24)
+          echo "::add-mask::${EPHEMERAL_PG_PW}"
+
+          PG17_URL="postgres://${PG17_USER}:${EPHEMERAL_PG_PW}@127.0.0.1:5432/${PG17_DB_NAME}"
+          echo "::add-mask::${PG17_URL}"
+
+          echo "SA04_PG17_EPHEMERAL_PW=${EPHEMERAL_PG_PW}" >> "$GITHUB_ENV"
+          echo "SA04_PG17_TEST_URL=${PG17_URL}" >> "$GITHUB_ENV"
+
+          docker rm -f "${PG17_CONTAINER_NAME}" >/dev/null 2>&1 || true
+          docker pull "${PG17_IMAGE}"
+          docker run -d \
+            --name "${PG17_CONTAINER_NAME}" \
+            -p 127.0.0.1:5432:5432 \
+            -e "POSTGRES_USER=${PG17_USER}" \
+            -e "POSTGRES_DB=${PG17_DB_NAME}" \
+            -e "POSTGRES_PASSWORD=${EPHEMERAL_PG_PW}" \
+            "${PG17_IMAGE}" >/dev/null
+
+          READY=0
+          for i in $(seq 1 30); do
+            if docker exec "${PG17_CONTAINER_NAME}" pg_isready -U "${PG17_USER}" -d "${PG17_DB_NAME}" >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "${READY}" -ne 1 ]; then
+            echo "::error::PostgreSQL 17 container failed readiness check."
+            exit 1
+          fi
+
+          REPO_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${PG17_CONTAINER_NAME}")
+          PG_VERSION_STR=$(docker exec "${PG17_CONTAINER_NAME}" psql -U "${PG17_USER}" -d "${PG17_DB_NAME}" -tAc "SELECT version();")
+
+          {
+            echo "=== POSTGRESQL 17 NATIVE CONTAINER PROOF ==="
+            echo "Container: ${PG17_CONTAINER_NAME}"
+            echo "RepoDigest: ${REPO_DIGEST}"
+            echo "SELECT version(): ${PG_VERSION_STR}"
+          } | tee artifacts/sa04-pg17-validation.log
+
+          if ! printf '%s\n' "${PG_VERSION_STR}" | grep -qE '^PostgreSQL 17\.[0-9]+'; then
+            echo "::error::Expected native PostgreSQL 17 engine, got: ${PG_VERSION_STR}"
+            exit 1
+          fi
+
+      - name: Run SA-04 PostgreSQL 17 Native Validation Suite (Tests A-G)
+        env:
+          SA04_PG17_STRICT: "1"
+        run: |
+          set -euo pipefail
+          {
+            echo ""
+            echo "=== VITEST POSTGRESQL 17 NATIVE SUITE (A-G) ==="
+          } >> artifacts/sa04-pg17-validation.log
+
+          npx vitest run src/security/tests/sa04Postgres17Native.spec.ts --reporter=verbose 2>&1 | \
+            sed -E 's#postgres://[^@[:space:]]+@#postgres://[REDACTED]@#g' | \
+            tee -a artifacts/sa04-pg17-validation.log
+
+      - name: Run existing SA-04 R6 regression suite (Vitest)
+        run: |
+          set -euo pipefail
+          {
+            echo ""
+            echo "=== EXISTING SA-04 R6 REGRESSION SUITE ==="
+          } >> artifacts/sa04-pg17-validation.log
+
+          npx vitest run src/security/tests/sa04SettingsAndCountries.spec.ts --reporter=verbose 2>&1 | \
+            sed -E 's#postgres://[^@[:space:]]+@#postgres://[REDACTED]@#g' | \
+            tee -a artifacts/sa04-pg17-validation.log
+
+      - name: Cleanup ephemeral PostgreSQL 17 container
+        if: always()
+        run: |
+          docker rm -f "${PG17_CONTAINER_NAME}" >/dev/null 2>&1 || true
+
+      - name: Redact and verify zero credentials in validation log artifact
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f artifacts/sa04-pg17-validation.log ]; then
+            if [ -n "${SA04_PG17_EPHEMERAL_PW:-}" ]; then
+              node -e '
+                const fs = require("node:fs");
+                const pw = process.env.SA04_PG17_EPHEMERAL_PW || "";
+                const p = "artifacts/sa04-pg17-validation.log";
+                let s = fs.readFileSync(p, "utf8");
+                if (pw) s = s.split(pw).join("[REDACTED]");
+                s = s.replace(/postgres:\/\/[^@\s]+@/g, "postgres://[REDACTED]@");
+                fs.writeFileSync(p, s, "utf8");
+              '
+            fi
+          fi
+
+      - name: Upload redacted PostgreSQL 17 validation report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sa04-pg17-validation-report
+          path: artifacts/sa04-pg17-validation.log
+          retention-days: 14
