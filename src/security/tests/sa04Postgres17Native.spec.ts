@@ -893,6 +893,71 @@ describe.runIf(Boolean(PG17_URL))(
           c.release();
         }
       });
+
+      it("distingue explicitement JSONB null ('null'::jsonb) et SQL NULL (tous deux rejetés en 400 settings/invalid-payload sans écriture)", async () => {
+        const c = await mainPool.connect();
+        try {
+          await setSessionContext(c, "service_role", null, "service_role");
+
+          // Preuve au niveau du pilote PostgreSQL : "null" -> jsonb_typeof = 'null' (NON SQL NULL) vs JS null -> SQL NULL
+          const jsonbNullMeta = await c.query<{ is_sql_null: boolean; jsonb_type: string | null }>(
+            "SELECT ($1::jsonb IS NULL) AS is_sql_null, pg_catalog.jsonb_typeof($1::jsonb) AS jsonb_type;",
+            ["null"]
+          );
+          expect(jsonbNullMeta.rows[0]).toEqual({
+            is_sql_null: false,
+            jsonb_type: "null",
+          });
+
+          const sqlNullMeta = await c.query<{ is_sql_null: boolean; jsonb_type: string | null }>(
+            "SELECT ($1::jsonb IS NULL) AS is_sql_null, pg_catalog.jsonb_typeof($1::jsonb) AS jsonb_type;",
+            [null]
+          );
+          expect(sqlNullMeta.rows[0]).toEqual({
+            is_sql_null: true,
+            jsonb_type: null,
+          });
+
+          // 1. Cas JSONB null explicite ("null" -> 'null'::jsonb)
+          const jsonbNullRes = await c.query<{
+            res: { ok: boolean; statusCode: number; code: string; error: string };
+          }>(
+            "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'pg17 explicit jsonb null') AS res",
+            [SYNTHETIC_SA_UUID, "null"]
+          );
+          expect(jsonbNullRes.rows[0].res).toMatchObject({
+            ok: false,
+            statusCode: 400,
+            code: "settings/invalid-payload",
+            error: "country_restrictions value must be a JSON object.",
+          });
+
+          // 2. Cas SQL NULL explicite (JS null -> SQL NULL)
+          const sqlNullRes = await c.query<{
+            res: { ok: boolean; statusCode: number; code: string; error: string };
+          }>(
+            "SELECT public.sa04_update_app_setting_atomic($1::uuid, 'country_restrictions', $2::jsonb, true, 'pg17 explicit sql null') AS res",
+            [SYNTHETIC_SA_UUID, null]
+          );
+          expect(sqlNullRes.rows[0].res).toMatchObject({
+            ok: false,
+            statusCode: 400,
+            code: "settings/invalid-payload",
+            error: "country_restrictions value must not be null.",
+          });
+
+          // Vérifier qu'aucune écriture n'a eu lieu dans app_settings ni audit_logs
+          const counts = await c.query<{ settings_cnt: number; audit_cnt: number }>(`
+            SELECT
+              (SELECT count(*)::integer FROM public.app_settings WHERE key = 'country_restrictions') AS settings_cnt,
+              (SELECT count(*)::integer FROM public.audit_logs) AS audit_cnt;
+          `);
+          expect(counts.rows[0]).toEqual({ settings_cnt: 0, audit_cnt: 0 });
+        } finally {
+          await c.query("RESET ROLE;");
+          c.release();
+        }
+      });
     });
 
     // =========================================================================
@@ -1101,6 +1166,14 @@ describe.runIf(Boolean(PG17_URL))(
           expect(resB1.rows[0].res.code).toBe("settings/version-conflict");
 
           // --- F.2 : Course concurrente de mise à jour avec le même expected_updated_at ---
+          const clientAPid = (
+            await clientA.query<{ pid: number }>("SELECT pg_catalog.pg_backend_pid() AS pid;")
+          ).rows[0].pid;
+          const clientBPid = (
+            await clientB.query<{ pid: number }>("SELECT pg_catalog.pg_backend_pid() AS pid;")
+          ).rows[0].pid;
+          expect(clientAPid).not.toBe(clientBPid);
+
           const currentRow = await observer.query<{ updated_at: string }>(
             "SELECT updated_at::text AS updated_at FROM public.app_settings WHERE key = 'country_restrictions';"
           );
@@ -1139,7 +1212,55 @@ describe.runIf(Boolean(PG17_URL))(
               return r;
             });
 
-          await new Promise((resolve) => setTimeout(resolve, 200));
+          // Attente déterministe et bornée sur pg_stat_activity (session B bloquée sur un verrou par session A)
+          const lockTimeoutMs = 5_000;
+          const lockDeadline = Date.now() + lockTimeoutMs;
+          let observedLock: {
+            pid: number;
+            wait_event_type: string | null;
+            wait_event: string | null;
+            blocked_by_a: boolean;
+          } | null = null;
+
+          while (Date.now() < lockDeadline) {
+            const lockCheck = await observer.query<{
+              pid: number;
+              wait_event_type: string | null;
+              wait_event: string | null;
+              blocked_by_a: boolean;
+            }>(
+              `
+                SELECT
+                  pid,
+                  wait_event_type,
+                  wait_event,
+                  ($3::integer = ANY(pg_catalog.pg_blocking_pids(pid))) AS blocked_by_a
+                FROM pg_catalog.pg_stat_activity
+                WHERE datname = $1
+                  AND pid = $2
+                  AND state = 'active'
+                  AND wait_event_type = 'Lock';
+              `,
+              [MAIN_TEST_DB, clientBPid, clientAPid]
+            );
+            if (lockCheck.rows.length > 0 && lockCheck.rows[0].blocked_by_a) {
+              observedLock = lockCheck.rows[0];
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+
+          if (!observedLock) {
+            throw new Error(
+              `F.2 lock proof failed: session B (pid=${clientBPid}) did not enter wait_event_type='Lock' blocked by session A (pid=${clientAPid}) within ${lockTimeoutMs}ms.`
+            );
+          }
+
+          expect(observedLock).toMatchObject({
+            pid: clientBPid,
+            wait_event_type: "Lock",
+            blocked_by_a: true,
+          });
           expect(clientB2Settled).toBe(false);
 
           await clientA.query("COMMIT;");
@@ -1309,7 +1430,28 @@ describe.runIf(Boolean(PG17_URL))(
           },
         ]);
 
-        // 4. Invariant global MIG-06 : exactement 55 politiques RLS sur les 17 tables publiques
+        // 4. Invariant global MIG-06 : exactement 55 politiques RLS couvrant bien les 17 tables publiques
+        const expectedMig06Tables = [
+          "profiles",
+          "user_identity_mappings",
+          "projects",
+          "project_members",
+          "project_files",
+          "license_keys",
+          "subscriptions",
+          "payments",
+          "connection_logs",
+          "subscriber_usage",
+          "audit_logs",
+          "feedback",
+          "payment_webhook_events",
+          "app_settings",
+          "commercial_visits",
+          "notifications",
+          "interactive_diagrams",
+        ] as const;
+        expect(expectedMig06Tables).toHaveLength(17);
+
         const totalPols = await mainPool.query<{ total: number }>(`
           SELECT count(*)::integer AS total
           FROM pg_catalog.pg_policies pol
@@ -1323,6 +1465,42 @@ describe.runIf(Boolean(PG17_URL))(
             );
         `);
         expect(totalPols.rows[0].total).toBe(55);
+
+        const distinctTablesCheck = await mainPool.query<{ distinct_tables: number }>(
+          `
+            SELECT count(DISTINCT pol.tablename::text)::integer AS distinct_tables
+            FROM pg_catalog.pg_policies pol
+            WHERE pol.schemaname = 'public'
+              AND pol.tablename::text = ANY($1::text[]);
+          `,
+          [expectedMig06Tables]
+        );
+        expect(distinctTablesCheck.rows[0].distinct_tables).toBe(17);
+
+        const perTableCoverage = await mainPool.query<{
+          tablename: string;
+          policy_count: number;
+        }>(
+          `
+            SELECT
+              expected.tablename,
+              count(pol.policyname)::integer AS policy_count
+            FROM unnest($1::text[]) AS expected(tablename)
+            LEFT JOIN pg_catalog.pg_policies pol
+              ON pol.schemaname = 'public'
+             AND pol.tablename::text = expected.tablename
+            GROUP BY expected.tablename
+            ORDER BY expected.tablename;
+          `,
+          [expectedMig06Tables]
+        );
+        expect(perTableCoverage.rows).toHaveLength(17);
+        for (const row of perTableCoverage.rows) {
+          expect(
+            row.policy_count,
+            `Expected at least 1 RLS policy on public.${row.tablename}`
+          ).toBeGreaterThanOrEqual(1);
+        }
 
         // 5. Application effective de RLS sur app_settings & audit_logs selon le rôle connecté
         const c = await mainPool.connect();
