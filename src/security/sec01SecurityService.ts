@@ -1243,7 +1243,11 @@ export function verifyProductionConfig(
     "DATABASE_URL",
     "DIRECT_URL",
     "SQL_PASSWORD",
-    "SQL_ADMIN_PASSWORD"
+    "SQL_ADMIN_PASSWORD",
+    "SANITY_API_TOKEN",
+    "SANITY_WRITE_TOKEN",
+    "SANITY_AUTH_TOKEN",
+    "SANITY_WEBHOOK_SECRET"
   ];
 
   for (const name of sensitiveSecretNames) {
