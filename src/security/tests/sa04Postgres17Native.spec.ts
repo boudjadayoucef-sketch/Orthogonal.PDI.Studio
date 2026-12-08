@@ -620,23 +620,52 @@ describe.runIf(Boolean(PG17_URL))(
           is_grantable: false,
         });
 
-        // Contrôle strict de public.is_service_role() (MIG-02 FIX-01) avec postgres, service_role, supabase_admin, anon, authenticated
+        // Contrôle strict des ACL et du comportement de public.is_service_role() (MIG-02 FIX-01) :
+        // REVOKE ALL FROM PUBLIC, anon ; GRANT EXECUTE TO authenticated, service_role (owner = postgres).
         const c = await mainPool.connect();
         try {
+          const isServiceRolePrivs = await c.query<{ role_name: string; can_exec: boolean }>(`
+            SELECT
+              r AS role_name,
+              pg_catalog.has_function_privilege(r, 'public.is_service_role()', 'EXECUTE') AS can_exec
+            FROM unnest(ARRAY['postgres', 'service_role', 'supabase_admin', 'authenticated', 'anon']) AS r
+            ORDER BY r;
+          `);
+          expect(Object.fromEntries(isServiceRolePrivs.rows.map((r) => [r.role_name, r.can_exec]))).toEqual({
+            anon: false,
+            authenticated: true,
+            postgres: true,
+            service_role: true,
+            supabase_admin: false,
+          });
+
+          const supabaseAdminExecRes = await c.query<{ can_exec: boolean }>(
+            "SELECT pg_catalog.has_function_privilege('supabase_admin', 'public.is_service_role()', 'EXECUTE') AS can_exec;"
+          );
+          const supabaseAdminCanExec = supabaseAdminExecRes.rows[0].can_exec;
+          expect(supabaseAdminCanExec).toBe(false);
+
           await setSessionContext(c, "postgres", null, "postgres");
           expect((await c.query<{ ok: boolean }>("SELECT public.is_service_role() AS ok")).rows[0].ok).toBe(true);
 
           await setSessionContext(c, "service_role", null, "service_role");
           expect((await c.query<{ ok: boolean }>("SELECT public.is_service_role() AS ok")).rows[0].ok).toBe(true);
 
-          await setSessionContext(c, "supabase_admin", null, "supabase_admin");
-          expect((await c.query<{ ok: boolean }>("SELECT public.is_service_role() AS ok")).rows[0].ok).toBe(true);
+          // supabase_admin (rôle non-superuser sans EXECUTE sur public.is_service_role()) :
+          // absence de privilège déjà prouvée ci-dessus ; aucun appel direct sous ce rôle.
+          if (supabaseAdminCanExec) {
+            await setSessionContext(c, "supabase_admin", null, "supabase_admin");
+            expect((await c.query<{ ok: boolean }>("SELECT public.is_service_role() AS ok")).rows[0].ok).toBe(true);
+          }
 
           await setSessionContext(c, "authenticated", SYNTHETIC_CLIENT_UUID, "authenticated");
           expect((await c.query<{ ok: boolean }>("SELECT public.is_service_role() AS ok")).rows[0].ok).toBe(false);
 
+          // anon : EXECUTE explicitement révoqué par MIG-02 FIX-01 -> refus PostgreSQL 42501
           await setSessionContext(c, "anon", null, "anon");
-          expect((await c.query<{ ok: boolean }>("SELECT public.is_service_role() AS ok")).rows[0].ok).toBe(false);
+          await expect(c.query("SELECT public.is_service_role() AS ok")).rejects.toThrow(
+            /permission denied/i
+          );
 
           // Session postgres avec identité JWT cliente spoofée -> is_service_role() DOIT renvoyer false
           await setSessionContext(c, "postgres", SYNTHETIC_CLIENT_UUID, "authenticated");
