@@ -87,6 +87,14 @@ jobs:
 
           docker rm -f "${PG17_CONTAINER_NAME}" >/dev/null 2>&1 || true
           docker pull "${PG17_IMAGE}"
+
+          PULLED_IMAGE_ID=$(docker image inspect --format='{{.Id}}' "${PG17_IMAGE}")
+          if [ -z "${PULLED_IMAGE_ID}" ]; then
+            echo "::error::Failed to resolve local Docker image ID for pinned reference ${PG17_IMAGE}."
+            exit 1
+          fi
+          IMAGE_REPO_DIGESTS=$(docker image inspect --format='{{range $i, $d := .RepoDigests}}{{if $i}},{{end}}{{$d}}{{end}}' "${PG17_IMAGE}" 2>/dev/null || true)
+
           docker run -d \
             --name "${PG17_CONTAINER_NAME}" \
             -p 127.0.0.1:5432:5432 \
@@ -109,13 +117,21 @@ jobs:
             exit 1
           fi
 
-          REPO_DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' "${PG17_CONTAINER_NAME}")
+          CONTAINER_IMAGE_ID=$(docker inspect --format='{{.Image}}' "${PG17_CONTAINER_NAME}")
+          if [ -z "${CONTAINER_IMAGE_ID}" ] || [ "${PULLED_IMAGE_ID}" != "${CONTAINER_IMAGE_ID}" ]; then
+            echo "::error::Docker image/container ID mismatch (pulled='${PULLED_IMAGE_ID}', container='${CONTAINER_IMAGE_ID}')."
+            exit 1
+          fi
+
           PG_VERSION_STR=$(docker exec "${PG17_CONTAINER_NAME}" psql -U "${PG17_USER}" -d "${PG17_DB_NAME}" -tAc "SELECT version();")
 
           {
             echo "=== POSTGRESQL 17 NATIVE CONTAINER PROOF ==="
             echo "Container: ${PG17_CONTAINER_NAME}"
-            echo "RepoDigest: ${REPO_DIGEST}"
+            echo "PinnedImage: ${PG17_IMAGE}"
+            echo "ImageId: ${PULLED_IMAGE_ID}"
+            echo "ContainerImageId: ${CONTAINER_IMAGE_ID}"
+            echo "ImageRepoDigests: ${IMAGE_REPO_DIGESTS:-<none>}"
             echo "SELECT version(): ${PG_VERSION_STR}"
           } | tee artifacts/sa04-pg17-validation.log
 
