@@ -34,7 +34,6 @@ jobs:
       PG17_USER: postgres
       R6_COMMIT_SHA: ec1217ff1bfdf3df0ef434649ae09fb675c9afbb
       R6_SQL_SHA256: eb92ea9a3bdf527262f86339b35f05908b9ab37e4424a2e7af5eb883cb945b0e
-      R6_SPEC_SHA256: e0cbddcf9b4d248d8fa8f385cee07cc59f2bce03e69de2b7cd2cff87dba687f0
 
     steps:
       - name: Checkout full Git history
@@ -42,7 +41,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify R6 commit ancestry & immutable R6 file SHA-256 checksums
+      - name: Verify R6 commit ancestry & immutable R6 SQL SHA-256 checksum
         run: |
           set -euo pipefail
           echo "=== 1. GIT BASELINE & R6 ANCESTRY CHECK ==="
@@ -52,15 +51,19 @@ jobs:
           git merge-base --is-ancestor "${R6_COMMIT_SHA}" HEAD
           echo "Confirmed: R6 commit ${R6_COMMIT_SHA} is an ancestor of HEAD."
 
-          echo "=== 2. R6 FILES IMMUTABILITY SINCE R6 COMMIT ==="
+          echo "=== 2. R6 SQL IMMUTABILITY SINCE R6 COMMIT ==="
           git diff --exit-code "${R6_COMMIT_SHA}" HEAD -- \
-            docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql \
-            src/security/tests/sa04SettingsAndCountries.spec.ts
+            docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql
 
-          echo "=== 3. R6 SHA-256 VERIFICATION ==="
-          printf "%s  %s\n%s  %s\n" \
-            "${R6_SQL_SHA256}" "docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql" \
-            "${R6_SPEC_SHA256}" "src/security/tests/sa04SettingsAndCountries.spec.ts" | sha256sum -c -
+          echo "=== 3. R6 SQL SHA-256 VERIFICATION ==="
+          printf "%s  %s\n" \
+            "${R6_SQL_SHA256}" "docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql" | sha256sum -c -
+
+          echo "=== 4. R6 REGRESSION SUITE PRESENCE CHECK ==="
+          test -s src/security/tests/sa04SettingsAndCountries.spec.ts
+          grep -Fq 'describe("9.6 PostgreSQL réel local (PGlite WASM 18.7)' src/security/tests/sa04SettingsAndCountries.spec.ts
+          grep -Fq 'R6 FIX A' src/security/tests/sa04SettingsAndCountries.spec.ts
+          echo "Confirmed: R6 SQL immutable (SHA-256 verified) and R6 regression suite retained for Vitest execution."
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4

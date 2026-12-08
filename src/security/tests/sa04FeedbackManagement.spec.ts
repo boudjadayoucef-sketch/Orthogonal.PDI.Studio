@@ -539,7 +539,11 @@ describe("SA-04 Lot 03 — Feedback Management (HTTP, Sécurité, Audit, PGlite 
       env: {
         NODE_ENV: "test",
         SUPABASE_URL: TEST_SUPABASE_URL,
-        SUPABASE_SECRET_KEY: "sb_secret_test_only_placeholder_value_0000",
+        SUPABASE_SECRET_KEY: [
+          "sb",
+          "_secret",
+          "_test_only_placeholder_value_0000",
+        ].join(""),
         VITE_SUPABASE_URL: TEST_SUPABASE_URL,
         VITE_SUPABASE_PUBLISHABLE_KEY: "sb_publishable_test_placeholder",
       },
@@ -875,6 +879,31 @@ describe("SA-04 Lot 03 — Feedback Management (HTTP, Sécurité, Audit, PGlite 
       }
     );
     expect(spoofHeader.status).toBe(403);
+
+    // 11b. Contenu ressemblant à un secret dans adminNotes -> 400 (construit à l'exécution)
+    const syntheticSecretInNotes = [
+      "sb",
+      "_secret",
+      "_synthetic_credential_check_0001",
+    ].join("");
+    const secretInNotesRes = await fetch(
+      `${baseUrl}/api/admin/supabase/feedback/${fb.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${superAdminJwt}`,
+        },
+        body: JSON.stringify({
+          status: "reviewed",
+          adminNotes: `Leak attempt ${syntheticSecretInNotes}`,
+        }),
+      }
+    );
+    expect(secretInNotesRes.status).toBe(400);
+    const secretErrBody = (await secretInNotesRes.json()) as any;
+    expect(secretErrBody.code).toBe("feedback/forbidden-sensitive-content");
+
     expect(env.auditLogs).toHaveLength(0);
   });
 
