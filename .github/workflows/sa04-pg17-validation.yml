@@ -103,23 +103,45 @@ jobs:
             -e "POSTGRES_PASSWORD=${EPHEMERAL_PG_PW}" \
             "${PG17_IMAGE}" >/dev/null
 
-          READY=0
-          for i in $(seq 1 30); do
-            if docker exec "${PG17_CONTAINER_NAME}" pg_isready -U "${PG17_USER}" -d "${PG17_DB_NAME}" >/dev/null 2>&1; then
-              READY=1
+          CONTAINER_IMAGE_ID=$(docker inspect --format='{{.Image}}' "${PG17_CONTAINER_NAME}")
+          if [ -z "${CONTAINER_IMAGE_ID}" ] || [ "${PULLED_IMAGE_ID}" != "${CONTAINER_IMAGE_ID}" ]; then
+            echo "::error::Docker image/container ID mismatch (pulled='${PULLED_IMAGE_ID}', container='${CONTAINER_IMAGE_ID}')."
+            exit 1
+          fi
+
+          DEADLINE=$(( $(date +%s) + 60 ))
+          INIT_COMPLETE=0
+          while true; do
+            if docker logs "${PG17_CONTAINER_NAME}" 2>&1 | grep -Fq "PostgreSQL init process complete; ready for start up."; then
+              INIT_COMPLETE=1
+              break
+            fi
+            if [ "$(date +%s)" -ge "${DEADLINE}" ]; then
               break
             fi
             sleep 1
           done
 
-          if [ "${READY}" -ne 1 ]; then
-            echo "::error::PostgreSQL 17 container failed readiness check."
+          if [ "${INIT_COMPLETE}" -ne 1 ]; then
+            echo "::error::PostgreSQL 17 container did not reach init completion marker within 60s."
             exit 1
           fi
 
-          CONTAINER_IMAGE_ID=$(docker inspect --format='{{.Image}}' "${PG17_CONTAINER_NAME}")
-          if [ -z "${CONTAINER_IMAGE_ID}" ] || [ "${PULLED_IMAGE_ID}" != "${CONTAINER_IMAGE_ID}" ]; then
-            echo "::error::Docker image/container ID mismatch (pulled='${PULLED_IMAGE_ID}', container='${CONTAINER_IMAGE_ID}')."
+          SQL_READY=0
+          while true; do
+            SELECT_ONE=$(docker exec "${PG17_CONTAINER_NAME}" psql -U "${PG17_USER}" -d "${PG17_DB_NAME}" -tAc "SELECT 1;" 2>/dev/null || true)
+            if [ "${SELECT_ONE}" = "1" ]; then
+              SQL_READY=1
+              break
+            fi
+            if [ "$(date +%s)" -ge "${DEADLINE}" ]; then
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "${SQL_READY}" -ne 1 ]; then
+            echo "::error::PostgreSQL 17 container failed SQL readiness check (SELECT 1) within 60s."
             exit 1
           fi
 
