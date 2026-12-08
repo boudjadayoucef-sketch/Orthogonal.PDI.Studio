@@ -7,15 +7,14 @@ import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { isStagingSandboxMode, seedSandboxDefaultProjectIfEmpty } from './lib/stagingSandbox.ts';
-import { initClarity } from './lib/clarity.ts';
 
 // MIG-05-FIX-01 : Aucun appel reseau Firebase/Firestore au demarrage de l'application.
 if (isStagingSandboxMode()) {
   seedSandboxDefaultProjectIfEmpty();
 }
 
-// Initialiser Microsoft Clarity si configuré
-initClarity();
+// SA-04 LOT 04-A : Microsoft Clarity strictement désactivé par défaut au démarrage
+// (aucun mécanisme de consentement explicite auditable disponible).
 // PATCH 017H : index.css est injecte par ./pdiInlineStyles (bundle JS).
 
 // Global error listener for non-React uncaught runtime and resource-loading crashes
