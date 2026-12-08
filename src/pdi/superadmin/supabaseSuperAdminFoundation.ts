@@ -97,8 +97,8 @@ const CAPABILITY_LIST: readonly SupabaseAdminCapabilityDescriptor[] = [
     label: "Gestion des contenus et communications",
     category: "gestion",
     description:
-      "Contrats de gestion des retours utilisateurs (public.feedback), Sanity CMS et analytique Clarity (lots suivants).",
-    lotStatus: "contract_ready_next_lots",
+      "Gestion autoritative des retours utilisateurs (public.feedback — SA-04 Lot 03 opérationnel) ; Sanity CMS et Microsoft Clarity restent en lots suivants.",
+    lotStatus: "operational_sa04",
     allowedRoles: ["super_admin"],
   },
   {
@@ -374,11 +374,12 @@ export const SUPABASE_SUPER_ADMIN_SECTIONS: readonly SupabaseSuperAdminSectionDe
     order: 10,
     label: "Feedback",
     titleFr: "Retours utilisateurs",
-    availability: "pending_development",
+    availability: "operational_sa04",
     requiredCapability: "admin.content_communications.manage",
-    dataSourceLabel: "Table public.feedback",
+    dataSourceLabel:
+      "Table public.feedback (via GET/PATCH /api/admin/supabase/feedback)",
     description:
-      "Module de traitement et qualification des retours utilisateurs (public.feedback) prévu dans un lot ultérieur.",
+      "Consultation, filtrage multi-critères, inspection et qualification (statut + notes administratives) des retours utilisateurs (public.feedback) avec audit fail-closed.",
   },
   {
     id: "sanity_cms",

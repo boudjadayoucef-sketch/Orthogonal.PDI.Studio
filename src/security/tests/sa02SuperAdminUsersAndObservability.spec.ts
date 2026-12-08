@@ -314,7 +314,7 @@ describe("SA-02 — A. Contrats, Assainissement, UI SSR & Internationalisation E
       "subscriber_usage",
       "audit_logs",
     ]);
-    expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toHaveLength(3);
+    expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toHaveLength(2);
   });
 
   it("A2. assainit strictement tout secret, Bearer, JWT ou token dans les traces d'observabilité", () => {

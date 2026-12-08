@@ -824,7 +824,6 @@ describe("SA-03 — A. Contrats commerciaux, CSPRNG, UI React SSR (4 sections) &
       "audit_logs",
     ]);
     expect(SA03_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
-      "feedback",
       "sanity_cms",
       "clarity",
     ]);

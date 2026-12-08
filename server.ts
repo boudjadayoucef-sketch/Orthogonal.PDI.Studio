@@ -93,6 +93,17 @@ import {
   SupabaseAdminSa04Error,
   type SupabaseSuperAdminSa04Service,
 } from "./src/server/supabaseSuperAdminSa04Service.js";
+import {
+  createSupabaseSuperAdminFeedbackService,
+  SupabaseAdminFeedbackError,
+  type SupabaseSuperAdminFeedbackService,
+} from "./src/server/supabaseSuperAdminFeedbackService.js";
+import {
+  isValidSa04FeedbackCategory,
+  isValidSa04FeedbackRating,
+  SA04_FEEDBACK_MAX_MESSAGE_LENGTH,
+  SA04_FEEDBACK_MAX_TITLE_LENGTH,
+} from "./src/pdi/superadmin/sa04FeedbackFoundation.js";
 import { PDI_DEFAULT_COUNTRIES } from "./src/pdi/data/pdiGeoData.js";
 
 export interface PdiServerDependencies {
@@ -102,6 +113,7 @@ export interface PdiServerDependencies {
   supabaseAdminSa02Service?: SupabaseSuperAdminSa02Service;
   supabaseAdminSa03Service?: SupabaseSuperAdminSa03Service;
   supabaseAdminSa04Service?: SupabaseSuperAdminSa04Service;
+  supabaseAdminFeedbackService?: SupabaseSuperAdminFeedbackService;
   pendingOrderRepository?: PendingOrderRepository;
   webhookIdempotencyRepository?: WebhookIdempotencyRepository;
   webhookAdminAuth?: WebhookAdminAuth;
@@ -201,6 +213,12 @@ function sendClassifiedServerError(
     });
   }
   if (err instanceof SupabaseAdminSa04Error) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+    });
+  }
+  if (err instanceof SupabaseAdminFeedbackError) {
     return res.status(err.statusCode).json({
       error: err.message,
       code: err.code,
@@ -1055,6 +1073,141 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   );
 
   // =========================================================================
+  // 1-QUINQUIES. ROUTES SUPER ADMIN SA-04 LOT 03 (FEEDBACK MANAGEMENT)
+  // =========================================================================
+  const getFeedbackAdminService = (): SupabaseSuperAdminFeedbackService =>
+    deps.supabaseAdminFeedbackService ??
+    createSupabaseSuperAdminFeedbackService(getSupabaseAdminClient());
+
+  app.get(
+    "/api/admin/supabase/feedback",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.content_communications.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const pageVal =
+          req.query.page !== undefined ? Number(req.query.page) : undefined;
+        const pageSizeVal =
+          req.query.pageSize !== undefined
+            ? Number(req.query.pageSize)
+            : undefined;
+        if (
+          (pageVal !== undefined && (!Number.isInteger(pageVal) || pageVal < 1)) ||
+          (pageSizeVal !== undefined &&
+            (!Number.isInteger(pageSizeVal) || pageSizeVal < 1 || pageSizeVal > 100))
+        ) {
+          return res.status(400).json({
+            error: "Invalid pagination parameters.",
+            code: "feedback/invalid-query",
+          });
+        }
+        const payload = await getFeedbackAdminService().listFeedback({
+          search:
+            typeof req.query.search === "string" ? req.query.search : undefined,
+          category:
+            typeof req.query.category === "string"
+              ? req.query.category
+              : undefined,
+          status:
+            typeof req.query.status === "string" ? req.query.status : undefined,
+          rating:
+            typeof req.query.rating === "string" ? req.query.rating : undefined,
+          sortDir:
+            typeof req.query.sortDir === "string" ? req.query.sortDir : undefined,
+          page: pageVal,
+          pageSize: pageSizeVal,
+        });
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load user feedback list.",
+          "feedback/list-failed"
+        );
+      }
+    }
+  );
+
+  app.get(
+    "/api/admin/supabase/feedback/:feedbackId",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.content_communications.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const feedbackId = String(req.params.feedbackId ?? "").trim();
+        const payload = await getFeedbackAdminService().getFeedbackDetail(
+          feedbackId
+        );
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load feedback detail.",
+          "feedback/detail-failed"
+        );
+      }
+    }
+  );
+
+  app.patch(
+    "/api/admin/supabase/feedback/:feedbackId",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.content_communications.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({
+            error: "Unauthorized",
+            code: "auth/missing-session",
+          });
+        }
+        const feedbackId = String(req.params.feedbackId ?? "").trim();
+        const actorOverrideRaw =
+          req.body?.actorUserId ??
+          req.body?.actor_user_id ??
+          req.body?.actorEmail ??
+          req.body?.actor_email ??
+          req.body?.actorId ??
+          req.body?.actor_id ??
+          req.body?.updatedBy ??
+          req.body?.updated_by ??
+          req.headers["x-pdi-actor-id"] ??
+          req.headers["x-actor-id"];
+
+        const result = await getFeedbackAdminService().updateFeedback({
+          actorSession: session,
+          feedbackId,
+          body: req.body,
+          forbiddenClientActorOverride:
+            actorOverrideRaw !== undefined && actorOverrideRaw !== null
+              ? String(actorOverrideRaw).trim() || "forbidden"
+              : undefined,
+        });
+        return res.json({ ok: true, ...result });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to update user feedback.",
+          "feedback/update-failed"
+        );
+      }
+    }
+  );
+
+  // =========================================================================
   // 2. ROUTES PUBLIQUES & INSCRIPTION / LICENCES / FEEDBACK (100 % SUPABASE)
   // =========================================================================
   app.get("/api/public/countries", async (_req, res) => {
@@ -1267,9 +1420,35 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
         }
         const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
         const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
-        if (!title || !message) {
+        if (
+          !title ||
+          !message ||
+          title.length > SA04_FEEDBACK_MAX_TITLE_LENGTH ||
+          message.length > SA04_FEEDBACK_MAX_MESSAGE_LENGTH
+        ) {
           return res.status(400).json({
-            error: "Titre et message requis pour envoyer un retour.",
+            error: `Titre (1..${SA04_FEEDBACK_MAX_TITLE_LENGTH} car.) et message (1..${SA04_FEEDBACK_MAX_MESSAGE_LENGTH} car.) requis pour envoyer un retour.`,
+            code: "feedback/invalid-payload",
+          });
+        }
+
+        const rawCategory =
+          req.body?.category === undefined
+            ? "general_feedback"
+            : typeof req.body.category === "string"
+              ? req.body.category.trim()
+              : "";
+        if (!isValidSa04FeedbackCategory(rawCategory)) {
+          return res.status(400).json({
+            error: "Catégorie de retour invalide.",
+            code: "feedback/invalid-payload",
+          });
+        }
+
+        const rawRating = req.body?.rating === undefined ? 5 : Number(req.body.rating);
+        if (!isValidSa04FeedbackRating(rawRating)) {
+          return res.status(400).json({
+            error: "Note globale invalide (entier de 1 à 5 requis).",
             code: "feedback/invalid-payload",
           });
         }
@@ -1279,8 +1458,8 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           userId: session.userId,
           userEmail: session.email,
           userName: session.profile.name,
-          category: typeof req.body?.category === "string" ? req.body.category : "general_feedback",
-          rating: Number(req.body?.rating ?? 5),
+          category: rawCategory,
+          rating: rawRating,
           title,
           message,
         });

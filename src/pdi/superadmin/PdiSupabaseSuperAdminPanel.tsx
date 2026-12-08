@@ -40,6 +40,7 @@ import { Sa03SubscriptionsSection } from "./Sa03SubscriptionsSection";
 import { Sa03LicenseKeysSection } from "./Sa03LicenseKeysSection";
 import { Sa03CommercialVisitsSection } from "./Sa03CommercialVisitsSection";
 import { Sa04SettingsAndCountriesSection } from "./Sa04SettingsAndCountriesSection";
+import { Sa04FeedbackSection } from "./Sa04FeedbackSection";
 
 export interface PdiSupabaseSuperAdminPanelProps {
   currentUserEmail?: string;
@@ -1025,6 +1026,14 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
               onOpenCountryRestrictions={() =>
                 onSelectSection?.("country_restrictions")
               }
+            />
+          ) : currentSectionDef.id === "feedback" ? (
+            <Sa04FeedbackSection
+              locale={locale}
+              canManageContent={grantedCapabilitySet.has(
+                "admin.content_communications.manage"
+              )}
+              onFeedbackUpdated={onRefresh}
             />
           ) : currentSectionDef.id === "audit_logs" ? (
             <div data-testid="supabase-admin-section-audit_logs">

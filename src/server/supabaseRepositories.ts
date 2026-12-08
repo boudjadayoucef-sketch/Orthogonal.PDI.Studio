@@ -4395,18 +4395,32 @@ export function createSupabaseBusinessActionsService(adminClient: SupabaseClient
       const category = validCategories.has(input.category)
         ? input.category
         : "general_feedback";
-      const rating = Math.min(5, Math.max(1, Math.round(Number(input.rating) || 5)));
+      const parsedRating = Number(input.rating ?? 5);
+      const rating = Math.min(
+        5,
+        Math.max(1, Math.round(Number.isFinite(parsedRating) ? parsedRating : 5))
+      );
+      const rawUserName = typeof input.userName === "string" ? input.userName.trim() : "";
+      const safeUserName = (
+        rawUserName.length > 0 ? rawUserName : "Utilisateur PD&I"
+      ).slice(0, 100);
+      const safeTitle = String(input.title ?? "").trim().slice(0, 200);
+      const safeMessage = String(input.message ?? "").trim().slice(0, 4000);
+
+      if (!safeTitle || !safeMessage) {
+        throw new Error("Titre et message requis pour enregistrer un retour.");
+      }
 
       const { data, error } = await adminClient
         .from("feedback")
         .insert({
           user_id: input.userId,
           user_email: input.userEmail,
-          user_name: (input.userName || "Utilisateur PD&I").slice(0, 120),
+          user_name: safeUserName,
           category,
           rating,
-          title: input.title.trim().slice(0, 160),
-          message: input.message.trim().slice(0, 4000),
+          title: safeTitle,
+          message: safeMessage,
           status: "new",
         })
         .select("*")
