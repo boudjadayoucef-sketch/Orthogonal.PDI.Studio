@@ -14,9 +14,6 @@ export default defineConfig(() => {
         'react',
         'react-dom',
         'lucide-react',
-        'firebase/app',
-        'firebase/firestore',
-        'firebase/auth',
         'html2canvas',
         'jspdf',
         'jszip',
@@ -30,9 +27,6 @@ export default defineConfig(() => {
       rollupOptions: {
         output: {
           manualChunks(id) {
-            if (id.includes('node_modules/firebase')) {
-              return 'vendor-firebase';
-            }
             if (id.includes('node_modules/lucide-react')) {
               return 'vendor-icons';
             }
