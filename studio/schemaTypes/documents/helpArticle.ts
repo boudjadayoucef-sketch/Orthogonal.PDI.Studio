@@ -1,10 +1,8 @@
-import { BookIcon } from "@sanity/icons/Book";
 import { defineArrayMember, defineField, defineType } from "sanity";
 
 export const helpArticle = defineType({
   name: "helpArticle",
   type: "document",
-  icon: BookIcon,
   fields: [
     defineField({
       name: "title",
