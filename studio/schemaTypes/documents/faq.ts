@@ -33,12 +33,16 @@ export const faq = defineType({
     defineField({
       name: "sortOrder",
       type: "number",
+      description:
+        "Ordre d'affichage croissant dans une même catégorie. Les valeurs égales sont autorisées.",
       initialValue: 0,
       validation: (rule) => rule.required().integer().min(0),
     }),
     defineField({
       name: "status",
       type: "string",
+      description:
+        "Statut éditorial draft/published. Il ne remplace pas le workflow de publication natif des documents Sanity.",
       options: {
         list: [
           { title: "Brouillon", value: "draft" },
