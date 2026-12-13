@@ -51,9 +51,8 @@ jobs:
         with:
           node-version: 22
 
-      # studio/ does not yet contain a committed lockfile.
-      - name: Install Studio dependencies
-        run: npm install --no-audit --no-fund
+      - name: Install Studio dependencies (npm ci)
+        run: npm ci
 
       - name: Check Sanity Studio configuration and schemas
         run: npm run check
