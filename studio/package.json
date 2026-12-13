@@ -7,7 +7,7 @@
     "dev": "sanity dev",
     "build": "sanity build",
     "check": "sanity check",
-    "schema:deploy": "sanity schema deploy"
+    "schema:deploy": "sanity schemas deploy"
   },
   "dependencies": {
     "@sanity/icons": "^3.7.4",
