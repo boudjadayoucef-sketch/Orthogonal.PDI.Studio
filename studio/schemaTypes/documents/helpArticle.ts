@@ -75,7 +75,7 @@ export const helpArticle = defineType({
                       rule.required().uri({ scheme: ["http", "https", "mailto"] }),
                   }),
                 ],
-              }),
+              },
             ],
           },
         }),
