@@ -13,7 +13,16 @@ export const announcement = defineType({
       name: "slug",
       type: "slug",
       options: { source: "title", maxLength: 120 },
-      validation: (rule) => rule.required(),
+      validation: (rule) =>
+        rule.required().custom((value) => {
+          const current = (value as { current?: unknown } | undefined)?.current;
+          if (typeof current !== "string" || current.length < 2) {
+            return "Le slug doit contenir au moins 2 caractères.";
+          }
+          return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(current)
+            ? true
+            : "Le slug doit être en minuscules, au format kebab-case.";
+        }),
     }),
     defineField({
       name: "tag",
@@ -32,7 +41,8 @@ export const announcement = defineType({
     defineField({
       name: "status",
       type: "string",
-      description: "État éditorial applicatif. La publication Sanity reste contrôlée séparément par le workflow de documents.",
+      description:
+        "État éditorial applicatif (draft/published). La publication Sanity reste contrôlée séparément par le workflow de documents.",
       options: {
         list: [
           { title: "Brouillon", value: "draft" },
@@ -57,6 +67,8 @@ export const announcement = defineType({
     defineField({
       name: "publishedAt",
       type: "datetime",
+      description:
+        "Date éditoriale facultative ; la publication effective reste déterminée par l'état de publication Sanity.",
     }),
   ],
   preview: {
