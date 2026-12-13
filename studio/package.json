@@ -10,12 +10,12 @@
     "schema:deploy": "sanity schemas deploy"
   },
   "dependencies": {
-    "@sanity/icons": "^3.7.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "sanity": "^5.0.0"
   },
   "devDependencies": {
+    "@types/node": "^22.13.10",
     "@types/react": "^19.0.0",
     "typescript": "~5.8.2"
   }
