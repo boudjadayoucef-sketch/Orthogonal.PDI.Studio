@@ -1,10 +1,8 @@
-import { DocumentTextIcon } from "@sanity/icons/DocumentText";
 import { defineField, defineType } from "sanity";
 
 export const announcement = defineType({
   name: "announcement",
   type: "document",
-  icon: DocumentTextIcon,
   fields: [
     defineField({
       name: "title",
