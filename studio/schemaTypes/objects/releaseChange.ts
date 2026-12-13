@@ -1,10 +1,8 @@
-import { TagIcon } from "@sanity/icons/Tag";
 import { defineField, defineType } from "sanity";
 
 export const releaseChange = defineType({
   name: "releaseChange",
   type: "object",
-  icon: TagIcon,
   fields: [
     defineField({
       name: "category",
