@@ -105,6 +105,11 @@ import {
   SA04_FEEDBACK_MAX_TITLE_LENGTH,
 } from "./src/pdi/superadmin/sa04FeedbackFoundation.js";
 import { PDI_DEFAULT_COUNTRIES } from "./src/pdi/data/pdiGeoData.js";
+import {
+  createSanityGateway,
+  type SanityGateway,
+} from "./src/server/sanityClient.js";
+import { createSanityPublicAnnouncementsHandler } from "./src/server/sanityPublicAnnouncementsRoute.js";
 
 export interface PdiServerDependencies {
   requireAuthMiddleware?: express.RequestHandler;
@@ -127,6 +132,7 @@ export interface PdiServerDependencies {
     photoUrl?: string
   ) => Promise<unknown>;
   createViteServer?: typeof CreateViteServerFn;
+  sanityGateway?: SanityGateway;
 }
 
 export interface CreatePdiExpressAppOptions {
@@ -349,6 +355,19 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   };
   app.get("/api/health", handleHealthCheck);
   app.get("/healthz", handleHealthCheck);
+
+  let cachedSanityGateway: SanityGateway | null = deps.sanityGateway ?? null;
+  const getSanityGateway = (): SanityGateway => {
+    if (!cachedSanityGateway) {
+      cachedSanityGateway = createSanityGateway({ env: runtimeEnv });
+    }
+    return cachedSanityGateway;
+  };
+
+  app.get(
+    "/api/public/announcements",
+    createSanityPublicAnnouncementsHandler(getSanityGateway)
+  );
 
   const sandboxGuard = createRejectInStagingSandboxMode(runtimeEnv);
 
