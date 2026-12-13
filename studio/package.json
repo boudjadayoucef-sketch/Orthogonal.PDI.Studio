@@ -1,0 +1,22 @@
+{
+  "name": "orthogonal-pdi-studio-editorial",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "sanity dev",
+    "build": "sanity build",
+    "check": "sanity check",
+    "schema:deploy": "sanity schema deploy"
+  },
+  "dependencies": {
+    "@sanity/icons": "^3.7.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "sanity": "^5.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "typescript": "~5.8.2"
+  }
+}
