@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "sanity dev",
     "build": "sanity build",
-    "check": "sanity check",
+    "check": "tsc --noEmit -p tsconfig.json",
     "schema:deploy": "sanity schemas deploy"
   },
   "dependencies": {
