@@ -33,3 +33,30 @@ jobs:
 
       - name: Build production bundle
         run: npm run build
+
+  validate-sanity-studio:
+    name: Validate standalone Sanity Studio
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: studio
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # studio/ does not yet contain a committed lockfile.
+      - name: Install Studio dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Check Sanity Studio configuration and schemas
+        run: npm run check
+
+      - name: Build Sanity Studio
+        run: npm run build
