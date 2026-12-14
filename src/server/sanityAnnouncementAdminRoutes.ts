@@ -172,11 +172,11 @@ export function createSanityAnnouncementAdminRouter(
     try {
       await audit(options.getAdminClient(), req, "create", null, "success", "requested");
       const announcement = await service.createAnnouncementDraft(body as unknown as AnnouncementInput);
-      await audit(adminClient, req, "create", announcement.id, "success", "completed");
+      await audit(options.getAdminClient(), req, "create", announcement.id, "success", "completed");
       return res.status(201).json({ ok: true, announcement });
     } catch (error) {
       try {
-        await audit(adminClient, req, "create", null, "failure", "failed");
+        await audit(options.getAdminClient(), req, "create", null, "failure", "failed");
       } catch (auditError) {
         return sendError(res, auditError, "admin/audit-write-failed");
       }
@@ -193,17 +193,17 @@ export function createSanityAnnouncementAdminRouter(
       const revision = typeof body.ifRevisionId === "string" ? body.ifRevisionId : "";
       const patch = { ...body };
       delete patch.ifRevisionId;
-      await audit(adminClient, req, "update", String(req.params.id), "success", "requested");
+      await audit(options.getAdminClient(), req, "update", String(req.params.id), "success", "requested");
       const announcement = await service.updateAnnouncementDraft(
         String(req.params.id),
         patch as AnnouncementPatch,
         revision
       );
-      await audit(adminClient, req, "update", announcement.id, "success", "completed");
+      await audit(options.getAdminClient(), req, "update", announcement.id, "success", "completed");
       return res.json({ ok: true, announcement });
     } catch (error) {
       try {
-        await audit(adminClient, req, "update", String(req.params.id), "failure", "failed");
+        await audit(options.getAdminClient(), req, "update", String(req.params.id), "failure", "failed");
       } catch (auditError) {
         return sendError(res, auditError, "admin/audit-write-failed");
       }
@@ -217,17 +217,17 @@ export function createSanityAnnouncementAdminRouter(
     const body = requireObjectBody(req, res);
     if (!body) return;
     try {
-      await audit(adminClient, req, "publish", String(req.params.id), "success", "requested");
+      await audit(options.getAdminClient(), req, "publish", String(req.params.id), "success", "requested");
       const result = await service.publishAnnouncement(
         String(req.params.id),
         typeof body.ifDraftRevisionId === "string" ? body.ifDraftRevisionId : "",
         typeof body.ifPublishedRevisionId === "string" ? body.ifPublishedRevisionId : undefined
       );
-      await audit(adminClient, req, "publish", String(req.params.id), "success", "completed");
+      await audit(options.getAdminClient(), req, "publish", String(req.params.id), "success", "completed");
       return res.json({ ok: true, result });
     } catch (error) {
       try {
-        await audit(adminClient, req, "publish", String(req.params.id), "failure", "failed");
+        await audit(options.getAdminClient(), req, "publish", String(req.params.id), "failure", "failed");
       } catch (auditError) {
         return sendError(res, auditError, "admin/audit-write-failed");
       }
@@ -241,16 +241,16 @@ export function createSanityAnnouncementAdminRouter(
     const body = requireObjectBody(req, res);
     if (!body) return;
     try {
-      await audit(adminClient, req, "unpublish", String(req.params.id), "success", "requested");
+      await audit(options.getAdminClient(), req, "unpublish", String(req.params.id), "success", "requested");
       const result = await service.unpublishAnnouncement(
         String(req.params.id),
         typeof body.ifPublishedRevisionId === "string" ? body.ifPublishedRevisionId : ""
       );
-      await audit(adminClient, req, "unpublish", String(req.params.id), "success", "completed");
+      await audit(options.getAdminClient(), req, "unpublish", String(req.params.id), "success", "completed");
       return res.json({ ok: true, result });
     } catch (error) {
       try {
-        await audit(adminClient, req, "unpublish", String(req.params.id), "failure", "failed");
+        await audit(options.getAdminClient(), req, "unpublish", String(req.params.id), "failure", "failed");
       } catch (auditError) {
         return sendError(res, auditError, "admin/audit-write-failed");
       }
@@ -279,13 +279,13 @@ export function createSanityAnnouncementAdminRouter(
           ? { ifPublishedRevisionId: body.ifPublishedRevisionId }
           : {}),
       };
-      await audit(adminClient, req, "delete", String(req.params.id), "success", "requested");
+      await audit(options.getAdminClient(), req, "delete", String(req.params.id), "success", "requested");
       const result = await service.deleteAnnouncement(String(req.params.id), confirmation);
-      await audit(adminClient, req, "delete", String(req.params.id), "success", "completed");
+      await audit(options.getAdminClient(), req, "delete", String(req.params.id), "success", "completed");
       return res.json({ ok: true, result });
     } catch (error) {
       try {
-        await audit(adminClient, req, "delete", String(req.params.id), "failure", "failed");
+        await audit(options.getAdminClient(), req, "delete", String(req.params.id), "failure", "failed");
       } catch (auditError) {
         return sendError(res, auditError, "admin/audit-write-failed");
       }
