@@ -52,6 +52,8 @@ export interface AnnouncementSummary {
   readonly publishedAt?: string;
   readonly updatedAt?: string;
   readonly nativeState: "draft" | "published";
+  readonly draftRevision?: string;
+  readonly publishedRevision?: string;
 }
 
 export interface AnnouncementDeleteConfirmation {
@@ -237,33 +239,38 @@ export function createSanityAnnouncementService(
         { type: DOCUMENT_TYPE },
         { perspective: "raw" }
       );
-      const byId = new Map<string, SanityAnnouncementDocument>();
+      const versions = new Map<string, { draft: SanityAnnouncementDocument | null; published: SanityAnnouncementDocument | null }>();
       for (const row of rows) {
         if (!row || row._type !== DOCUMENT_TYPE || typeof row._id !== "string") continue;
-        const id = row._id.startsWith("drafts.")
-          ? row._id.slice("drafts.".length)
-          : row._id;
-        const current = byId.get(id);
-        if (!current || row._id.startsWith("drafts.")) byId.set(id, row);
+        const isDraft = row._id.startsWith("drafts.");
+        const id = isDraft ? row._id.slice("drafts.".length) : row._id;
+        const pair = versions.get(id) ?? { draft: null, published: null };
+        if (isDraft) pair.draft = row;
+        else pair.published = row;
+        versions.set(id, pair);
       }
-      return Array.from(byId.values())
+      return Array.from(versions.entries())
         .slice(0, MAX_LIST_ITEMS)
-        .map((row) =>
-          normalizeDocument(
-            row,
-            row._id.startsWith("drafts.") ? "draft" : "published"
-          )
-        );
+        .map(([id, pair]) => {
+          const selected = pair.draft ?? pair.published;
+          if (!selected) throw new Error("Announcement version pair is empty.");
+          return {
+            ...normalizeDocument(selected, pair.draft ? "draft" : "published"),
+            ...(pair.draft ? { draftRevision: pair.draft._rev } : {}),
+            ...(pair.published ? { publishedRevision: pair.published._rev } : {}),
+          };
+        });
     },
 
     async getAnnouncement(id) {
       const pair = await readPair(id);
       const selected = pair.draft ?? pair.published;
       if (!selected) return null;
-      return normalizeDocument(
-        selected,
-        pair.draft ? "draft" : "published"
-      );
+      return {
+        ...normalizeDocument(selected, pair.draft ? "draft" : "published"),
+        ...(pair.draft ? { draftRevision: pair.draft._rev } : {}),
+        ...(pair.published ? { publishedRevision: pair.published._rev } : {}),
+      };
     },
 
     async createAnnouncementDraft(input) {
