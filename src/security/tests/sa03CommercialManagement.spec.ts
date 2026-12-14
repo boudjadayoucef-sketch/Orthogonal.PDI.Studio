@@ -823,10 +823,7 @@ describe("SA-03 — A. Contrats commerciaux, CSPRNG, UI React SSR (4 sections) &
       "subscriber_usage",
       "audit_logs",
     ]);
-    expect(SA03_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
-      "sanity_cms",
-      "clarity",
-    ]);
+    expect(SA03_PENDING_DEVELOPMENT_SECTION_IDS).toEqual(["clarity"]);
 
     // Machine à états abonnements
     expect(isAllowedSubscriptionStatusTransition("pending_activation", "active")).toBe(true);
