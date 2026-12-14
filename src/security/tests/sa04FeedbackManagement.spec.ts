@@ -1335,7 +1335,8 @@ describe("SA-04 Lot 03 — Feedback Management (HTTP, Sécurité, Audit, PGlite 
         onRefresh: () => {},
       })
     );
-    expect(panelSanityHtml).toContain('data-testid="supabase-admin-section-pending"');
+    expect(panelSanityHtml).toContain('data-testid="supabase-admin-section-sanity_cms"');
+    expect(panelSanityHtml).toContain('data-testid="sa02-sanity-cms-section"');
 
     // Browser isolation checks
     const browserFiles = [
