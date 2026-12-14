@@ -264,8 +264,14 @@ export function createSanityAnnouncementAdminRouter(
     const body = requireObjectBody(req, res);
     if (!body) return;
     try {
+      if (body.confirmed !== true) {
+        return res.status(400).json({
+          error: "Explicit deletion confirmation is required.",
+          code: "sanity/deletion-confirmation-required",
+        });
+      }
       const confirmation: AnnouncementDeleteConfirmation = {
-        confirmed: body.confirmed === true,
+        confirmed: true,
         ...(typeof body.ifDraftRevisionId === "string"
           ? { ifDraftRevisionId: body.ifDraftRevisionId }
           : {}),
