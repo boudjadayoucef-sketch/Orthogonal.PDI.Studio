@@ -97,7 +97,7 @@ const CAPABILITY_LIST: readonly SupabaseAdminCapabilityDescriptor[] = [
     label: "Gestion des contenus et communications",
     category: "gestion",
     description:
-      "Gestion autoritative des retours utilisateurs (public.feedback — SA-04 Lot 03 opérationnel) ; Sanity CMS et Microsoft Clarity restent en lots suivants.",
+      "Gestion autoritative des retours utilisateurs (public.feedback — SA-04 Lot 03 opérationnel) et des annonces éditoriales (Sanity CMS — SA-02 C3 opérationnel) ; Microsoft Clarity reste en lot ultérieur.",
     lotStatus: "operational_sa04",
     allowedRoles: ["super_admin"],
   },
