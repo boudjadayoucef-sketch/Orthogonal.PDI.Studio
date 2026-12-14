@@ -28,7 +28,7 @@ const CAPABILITY = "admin.content_communications.manage" as const;
 
 export interface SanityAnnouncementAdminRouterOptions {
   readonly service: SanityAnnouncementService;
-  readonly adminClient: SupabaseClient;
+  readonly getAdminClient: () => SupabaseClient;
   readonly authMiddleware: express.RequestHandler;
   readonly superAdminMiddleware: express.RequestHandler;
   readonly capabilityMiddleware: express.RequestHandler;
@@ -131,7 +131,7 @@ export function createSanityAnnouncementAdminRouter(
   options: SanityAnnouncementAdminRouterOptions
 ): express.Router {
   const router = express.Router();
-  const { service, adminClient } = options;
+  const { service } = options;
 
   router.use(
     options.authMiddleware,
@@ -170,7 +170,7 @@ export function createSanityAnnouncementAdminRouter(
     const body = requireObjectBody(req, res);
     if (!body) return;
     try {
-      await audit(adminClient, req, "create", null, "success", "requested");
+      await audit(options.getAdminClient(), req, "create", null, "success", "requested");
       const announcement = await service.createAnnouncementDraft(body as unknown as AnnouncementInput);
       await audit(adminClient, req, "create", announcement.id, "success", "completed");
       return res.status(201).json({ ok: true, announcement });
