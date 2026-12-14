@@ -110,6 +110,11 @@ import {
   type SanityGateway,
 } from "./src/server/sanityClient.js";
 import { createSanityPublicAnnouncementsHandler } from "./src/server/sanityPublicAnnouncementsRoute.js";
+import {
+  createSanityAnnouncementService,
+  type SanityAnnouncementService,
+} from "./src/server/sanityAnnouncementService.js";
+import { createSanityAnnouncementAdminRouter } from "./src/server/sanityAnnouncementAdminRoutes.js";
 
 export interface PdiServerDependencies {
   requireAuthMiddleware?: express.RequestHandler;
@@ -133,6 +138,7 @@ export interface PdiServerDependencies {
   ) => Promise<unknown>;
   createViteServer?: typeof CreateViteServerFn;
   sanityGateway?: SanityGateway;
+  sanityAnnouncementService?: SanityAnnouncementService;
 }
 
 export interface CreatePdiExpressAppOptions {
@@ -406,6 +412,23 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   const supabaseAuthMiddleware = createRequireSupabaseAuth(runtimeEnv, {
     gateway: deps.supabaseAuthGateway,
   });
+
+  // S02-C1 — Routes éditoriales Sanity protégées (aucune mutation distante au montage).
+  const sanityAnnouncementService =
+    deps.sanityAnnouncementService ?? createSanityAnnouncementService(getSanityGateway());
+  app.use(
+    "/api/admin/sanity/announcements",
+    sandboxGuard,
+    createSanityAnnouncementAdminRouter({
+      service: sanityAnnouncementService,
+      getAdminClient: getSupabaseAdminClient,
+      authMiddleware: supabaseAuthMiddleware,
+      superAdminMiddleware: requireSupabaseSuperAdmin,
+      capabilityMiddleware: requireSupabaseAdminCapability(
+        "admin.content_communications.manage"
+      ),
+    })
+  );
 
   // LOT P0-02 : Middleware dédié EXCLUSIVEMENT à `POST /api/licenses/activate`
   // Autorise un compte `pending_activation` UNIQUEMENT si son email est confirmé (`email_confirmed_at IS NOT NULL`).
