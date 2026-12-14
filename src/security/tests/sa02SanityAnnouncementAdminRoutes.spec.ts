@@ -113,14 +113,19 @@ async function request(
 ): Promise<{ response: Response; body: Record<string, unknown> }> {
   const server = app.listen(0);
   openServers.push(server);
+  await new Promise<void>((resolve, reject) => {
+    server.once("listening", resolve);
+    server.once("error", reject);
+  });
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Test server did not bind a TCP port.");
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has("content-type")) {
+    headers.set("content-type", "application/json");
+  }
   const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
     ...init,
-    headers: {
-      ...(init.body ? { "content-type": "application/json" } : {}),
-      ...(init.headers ?? {}),
-    },
+    headers,
   });
   const body = await response.json() as Record<string, unknown>;
   return { response, body };
