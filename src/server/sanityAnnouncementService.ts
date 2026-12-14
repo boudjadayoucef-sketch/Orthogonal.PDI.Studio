@@ -56,7 +56,8 @@ export interface AnnouncementSummary {
 
 export interface AnnouncementDeleteConfirmation {
   readonly confirmed: true;
-  readonly ifRevisionId: string;
+  readonly ifDraftRevisionId?: string;
+  readonly ifPublishedRevisionId?: string;
 }
 
 export interface SanityAnnouncementService {
@@ -307,6 +308,9 @@ export function createSanityAnnouncementService(
       const safeId = validateId(id);
       const pair = await readPair(safeId);
       if (!pair.draft) throw new Error("Brouillon introuvable.");
+      if (pair.published && !ifPublishedRevisionId) {
+        throw new Error("La révision publiée est obligatoire pour remplacer une version déjà publiée.");
+      }
       const draftRevision = ensureRevision(ifDraftRevisionId);
       const document = {
         ...pair.draft,
@@ -331,6 +335,9 @@ export function createSanityAnnouncementService(
       const safeId = validateId(id);
       const pair = await readPair(safeId);
       if (!pair.published) throw new Error("Annonce publiée introuvable.");
+      if (pair.draft) {
+        throw new Error("Un brouillon existe déjà ; sa révision doit être traitée séparément avant dépublication.");
+      }
       const document = {
         ...pair.published,
         status: "draft",
@@ -357,11 +364,17 @@ export function createSanityAnnouncementService(
       if (pair.draft) {
         const draftId = `drafts.${safeId}`;
         ids.push(draftId);
-        revisions[draftId] = ensureRevision(confirmation.ifRevisionId);
+        if (!confirmation.ifDraftRevisionId) {
+          throw new Error("La révision du brouillon est obligatoire pour supprimer l'annonce.");
+        }
+        revisions[draftId] = ensureRevision(confirmation.ifDraftRevisionId);
       }
       if (pair.published) {
         ids.push(safeId);
-        revisions[safeId] = ensureRevision(pair.published._rev);
+        if (!confirmation.ifPublishedRevisionId) {
+          throw new Error("La révision publiée est obligatoire pour supprimer l'annonce.");
+        }
+        revisions[safeId] = ensureRevision(confirmation.ifPublishedRevisionId);
       }
       return gateway.deleteDocuments({
         documentIds: ids,
