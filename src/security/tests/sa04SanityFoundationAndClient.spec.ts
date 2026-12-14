@@ -641,10 +641,10 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
       expect(envExample).not.toMatch(/SANITY_WEBHOOK_SECRET=.+/);
     });
 
-    it("conserve sanity_cms en 'pending_development' durant le Lot 04-B1", () => {
-      expect(SA04_PENDING_DEVELOPMENT_SECTION_IDS).toContain("sanity_cms");
+    it("conserve sanity_cms opérationnel après son intégration C3", () => {
+      expect(SA04_PENDING_DEVELOPMENT_SECTION_IDS).toEqual(["clarity"]);
       expect(getSupabaseSuperAdminSection("sanity_cms").availability).toBe(
-        "pending_development"
+        "operational_sa04"
       );
     });
   });
