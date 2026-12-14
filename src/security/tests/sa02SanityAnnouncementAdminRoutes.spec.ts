@@ -1,4 +1,4 @@
-import express, { type NextFunction, type Request, type Response } from "express";
+import express, { type NextFunction, type Request, type Response as ExpressResponse } from "express";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -74,7 +74,7 @@ function createService(): SanityAnnouncementService {
   };
 }
 
-function pass(_req: Request, _res: Response, next: NextFunction) {
+function pass(_req: Request, _res: ExpressResponse, next: NextFunction) {
   next();
 }
 
@@ -110,7 +110,7 @@ async function request(
   app: express.Express,
   path: string,
   init: RequestInit = {}
-): Promise<{ response: Response; body: Record<string, unknown> }> {
+): Promise<{ response: globalThis.Response; body: Record<string, unknown> }> {
   const server = app.listen(0);
   openServers.push(server);
   await new Promise<void>((resolve, reject) => {
@@ -140,7 +140,7 @@ afterEach(() => {
 
 describe("S02-C2 — routes HTTP d’administration des annonces Sanity", () => {
   it("protège toutes les routes par authentification, Super Admin et capacité", async () => {
-    const auth = vi.fn((_req: Request, res: Response) =>
+    const auth = vi.fn((_req: Request, res: ExpressResponse) =>
       res.status(401).json({ code: "auth/missing-token" })
     );
     const authDenied = createApp({}, { auth });
@@ -148,7 +148,7 @@ describe("S02-C2 — routes HTTP d’administration des annonces Sanity", () => 
     expect(denied.response.status).toBe(401);
     expect(auth).toHaveBeenCalledOnce();
 
-    const superAdmin = vi.fn((_req: Request, res: Response) =>
+    const superAdmin = vi.fn((_req: Request, res: ExpressResponse) =>
       res.status(403).json({ code: "auth/super-admin-required" })
     );
     const roleDenied = createApp({}, { superAdmin });
@@ -156,7 +156,7 @@ describe("S02-C2 — routes HTTP d’administration des annonces Sanity", () => 
     expect(roleResult.response.status).toBe(403);
     expect(superAdmin).toHaveBeenCalledOnce();
 
-    const capability = vi.fn((_req: Request, res: Response) =>
+    const capability = vi.fn((_req: Request, res: ExpressResponse) =>
       res.status(403).json({ code: "admin/capability-denied" })
     );
     const capabilityDenied = createApp({}, { capability });
