@@ -33,7 +33,7 @@ function createGateway(seed: Record<string, Record<string, unknown>> = {}) {
   const gateway = {
     getConfigStatus: vi.fn(),
     queryPublic: vi.fn(),
-    queryAdmin: vi.fn(async () => []),
+    queryAdmin: vi.fn(async () => [] as Record<string, unknown>[]),
     getDocumentById: vi.fn(async (id: string) => documents.get(id) ?? null),
     createDocument: vi.fn(async (payload: Record<string, unknown>) => {
       const created = { ...payload, _rev: "rev-created" };
