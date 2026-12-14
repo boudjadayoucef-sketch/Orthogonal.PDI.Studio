@@ -141,7 +141,10 @@ export async function getSanityAnnouncements(
       body && typeof body.error === "string" ? body.error : undefined;
     return {
       status: "error",
-      isConfigured: response.status !== 503,
+      isConfigured:
+        body && typeof body.isConfigured === "boolean"
+          ? body.isConfigured
+          : true,
       announcements: [],
       error: classifySanityHttpError(response.status, serverMsg),
     };
