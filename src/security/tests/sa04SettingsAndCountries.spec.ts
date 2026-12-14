@@ -1167,10 +1167,7 @@ describe("SA-04 LOT 02 — Settings Management, Country Restrictions & Portabili
     it("couvre tous les états UI (loading, empty, loaded, forbidden, error) et badges SA-04 sans déborder sur Feedback/Sanity/Clarity", () => {
       expect(SA04_OPERATIONAL_SECTION_IDS).toContain("country_restrictions");
       expect(SA04_OPERATIONAL_SECTION_IDS).toContain("settings");
-      expect(SA04_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
-        "sanity_cms",
-        "clarity",
-      ]);
+      expect(SA04_PENDING_DEVELOPMENT_SECTION_IDS).toEqual(["clarity"]);
       expect(getSupabaseSuperAdminSection("country_restrictions").availability).toBe(
         "operational_sa04"
       );
