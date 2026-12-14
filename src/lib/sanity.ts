@@ -215,7 +215,7 @@ export async function getSanityAnnouncements(
   const validGeneratedAt = (value: unknown): boolean =>
     typeof value === "string" &&
     value.length <= 64 &&
-    /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$/.test(value) &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
     !Number.isNaN(Date.parse(value));
 
   if (
@@ -230,7 +230,7 @@ export async function getSanityAnnouncements(
     return invalidResponse();
   }
 
-  const declaredStatus = body.status;
+  const declaredStatus = body.status as "unconfigured" | "empty" | "available";
   const rawAnnouncements = body.announcements;
 
   if (
