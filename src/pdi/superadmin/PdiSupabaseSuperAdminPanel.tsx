@@ -41,6 +41,7 @@ import { Sa03LicenseKeysSection } from "./Sa03LicenseKeysSection";
 import { Sa03CommercialVisitsSection } from "./Sa03CommercialVisitsSection";
 import { Sa04SettingsAndCountriesSection } from "./Sa04SettingsAndCountriesSection";
 import { Sa04FeedbackSection } from "./Sa04FeedbackSection";
+import { Sa02SanityCmsSection } from "./Sa02SanityCmsSection";
 
 export interface PdiSupabaseSuperAdminPanelProps {
   currentUserEmail?: string;
@@ -1034,6 +1035,12 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
                 "admin.content_communications.manage"
               )}
               onFeedbackUpdated={onRefresh}
+            />
+          ) : currentSectionDef.id === "sanity_cms" ? (
+            <Sa02SanityCmsSection
+              locale={locale}
+              canManageContent={grantedCapabilitySet.has("admin.content_communications.manage")}
+              onContentMutated={onRefresh}
             />
           ) : currentSectionDef.id === "audit_logs" ? (
             <div data-testid="supabase-admin-section-audit_logs">
