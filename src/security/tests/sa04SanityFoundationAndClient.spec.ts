@@ -7,7 +7,7 @@
  *Note : Ce fichier teste exclusivement les contrats purs, la validation des
  * entrées, le comportement client lecture seule (avec fetch injectable pour
  * simuler les statuts/erreurs du futur proxy B2) et le rejet SEC-01 des
- * secrets Sanity préfixés par `VITE_`. Aucune route B2 n'est supposée active.
+ * secrets Sanity préfixés par `VITE_`. La route publique B2-2C.1 est active ; le client doit utiliser le proxy same-origin.
  * ============================================================================
  */
 
@@ -232,15 +232,36 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
   // 2. CLIENT PUBLIC LECTURE SEULE (src/lib/sanity.ts)
   // =========================================================================
   describe("2. Client public proxy-only (sans fallback fictif, sans masquage d'erreur)", () => {
-    it("retourne un état explicite 'unavailable' avant le raccordement B2 sans appel externe ni données démo", async () => {
+    it("appelle par défaut le proxy same-origin activé et ne contacte jamais Sanity directement", async () => {
       expect(SANITY_PUBLIC_ANNOUNCEMENTS_PROXY_PATH).toBe("/api/public/announcements");
-      expect(SANITY_PUBLIC_PROXY_READY_FOR_B2).toBe(false);
+      expect(SANITY_PUBLIC_PROXY_READY_FOR_B2).toBe(true);
 
-      const res = await getSanityAnnouncements();
-      expect(res.status).toBe("unavailable");
-      expect(res.isConfigured).toBe(false);
-      expect(res.announcements).toEqual([]);
-      expect(res.error?.code).toBe("sanity/proxy-not-implemented");
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse(200, {
+          ok: true,
+          status: "empty",
+          isConfigured: true,
+          announcements: [],
+        })
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      try {
+        const res = await getSanityAnnouncements();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledWith(
+          "/api/public/announcements",
+          expect.objectContaining({
+            method: "GET",
+            cache: "no-store",
+            headers: { Accept: "application/json" },
+          })
+        );
+        expect(res.status).toBe("empty");
+        expect(res.isConfigured).toBe(true);
+        expect(res.announcements).toEqual([]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
 
     it("distingue 'unconfigured' et 'empty' sans retourner aucune annonce fictive", async () => {
