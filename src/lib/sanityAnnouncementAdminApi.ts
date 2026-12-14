@@ -22,6 +22,8 @@ export interface SanityAnnouncement {
   readonly publishedAt?: string;
   readonly updatedAt?: string;
   readonly nativeState: "draft" | "published";
+  readonly draftRevision?: string;
+  readonly publishedRevision?: string;
 }
 export interface SanityAnnouncementInput {
   readonly title: string;
