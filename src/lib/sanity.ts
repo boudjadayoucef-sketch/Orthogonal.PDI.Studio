@@ -132,6 +132,7 @@ export async function getSanityAnnouncements(
       signal: controller.signal,
     });
   } catch {
+    clearTimeout(timeoutId);
     return {
       status: "error",
       isConfigured: true,
@@ -145,8 +146,6 @@ export async function getSanityAnnouncements(
           : "Network error while contacting public Sanity announcements proxy.",
       },
     };
-  } finally {
-    clearTimeout(timeoutId);
   }
 
   let body: Record<string, unknown> | null = null;
@@ -157,6 +156,22 @@ export async function getSanityAnnouncements(
     }
   } catch {
     body = null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  if (timedOut) {
+    return {
+      status: "error",
+      isConfigured: true,
+      announcements: [],
+      error: {
+        code: "sanity/network-error",
+        httpStatus: null,
+        retryable: true,
+        message: "Request timed out while contacting public Sanity announcements proxy.",
+      },
+    };
   }
 
   if (!response.ok) {
