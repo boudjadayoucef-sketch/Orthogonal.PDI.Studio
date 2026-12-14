@@ -31,8 +31,7 @@ export interface SanityAnnouncementInput {
   readonly author?: string;
   readonly publishedAt?: string;
 }
-export interface SanityAnnouncementPatch extends Partial<SanityAnnouncementInput> {}
-interface ApiSuccess<T> { readonly ok: true; readonly [key: string]: unknown; }
+export type SanityAnnouncementPatch = Partial<SanityAnnouncementInput>;
 interface MutationResult { readonly transactionId: string; readonly documentIds: readonly string[]; }
 
 async function callSanityAdmin<T>(path: string, init: RequestInit = {}, deps: SupabaseAuthDependencies = {}): Promise<T> {
