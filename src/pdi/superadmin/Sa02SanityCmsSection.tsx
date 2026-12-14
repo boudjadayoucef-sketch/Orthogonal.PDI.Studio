@@ -113,8 +113,12 @@ export const Sa02SanityCmsSection: React.FC<Sa02SanityCmsSectionProps> = ({
       } else {
         await deleteSanityAnnouncement(selected.id, {
           confirmed: true,
-          ...(selected.nativeState === "draft" ? { ifDraftRevisionId: selected.revision } : {}),
-          ...(selected.nativeState === "published" ? { ifPublishedRevisionId: selected.revision } : {}),
+          ...(selected.draftRevision || selected.nativeState === "draft"
+            ? { ifDraftRevisionId: selected.draftRevision ?? selected.revision }
+            : {}),
+          ...(selected.publishedRevision || selected.nativeState === "published"
+            ? { ifPublishedRevisionId: selected.publishedRevision ?? selected.revision }
+            : {}),
         });
       }
       setSelected(null); setCreating(false); setForm({ ...EMPTY_FORM });
