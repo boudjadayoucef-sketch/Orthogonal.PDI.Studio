@@ -9,9 +9,7 @@
  * - Zéro donnée factice, zéro référence héritée externe, zéro fallback simulé.
  * - Zéro token privé, zéro mutation, zéro journalisation sensible.
  * - Raccordement serveur cible (Lot 04-B2) : `GET /api/public/announcements`.
- *   Avant implémentation du Lot 04-B2, l'appel par défaut retourne un état
- *   explicite `unavailable` (`sanity/proxy-not-implemented`) sans simuler de
- *   réponse serveur.
+ *   Le client utilise exclusivement le proxy HTTP local monté côté serveur.
  * ============================================================================
  */
 
@@ -37,17 +35,13 @@ export type {
 export const SANITY_PUBLIC_ANNOUNCEMENTS_PROXY_PATH =
   SA04_SANITY_PUBLIC_PROXY_PATH;
 
-/**
- * Drapeau statique Lot 04-B1 : le proxy serveur `GET /api/public/announcements`
- * n'est pas encore implémenté (prévu en Lot 04-B2).
- */
-export const SANITY_PUBLIC_PROXY_READY_FOR_B2 = false as const;
+/** Le proxy serveur GET /api/public/announcements est implémenté en B2-2C.1. */
+export const SANITY_PUBLIC_PROXY_READY_FOR_B2 = true as const;
 
 export interface GetSanityAnnouncementsOptions {
   /**
    * Implémentation fetch injectable pour les tests unitaires/contrats.
-   * Si absente en Lot 04-B1, aucun appel réseau vers une route inexistante
-   * n'est déclenché et un état `unavailable` explicite est retourné.
+   * Si absente, utilise fetch natif pour appeler le proxy local same-origin.
    */
   readonly fetchImpl?: typeof fetch;
   /**
@@ -59,11 +53,11 @@ export interface GetSanityAnnouncementsOptions {
 }
 
 /**
- * Lit les annonces publiques publiées via le futur proxy serveur
- * `GET /api/public/announcements`.
+ * Lit les annonces publiques publiées via le proxy serveur
+ * `GET /api/public/announcements` (same-origin, sans accès direct à Sanity).
  *
  * Distingue strictement :
- * - `unavailable` : proxy B2 non encore raccordé ;
+ * - `unavailable` : réservé à une configuration où le proxy n'est pas activé ;
  * - `unconfigured` : proxy actif mais Sanity non configuré côté serveur ;
  * - `empty` : Sanity configuré, 0 annonce publiée ;
  * - `available` : >= 1 annonce publiée valide ;
@@ -87,7 +81,7 @@ export async function getSanityAnnouncements(
         httpStatus: null,
         retryable: false,
         message:
-          "Public Sanity announcements proxy GET /api/public/announcements is not yet available (pending Lot 04-B2).",
+          "Public Sanity announcements proxy GET /api/public/announcements is not yet available (proxy server not enabled).",
       },
     };
   }
