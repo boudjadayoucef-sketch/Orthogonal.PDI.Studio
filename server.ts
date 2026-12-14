@@ -99,6 +99,11 @@ import {
   type SupabaseSuperAdminFeedbackService,
 } from "./src/server/supabaseSuperAdminFeedbackService.js";
 import {
+  createSupabaseSuperAdminClarityService,
+  SupabaseAdminClarityError,
+  type SupabaseSuperAdminClarityService,
+} from "./src/server/supabaseSuperAdminClarityService.js";
+import {
   isValidSa04FeedbackCategory,
   isValidSa04FeedbackRating,
   SA04_FEEDBACK_MAX_MESSAGE_LENGTH,
@@ -114,6 +119,7 @@ export interface PdiServerDependencies {
   supabaseAdminSa03Service?: SupabaseSuperAdminSa03Service;
   supabaseAdminSa04Service?: SupabaseSuperAdminSa04Service;
   supabaseAdminFeedbackService?: SupabaseSuperAdminFeedbackService;
+  supabaseAdminClarityService?: SupabaseSuperAdminClarityService;
   pendingOrderRepository?: PendingOrderRepository;
   webhookIdempotencyRepository?: WebhookIdempotencyRepository;
   webhookAdminAuth?: WebhookAdminAuth;
@@ -219,6 +225,12 @@ function sendClassifiedServerError(
     });
   }
   if (err instanceof SupabaseAdminFeedbackError) {
+    return res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+    });
+  }
+  if (err instanceof SupabaseAdminClarityError) {
     return res.status(err.statusCode).json({
       error: err.message,
       code: err.code,
@@ -1202,6 +1214,141 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           err,
           "Failed to update user feedback.",
           "feedback/update-failed"
+        );
+      }
+    }
+  );
+
+  // =========================================================================
+  // 1-SEXIES. ROUTES SUPER ADMIN SA-04 CLARITY 04-C.2 (ANALYTICS & GOVERNANCE)
+  // =========================================================================
+  let cachedClarityAdminService: SupabaseSuperAdminClarityService | null = null;
+  const getClarityAdminService = (): SupabaseSuperAdminClarityService => {
+    if (deps.supabaseAdminClarityService) {
+      return deps.supabaseAdminClarityService;
+    }
+    if (!cachedClarityAdminService) {
+      cachedClarityAdminService = createSupabaseSuperAdminClarityService({
+        adminClient: getSupabaseAdminClient(),
+        env: runtimeEnv,
+      });
+    }
+    return cachedClarityAdminService;
+  };
+
+  app.get(
+    "/api/admin/supabase/clarity",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.content_communications.manage"),
+    async (_req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const status = await getClarityAdminService().getStatus();
+        return res.json(status);
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to inspect Microsoft Clarity configuration.",
+          "clarity/status-failed"
+        );
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/supabase/clarity/verify",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.content_communications.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({
+            error: "Unauthorized",
+            code: "auth/missing-session",
+          });
+        }
+        const actorOverrideRaw =
+          req.body?.actorUserId ??
+          req.body?.actor_user_id ??
+          req.body?.actorEmail ??
+          req.body?.actor_email ??
+          req.body?.actorId ??
+          req.body?.actor_id ??
+          req.body?.updatedBy ??
+          req.body?.updated_by ??
+          req.headers["x-pdi-actor-id"] ??
+          req.headers["x-actor-id"];
+
+        const result = await getClarityAdminService().verifyConfiguration({
+          actorSession: session,
+          body: req.body,
+          forbiddenClientActorOverride:
+            actorOverrideRaw !== undefined && actorOverrideRaw !== null
+              ? String(actorOverrideRaw).trim() || "forbidden"
+              : undefined,
+        });
+        return res.json({ ok: true, ...result });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to verify Microsoft Clarity configuration.",
+          "clarity/verify-failed"
+        );
+      }
+    }
+  );
+
+  app.post(
+    "/api/admin/supabase/clarity/sync",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.content_communications.manage"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const session = req.supabaseSession;
+        if (!session) {
+          return res.status(401).json({
+            error: "Unauthorized",
+            code: "auth/missing-session",
+          });
+        }
+        const actorOverrideRaw =
+          req.body?.actorUserId ??
+          req.body?.actor_user_id ??
+          req.body?.actorEmail ??
+          req.body?.actor_email ??
+          req.body?.actorId ??
+          req.body?.actor_id ??
+          req.body?.updatedBy ??
+          req.body?.updated_by ??
+          req.headers["x-pdi-actor-id"] ??
+          req.headers["x-actor-id"];
+
+        const result = await getClarityAdminService().syncInsights({
+          actorSession: session,
+          body: req.body,
+          forbiddenClientActorOverride:
+            actorOverrideRaw !== undefined && actorOverrideRaw !== null
+              ? String(actorOverrideRaw).trim() || "forbidden"
+              : undefined,
+        });
+        return res.json({ ok: true, ...result });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to synchronize Microsoft Clarity analytics.",
+          "clarity/sync-failed"
         );
       }
     }

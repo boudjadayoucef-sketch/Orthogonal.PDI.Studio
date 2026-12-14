@@ -54,7 +54,36 @@ import {
 import { ClarityConsentBanner } from "../../components/ClarityConsentBanner";
 import HomePdi from "../../pdi/home/HomePdi";
 import { setStagingSandboxTestOverride } from "../../lib/stagingSandbox";
-import { buildContentSecurityPolicy } from "../sec01SecurityService";
+import {
+  buildContentSecurityPolicy,
+  verifyProductionConfig,
+} from "../sec01SecurityService";
+import { startServer, type StartedPdiServer } from "../../../server.ts";
+import {
+  CLARITY_DATA_EXPORT_API_ENDPOINT,
+  detectClarityForbiddenActorOverride,
+  maskClarityProjectId,
+  normalizeClarityExportApiPayload,
+  type Sa04ClarityStatusResponse,
+} from "../../pdi/superadmin/sa04ClarityFoundation";
+import {
+  createSupabaseSuperAdminClarityService,
+  SupabaseAdminClarityError,
+} from "../../server/supabaseSuperAdminClarityService";
+import {
+  fetchSa04ClarityStatus,
+  syncSa04ClarityInsights,
+} from "../../lib/supabaseSuperAdminClarityApi";
+import { Sa04ClaritySection } from "../../pdi/superadmin/Sa04ClaritySection";
+import { PdiSupabaseSuperAdminPanelView } from "../../pdi/superadmin/PdiSupabaseSuperAdminPanel";
+import {
+  ALL_SUPABASE_ADMIN_CAPABILITIES,
+  getSupabaseSuperAdminSection,
+} from "../../pdi/superadmin/supabaseSuperAdminFoundation";
+import type {
+  SupabaseServerAuthGateway,
+  SupabaseVerifiedSession,
+} from "../../server/supabaseAuth";
 
 const ROOT = process.cwd();
 const TEST_PROJECT_ID = "clarity9xyz01";
@@ -1240,3 +1269,938 @@ describe("SA-04 / CLARITY 04-C.1 — Consentement explicite, persistance, révoc
     expect(unifiedAppSrc).toContain("neutralizeClarityOnLogoutOrExit");
   });
 });
+
+// ============================================================================
+// SA-04 / CLARITY 04-C.2 — SUPER ADMIN ANALYTICS MODULE TESTS
+// ============================================================================
+
+const CLARITY_TEST_SUPABASE_URL = "https://sa04-clarity-test.supabase.co";
+const SA04_SUPER_ADMIN_UUID = "7243efe7-113d-45f2-8f2e-044799b25ff0";
+const SA04_SUPER_ADMIN_EMAIL = "orthogonaleng@gmail.com";
+const SA04_STAFF_ADMIN_UUID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const SA04_CLIENT_UUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const SA04_UNCONFIRMED_SA_UUID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const SA04_SUSPENDED_SA_UUID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const TEST_CLARITY_API_SECRET =
+  "clarity_test_jwt_eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJjbGFyaXR5In0.secretSig999";
+
+function makeClarityTestSupabaseJwt(sub: string, email: string): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString(
+    "base64url"
+  );
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub,
+      email,
+      aud: "authenticated",
+      iss: `${CLARITY_TEST_SUPABASE_URL}/auth/v1`,
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    })
+  ).toString("base64url");
+  return `${header}.${payload}.sa04_clarity_sig`;
+}
+
+function createClarityAuditTestEnv() {
+  const auditLogs: Array<Record<string, unknown>> = [];
+  let failAuditInsert = false;
+
+  const profiles = new Map<string, Record<string, unknown>>([
+    [
+      SA04_SUPER_ADMIN_UUID,
+      {
+        id: SA04_SUPER_ADMIN_UUID,
+        email: SA04_SUPER_ADMIN_EMAIL,
+        name: "Primary Super Admin",
+        display_name: "Primary Super Admin",
+        role: "super_admin",
+        status: "active",
+        account_type: "enterprise",
+        subscription_plan: "lifetime",
+      },
+    ],
+    [
+      SA04_STAFF_ADMIN_UUID,
+      {
+        id: SA04_STAFF_ADMIN_UUID,
+        email: "staff@orthogonal.dz",
+        name: "Staff Admin",
+        display_name: "Staff Admin",
+        role: "admin",
+        status: "active",
+        account_type: "pro",
+        subscription_plan: "yearly",
+      },
+    ],
+    [
+      SA04_CLIENT_UUID,
+      {
+        id: SA04_CLIENT_UUID,
+        email: "client@orthogonal.dz",
+        name: "Client User",
+        display_name: "Client User",
+        role: "client",
+        status: "active",
+        account_type: "pro",
+        subscription_plan: "monthly",
+      },
+    ],
+    [
+      SA04_UNCONFIRMED_SA_UUID,
+      {
+        id: SA04_UNCONFIRMED_SA_UUID,
+        email: "unconfirmed-sa@orthogonal.dz",
+        name: "Unconfirmed SA",
+        display_name: "Unconfirmed SA",
+        role: "super_admin",
+        status: "active",
+        account_type: "enterprise",
+        subscription_plan: "lifetime",
+      },
+    ],
+    [
+      SA04_SUSPENDED_SA_UUID,
+      {
+        id: SA04_SUSPENDED_SA_UUID,
+        email: "suspended-sa@orthogonal.dz",
+        name: "Suspended SA",
+        display_name: "Suspended SA",
+        role: "super_admin",
+        status: "suspended",
+        account_type: "enterprise",
+        subscription_plan: "lifetime",
+      },
+    ],
+  ]);
+
+  const adminClient = {
+    from: (table: string) => {
+      if (table === "audit_logs") {
+        return {
+          insert: (row: Record<string, unknown>) => {
+            if (failAuditInsert) {
+              return {
+                select: () => ({
+                  single: async () => ({
+                    data: null,
+                    error: { message: "audit_logs unavailable", code: "57P03" },
+                  }),
+                }),
+              };
+            }
+            const inserted = {
+              id: `audit-clarity-${auditLogs.length + 1}`,
+              ...row,
+            };
+            auditLogs.push(inserted);
+            return {
+              select: () => ({
+                single: async () => ({
+                  data: { id: inserted.id },
+                  error: null,
+                }),
+              }),
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected table ${table} in Clarity test stub`);
+    },
+  };
+
+  const authGateway: SupabaseServerAuthGateway = {
+    verifyAccessTokenAndGetUser: async (token: string) => {
+      const parts = token.split(".");
+      if (parts.length !== 3) return null;
+      const payload = JSON.parse(
+        Buffer.from(parts[1], "base64url").toString("utf8")
+      ) as { sub?: string };
+      const sub = payload.sub ?? "";
+      const profile = profiles.get(sub);
+      if (!profile) return null;
+      return {
+        id: sub,
+        email: String(profile.email),
+        email_confirmed_at:
+          sub === SA04_UNCONFIRMED_SA_UUID ? null : "2026-11-20T08:00:00.000Z",
+      };
+    },
+    findProfileByUserId: async (userId: string) => {
+      const p = profiles.get(userId);
+      if (!p) return null;
+      return {
+        id: String(p.id),
+        email: String(p.email),
+        name: String(p.name),
+        display_name: (p.display_name as string | null) ?? null,
+        role: p.role as any,
+        status: p.status as any,
+        account_type: p.account_type as any,
+        subscription_plan: p.subscription_plan as any,
+        company: null,
+        country: null,
+        country_code: null,
+        city: null,
+        created_at: "2026-11-20T08:00:00.000Z",
+        updated_at: "2026-11-20T08:00:00.000Z",
+      };
+    },
+  };
+
+  return {
+    auditLogs,
+    adminClient: adminClient as any,
+    authGateway,
+    setFailAuditInsert: (val: boolean) => {
+      failAuditInsert = val;
+    },
+    reset: () => {
+      auditLogs.length = 0;
+      failAuditInsert = false;
+    },
+  };
+}
+
+describe("SA-04 / CLARITY 04-C.2 — Super Admin Analytics Module", () => {
+  it("1. masque les Project IDs, valide strictement la réponse Clarity Data Export API et bloque les champs acteur/secrets", () => {
+    expect(maskClarityProjectId("clarity9xyz01")).toBe("cl••••••••01");
+    expect(maskClarityProjectId("abcde1")).toBe("ab••••e1");
+    expect(maskClarityProjectId("abcd")).toBeNull();
+    expect(maskClarityProjectId("")).toBeNull();
+    expect(maskClarityProjectId("bad id!")).toBeNull();
+
+    expect(detectClarityForbiddenActorOverride({ actorUserId: "evil" })).toBe(
+      "actorUserId"
+    );
+    expect(detectClarityForbiddenActorOverride({ isSuperAdmin: true })).toBe(
+      "isSuperAdmin"
+    );
+    expect(detectClarityForbiddenActorOverride({ numOfDays: 1 })).toBeNull();
+
+    // Réponse officielle valide
+    const validPayload = [
+      {
+        metricName: "Traffic",
+        information: [
+          {
+            totalSessionCount: "420",
+            totalBotSessionCount: "18",
+            distinctUserCount: "312",
+            PagesPerSessionPercentage: 2.45,
+            Device: "Desktop",
+          },
+        ],
+      },
+      {
+        metricName: "DeadClickCount",
+        information: [
+          {
+            sessionsCount: "12",
+            sessionsWithMetricPercentage: 2.86,
+            subTotal: "15",
+            Device: "Desktop",
+          },
+        ],
+      },
+    ];
+
+    const normalized = normalizeClarityExportApiPayload(validPayload, {
+      numOfDays: 1,
+      dimension1: "Device",
+      collectedAt: "2026-12-14T16:00:00.000Z",
+    });
+    expect(normalized.ok).toBe(true);
+    if (normalized.ok) {
+      expect(normalized.data.periodDays).toBe(1);
+      expect(normalized.data.periodLabel).toBe("Last 24h (UTC)");
+      expect(normalized.data.metrics).toHaveLength(2);
+      expect(normalized.data.metrics[0].rows[0].dimensionValue).toBe("Desktop");
+      expect(normalized.data.metrics[0].rows[0].values.totalSessionCount).toBe(420);
+      expect(normalized.data.metrics[0].rows[0].values.PagesPerSessionPercentage).toBe(
+        2.45
+      );
+    }
+
+    // Rejette toute réponse malformée, hors limites (>1000 rows) ou contenant un secret
+    expect(
+      normalizeClarityExportApiPayload({ notAnArray: true }, {
+        numOfDays: 1,
+        collectedAt: "2026-12-14T16:00:00.000Z",
+      }).ok
+    ).toBe(false);
+
+    expect(
+      normalizeClarityExportApiPayload(
+        [{ metricName: "Traffic", information: [{ note: TEST_CLARITY_API_SECRET }] }],
+        { numOfDays: 1, collectedAt: "2026-12-14T16:00:00.000Z" }
+      ).ok
+    ).toBe(false);
+
+    expect(
+      normalizeClarityExportApiPayload(
+        [
+          {
+            metricName: "Traffic",
+            information: Array.from({ length: 1001 }, () => ({ totalSessionCount: 1 })),
+          },
+        ],
+        { numOfDays: 1, collectedAt: "2026-12-14T16:00:00.000Z" }
+      ).ok
+    ).toBe(false);
+  });
+
+  it("2. SEC-01 refuse toute fuite de CLARITY_API_TOKEN via VITE_CLARITY_API_TOKEN", () => {
+    const res = verifyProductionConfig({
+      NODE_ENV: "production",
+      PDI_ENV: "production",
+      VITE_PDI_ENV: "production",
+      APP_URL: "https://orthogonal-pdi.dz",
+      ALLOWED_ORIGINS: "https://orthogonal-pdi.dz",
+      CSP_FRAME_ANCESTORS: "'self' https://orthogonal-pdi.dz",
+      VITE_CLARITY_API_TOKEN: TEST_CLARITY_API_SECRET,
+    });
+    expect(res.isSafe).toBe(false);
+    expect(res.forbiddenViteSecretKeys).toContain("VITE_CLARITY_API_TOKEN");
+    expect(res.errorMessage).not.toContain(TEST_CLARITY_API_SECRET);
+  });
+
+  it("3. protège les endpoints HTTP /api/admin/supabase/clarity* (401, 403 rôles, 403 actor override, audit fail-closed, zéro secret)", async () => {
+    const env = createClarityAuditTestEnv();
+    const upstreamFetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify([
+          {
+            metricName: "Traffic",
+            information: [
+              { totalSessionCount: "105", distinctUserCount: "88", Device: "Desktop" },
+            ],
+          },
+        ]),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }
+      );
+    });
+
+    const clarityService = createSupabaseSuperAdminClarityService({
+      adminClient: env.adminClient,
+      env: {
+        NODE_ENV: "production",
+        PDI_ENV: "production",
+        VITE_PDI_ENV: "production",
+        VITE_CLARITY_PROJECT_ID: TEST_PROJECT_ID,
+        CLARITY_API_TOKEN: TEST_CLARITY_API_SECRET,
+      },
+      fetchImpl: upstreamFetch as unknown as typeof fetch,
+      now: () => new Date("2026-12-14T16:15:00.000Z"),
+    });
+
+    const server: StartedPdiServer = await startServer({
+      port: 0,
+      host: "127.0.0.1",
+      attachFrontend: false,
+      env: {
+        NODE_ENV: "test",
+        SUPABASE_URL: CLARITY_TEST_SUPABASE_URL,
+        SUPABASE_SECRET_KEY: "sb_secret_test_only_placeholder_0000",
+        VITE_SUPABASE_URL: CLARITY_TEST_SUPABASE_URL,
+        VITE_SUPABASE_PUBLISHABLE_KEY: "sb_publishable_test_placeholder",
+      },
+      dependencies: {
+        supabaseAdminClient: env.adminClient,
+        supabaseAuthGateway: env.authGateway,
+        supabaseAdminClarityService: clarityService,
+      },
+    });
+
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    const superAdminJwt = makeClarityTestSupabaseJwt(
+      SA04_SUPER_ADMIN_UUID,
+      SA04_SUPER_ADMIN_EMAIL
+    );
+    const staffAdminJwt = makeClarityTestSupabaseJwt(
+      SA04_STAFF_ADMIN_UUID,
+      "staff@orthogonal.dz"
+    );
+    const clientJwt = makeClarityTestSupabaseJwt(
+      SA04_CLIENT_UUID,
+      "client@orthogonal.dz"
+    );
+    const unconfirmedSaJwt = makeClarityTestSupabaseJwt(
+      SA04_UNCONFIRMED_SA_UUID,
+      "unconfirmed-sa@orthogonal.dz"
+    );
+    const suspendedSaJwt = makeClarityTestSupabaseJwt(
+      SA04_SUSPENDED_SA_UUID,
+      "suspended-sa@orthogonal.dz"
+    );
+
+    try {
+      // 3a. Non authentifié -> 401
+      const unauthGet = await fetch(`${baseUrl}/api/admin/supabase/clarity`);
+      expect(unauthGet.status).toBe(401);
+
+      // 3b. Client, Staff Admin, Super Admin non confirmé / suspendu -> 403
+      for (const token of [clientJwt, staffAdminJwt, unconfirmedSaJwt, suspendedSaJwt]) {
+        const resGet = await fetch(`${baseUrl}/api/admin/supabase/clarity`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        expect(resGet.status).toBe(403);
+
+        const resSync = await fetch(`${baseUrl}/api/admin/supabase/clarity/sync`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ numOfDays: 1 }),
+        });
+        expect(resSync.status).toBe(403);
+      }
+      expect(upstreamFetch).not.toHaveBeenCalled();
+
+      // 3c. Super Admin légitime : GET initial ne déclenche aucun appel sortant Clarity (préservation quota)
+      const saGet = await fetch(`${baseUrl}/api/admin/supabase/clarity`, {
+        headers: { Authorization: `Bearer ${superAdminJwt}` },
+      });
+      expect(saGet.status).toBe(200);
+      expect(saGet.headers.get("cache-control")).toContain("no-store");
+      const saGetBody = (await saGet.json()) as Sa04ClarityStatusResponse;
+      const rawGetStr = JSON.stringify(saGetBody);
+      expect(rawGetStr).not.toContain(TEST_CLARITY_API_SECRET);
+      expect(rawGetStr).not.toContain(TEST_PROJECT_ID);
+      expect(saGetBody.config.maskedProjectId).toBe("cl••••••••01");
+      expect(saGetBody.config.apiTokenConfigured).toBe(true);
+      expect(saGetBody.analyticsSource.available).toBe(false);
+      expect(saGetBody.analyticsSource.reasonCode).toBe("sync_not_executed");
+      expect(saGetBody.insights).toBeNull();
+      expect(saGetBody.lastSyncAt).toBeNull();
+      expect(upstreamFetch).not.toHaveBeenCalled();
+
+      // 3d. Rejet usurpation d'acteur (body + header) -> 403
+      const overrideBodyRes = await fetch(`${baseUrl}/api/admin/supabase/clarity/verify`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ actorUserId: SA04_CLIENT_UUID }),
+      });
+      expect(overrideBodyRes.status).toBe(403);
+
+      const overrideHeaderRes = await fetch(`${baseUrl}/api/admin/supabase/clarity/sync`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminJwt}`,
+          "Content-Type": "application/json",
+          "x-pdi-actor-id": SA04_CLIENT_UUID,
+        },
+        body: JSON.stringify({ numOfDays: 1 }),
+      });
+      expect(overrideHeaderRes.status).toBe(403);
+
+      // 3e. Rejet payload invalide / secret dans payload -> 400
+      const badDaysRes = await fetch(`${baseUrl}/api/admin/supabase/clarity/sync`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ numOfDays: 7 }),
+      });
+      expect(badDaysRes.status).toBe(400);
+
+      const secretInBodyRes = await fetch(`${baseUrl}/api/admin/supabase/clarity/sync`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ numOfDays: 1, apiToken: TEST_CLARITY_API_SECRET }),
+      });
+      expect(secretInBodyRes.status).toBe(400);
+
+      // 3f. Fail-closed si audit_logs échoue sur verify -> 503 et lastVerifiedAt reste null
+      env.setFailAuditInsert(true);
+      const verifyFailRes = await fetch(`${baseUrl}/api/admin/supabase/clarity/verify`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ reason: "Routine check" }),
+      });
+      expect(verifyFailRes.status).toBe(503);
+      env.setFailAuditInsert(false);
+
+      const statusAfterVerifyFail = (await (
+        await fetch(`${baseUrl}/api/admin/supabase/clarity`, {
+          headers: { Authorization: `Bearer ${superAdminJwt}` },
+        })
+      ).json()) as Sa04ClarityStatusResponse;
+      expect(statusAfterVerifyFail.lastVerifiedAt).toBeNull();
+
+      // 3g. Verify nominal -> 200 + audit enregistré
+      const verifyOkRes = await fetch(`${baseUrl}/api/admin/supabase/clarity/verify`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ reason: "Monthly governance review" }),
+      });
+      expect(verifyOkRes.status).toBe(200);
+      const verifyOkJson = (await verifyOkRes.json()) as {
+        ok: true;
+        auditRecorded: true;
+        status: Sa04ClarityStatusResponse;
+      };
+      expect(verifyOkJson.auditRecorded).toBe(true);
+      expect(verifyOkJson.status.lastVerifiedAt).toBe("2026-12-14T16:15:00.000Z");
+      expect(env.auditLogs[0].event_type).toBe("clarity_config_verified");
+      expect(JSON.stringify(env.auditLogs[0])).not.toContain(TEST_CLARITY_API_SECRET);
+
+      // 3h. Fail-closed si audit_logs échoue sur sync -> 503 et aucun insight/lastSyncAt commis
+      env.setFailAuditInsert(true);
+      const syncAuditFailRes = await fetch(`${baseUrl}/api/admin/supabase/clarity/sync`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ numOfDays: 2, dimension1: "Device" }),
+      });
+      expect(syncAuditFailRes.status).toBe(503);
+      env.setFailAuditInsert(false);
+
+      const afterSyncAuditFail = (await (
+        await fetch(`${baseUrl}/api/admin/supabase/clarity`, {
+          headers: { Authorization: `Bearer ${superAdminJwt}` },
+        })
+      ).json()) as Sa04ClarityStatusResponse;
+      expect(afterSyncAuditFail.lastSyncAt).toBeNull();
+      expect(afterSyncAuditFail.insights).toBeNull();
+
+      // 3i. Sync nominal vers Microsoft Clarity Data Export API -> 200 + audit + zéro token
+      const syncOkRes = await fetch(`${baseUrl}/api/admin/supabase/clarity/sync`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${superAdminJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          numOfDays: 2,
+          dimension1: "Device",
+          reason: "Sync 48h",
+        }),
+      });
+      expect(syncOkRes.status).toBe(200);
+      const syncOkJson = (await syncOkRes.json()) as {
+        ok: true;
+        auditRecorded: true;
+        status: Sa04ClarityStatusResponse;
+      };
+      expect(syncOkJson.status.analyticsSource.available).toBe(true);
+      expect(syncOkJson.status.lastSyncAt).toBe("2026-12-14T16:15:00.000Z");
+      expect(syncOkJson.status.insights?.metrics[0].metricName).toBe("Traffic");
+      expect(
+        syncOkJson.status.insights?.metrics[0].rows[0].values.totalSessionCount
+      ).toBe(105);
+      expect(JSON.stringify(syncOkJson)).not.toContain(TEST_CLARITY_API_SECRET);
+      expect(JSON.stringify(syncOkJson)).not.toContain(TEST_PROJECT_ID);
+
+      // Vérifie l'appel exact envoyé à Microsoft Clarity
+      expect(upstreamFetch).toHaveBeenLastCalledWith(
+        `${CLARITY_DATA_EXPORT_API_ENDPOINT}?numOfDays=2&dimension1=Device`,
+        expect.objectContaining({
+          method: "GET",
+          headers: expect.objectContaining({
+            Authorization: `Bearer ${TEST_CLARITY_API_SECRET}`,
+          }),
+        })
+      );
+
+      // Client browser API wrapper fonctionne avec le vrai endpoint & token refresh
+      const scopedFetch: typeof fetch = (input, init) => {
+        const target =
+          typeof input === "string" && input.startsWith("/")
+            ? `${baseUrl}${input}`
+            : input;
+        return fetch(target, init);
+      };
+      const clientDeps = {
+        fetchImpl: scopedFetch,
+        isConfigured: () => true,
+        isSandbox: () => false,
+        getClient: () =>
+          ({
+            auth: {
+              getSession: async () => ({
+                data: { session: { access_token: superAdminJwt } },
+                error: null,
+              }),
+              refreshSession: async () => ({
+                data: { session: { access_token: superAdminJwt } },
+                error: null,
+              }),
+            },
+          }) as any,
+      };
+      const fetchedByClient = await fetchSa04ClarityStatus(clientDeps);
+      expect(fetchedByClient.analyticsSource.available).toBe(true);
+
+      const syncedByClient = await syncSa04ClarityInsights(
+        { numOfDays: 1 },
+        clientDeps
+      );
+      expect(syncedByClient.auditRecorded).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("4. gère proprement les pannes et erreurs API Clarity (token absent, 401, 403, 429, 500, timeout, non-JSON, sandbox) sans fausse métrique", async () => {
+    const env = createClarityAuditTestEnv();
+    const superAdminSession: SupabaseVerifiedSession = {
+      provider: "supabase",
+      userId: SA04_SUPER_ADMIN_UUID,
+      email: SA04_SUPER_ADMIN_EMAIL,
+      role: "super_admin",
+      status: "active",
+      emailConfirmed: true,
+      emailConfirmedAt: "2026-11-20T08:00:00.000Z",
+      isSuperAdmin: true,
+      tokenExp: Math.floor(Date.now() / 1000) + 3600,
+      tokenIat: Math.floor(Date.now() / 1000) - 10,
+      profile: {
+        id: SA04_SUPER_ADMIN_UUID,
+        email: SA04_SUPER_ADMIN_EMAIL,
+        name: "Primary Super Admin",
+        displayName: "Primary Super Admin",
+        role: "super_admin",
+        status: "active",
+        accountType: "enterprise",
+        subscriptionPlan: "lifetime",
+        company: "Orthogonal PD&I",
+        country: "Algeria",
+        countryCode: "DZ",
+        city: null,
+        createdAt: "2026-11-20T08:00:00.000Z",
+        updatedAt: "2026-11-20T08:00:00.000Z",
+      },
+    };
+
+    // 4a. CLARITY_API_TOKEN absent -> indisponible explicite
+    const missingTokenSvc = createSupabaseSuperAdminClarityService({
+      adminClient: env.adminClient,
+      env: { NODE_ENV: "production", PDI_ENV: "production", VITE_PDI_ENV: "production" },
+    });
+    const missingStatus = await missingTokenSvc.getStatus();
+    expect(missingStatus.analyticsSource.available).toBe(false);
+    expect(missingStatus.analyticsSource.reasonCode).toBe("api_token_missing");
+    expect(missingStatus.insights).toBeNull();
+    await expect(
+      missingTokenSvc.syncInsights({ actorSession: superAdminSession, body: { numOfDays: 1 } })
+    ).rejects.toMatchObject({ code: "clarity/api-token-missing", statusCode: 503 });
+
+    // 4b. Sandbox mode -> bloqué
+    const sandboxSvc = createSupabaseSuperAdminClarityService({
+      adminClient: env.adminClient,
+      env: {
+        NODE_ENV: "development",
+        PDI_ENV: "sandbox",
+        VITE_PDI_ENV: "sandbox",
+        CLARITY_API_TOKEN: TEST_CLARITY_API_SECRET,
+      },
+    });
+    expect((await sandboxSvc.getStatus()).analyticsSource.reasonCode).toBe(
+      "sandbox_blocked"
+    );
+    await expect(
+      sandboxSvc.syncInsights({ actorSession: superAdminSession, body: { numOfDays: 1 } })
+    ).rejects.toMatchObject({ code: "clarity/sandbox-blocked", statusCode: 403 });
+
+    // 4c. Erreurs amont Microsoft Clarity (401, 403, 429, 500, non-JSON, réseau avec fuite de token, timeout)
+    const errorCases: Array<{
+      impl: typeof fetch;
+      expectedCode: string;
+      expectedStatus: number;
+      expectedReason: string;
+    }> = [
+      {
+        impl: async () => new Response("Unauthorized", { status: 401 }),
+        expectedCode: "clarity/upstream-unauthorized",
+        expectedStatus: 502,
+        expectedReason: "upstream_unauthorized",
+      },
+      {
+        impl: async () => new Response("Forbidden", { status: 403 }),
+        expectedCode: "clarity/upstream-forbidden",
+        expectedStatus: 502,
+        expectedReason: "upstream_forbidden",
+      },
+      {
+        impl: async () => new Response("Too Many Requests", { status: 429 }),
+        expectedCode: "clarity/upstream-rate-limited",
+        expectedStatus: 429,
+        expectedReason: "upstream_rate_limited",
+      },
+      {
+        impl: async () => new Response("Server Error", { status: 500 }),
+        expectedCode: "clarity/upstream-error",
+        expectedStatus: 502,
+        expectedReason: "upstream_error",
+      },
+      {
+        impl: async () => new Response("<html>bad gateway</html>", { status: 200 }),
+        expectedCode: "clarity/invalid-response",
+        expectedStatus: 502,
+        expectedReason: "invalid_response",
+      },
+      {
+        impl: async () => {
+          throw new Error(
+            `ECONNREFUSED Authorization: Bearer ${TEST_CLARITY_API_SECRET}`
+          );
+        },
+        expectedCode: "clarity/network-error",
+        expectedStatus: 502,
+        expectedReason: "network_error",
+      },
+      {
+        impl: async () => {
+          const abortErr = new Error("Aborted");
+          abortErr.name = "AbortError";
+          throw abortErr;
+        },
+        expectedCode: "clarity/upstream-timeout",
+        expectedStatus: 504,
+        expectedReason: "upstream_timeout",
+      },
+    ];
+
+    for (const c of errorCases) {
+      const svc = createSupabaseSuperAdminClarityService({
+        adminClient: env.adminClient,
+        env: {
+          NODE_ENV: "production",
+          PDI_ENV: "production",
+          VITE_PDI_ENV: "production",
+          VITE_CLARITY_PROJECT_ID: TEST_PROJECT_ID,
+          CLARITY_API_TOKEN: TEST_CLARITY_API_SECRET,
+        },
+        fetchImpl: c.impl,
+      });
+
+      let caught: unknown;
+      try {
+        await svc.syncInsights({
+          actorSession: superAdminSession,
+          body: { numOfDays: 1 },
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(SupabaseAdminClarityError);
+      const errObj = caught as SupabaseAdminClarityError;
+      expect(errObj.code).toBe(c.expectedCode);
+      expect(errObj.statusCode).toBe(c.expectedStatus);
+      expect(errObj.message).not.toContain(TEST_CLARITY_API_SECRET);
+
+      const status = await svc.getStatus();
+      expect(status.analyticsSource.available).toBe(false);
+      expect(status.analyticsSource.reasonCode).toBe(c.expectedReason);
+      expect(status.insights).toBeNull();
+    }
+  });
+
+  it("5. rend tous les états UI SSR Clarity (loading, forbidden, error, unavailable, loaded) et préserve l'isolation navigateur & 04-C.1", () => {
+    expect(getSupabaseSuperAdminSection("clarity").availability).toBe("operational_sa04");
+    expect(getSupabaseSuperAdminSection("sanity_cms").availability).toBe(
+      "pending_development"
+    );
+
+    // Loading
+    const loadingHtml = renderToStaticMarkup(
+      React.createElement(Sa04ClaritySection, { locale: "en", initialLoading: true })
+    );
+    expect(loadingHtml).toContain('data-testid="sa04-clarity-loading"');
+
+    // Forbidden 403
+    const forbiddenHtml = renderToStaticMarkup(
+      React.createElement(Sa04ClaritySection, {
+        locale: "en",
+        canManageContent: false,
+        initialForbidden: true,
+      })
+    );
+    expect(forbiddenHtml).toContain('data-testid="sa04-clarity-forbidden"');
+
+    // Error
+    const errorHtml = renderToStaticMarkup(
+      React.createElement(Sa04ClaritySection, {
+        locale: "en",
+        initialError: "Clarity server unavailable (503)",
+      })
+    );
+    expect(errorHtml).toContain('data-testid="sa04-clarity-error"');
+
+    // Unavailable (config incomplète, aucune fausse métrique)
+    const unavailableStatus: Sa04ClarityStatusResponse = {
+      ok: true,
+      checkedAt: "2026-12-14T16:20:00.000Z",
+      lastVerifiedAt: null,
+      lastSyncAt: null,
+      config: {
+        projectConfigured: false,
+        projectIdValid: false,
+        maskedProjectId: null,
+        apiTokenConfigured: false,
+        integrationActive: false,
+        activationSummary:
+          "Disabled: VITE_CLARITY_PROJECT_ID is not configured in the build/runtime environment.",
+        cspScriptSrcReady: false,
+        cspSummary:
+          "Blocked by SEC-01 script-src: clarity.ms is excluded until non-wildcard browser verification is completed.",
+        sandboxActive: false,
+        consentMechanism: {
+          policyVersion: CLARITY_CONSENT_POLICY_VERSION,
+          mechanismVersion: CLARITY_CONSENT_MECHANISM_VERSION,
+          defaultEnabled: false,
+          explicitOptInRequired: true,
+          revocable: true,
+          landingOnly: true,
+          excludesAuthenticatedSessions: true,
+          excludesSensitiveZones: true,
+        },
+      },
+      analyticsSource: {
+        available: false,
+        status: "unavailable",
+        reasonCode: "api_token_missing",
+        message:
+          "Analytics data unavailable: server-side CLARITY_API_TOKEN is not configured.",
+        officialEndpoint: CLARITY_DATA_EXPORT_API_ENDPOINT,
+        dailyQuotaLimit: 10,
+        maxWindowDays: 3,
+      },
+      insights: null,
+    };
+
+    const unavailableHtmlEn = renderToStaticMarkup(
+      React.createElement(Sa04ClaritySection, {
+        locale: "en",
+        initialData: unavailableStatus,
+      })
+    );
+    expect(unavailableHtmlEn).toContain('data-testid="sa04-clarity-unavailable"');
+    expect(unavailableHtmlEn).toContain("Analytics data unavailable");
+    expect(unavailableHtmlEn).toContain("No real sync executed");
+    expect(unavailableHtmlEn).not.toContain('data-testid="sa04-clarity-metrics-table"');
+    expect(unavailableHtmlEn).not.toContain(TEST_PROJECT_ID);
+
+    // Loaded avec métriques réelles
+    const availableStatus: Sa04ClarityStatusResponse = {
+      ...unavailableStatus,
+      lastVerifiedAt: "2026-12-14T16:10:00.000Z",
+      lastSyncAt: "2026-12-14T16:20:00.000Z",
+      config: {
+        ...unavailableStatus.config,
+        projectConfigured: true,
+        projectIdValid: true,
+        maskedProjectId: "cl••••••••01",
+        apiTokenConfigured: true,
+      },
+      analyticsSource: {
+        ...unavailableStatus.analyticsSource,
+        available: true,
+        status: "available",
+        reasonCode: null,
+        message: "Official Microsoft Clarity Data Export API metrics loaded.",
+      },
+      insights: {
+        sourceEndpoint: CLARITY_DATA_EXPORT_API_ENDPOINT,
+        periodDays: 1,
+        periodLabel: "Last 24h (UTC)",
+        dimension1: "Device",
+        collectedAt: "2026-12-14T16:20:00.000Z",
+        metrics: [
+          {
+            metricName: "Traffic",
+            rowCount: 1,
+            rows: [
+              {
+                dimensionValue: "Desktop",
+                values: { totalSessionCount: 420, distinctUserCount: 312 },
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const availableHtmlFr = renderToStaticMarkup(
+      React.createElement(Sa04ClaritySection, {
+        locale: "fr",
+        initialData: availableStatus,
+      })
+    );
+    expect(availableHtmlFr).toContain('data-testid="sa04-clarity-metrics-table"');
+    expect(availableHtmlFr).toContain("cl••••••••01");
+    expect(availableHtmlFr).toContain("Traffic");
+    expect(availableHtmlFr).toContain("420");
+    expect(availableHtmlFr).not.toContain(TEST_PROJECT_ID);
+    expect(availableHtmlFr).not.toContain(TEST_CLARITY_API_SECRET);
+
+    // Panel Super Admin monte la section Clarity opérationnelle sans bannière pending, tandis que Sanity reste pending
+    const overviewObj = {
+      generatedAt: "2026-12-14T16:20:00.000Z",
+      verifiedSuperAdmin: {
+        userId: SA04_SUPER_ADMIN_UUID,
+        email: SA04_SUPER_ADMIN_EMAIL,
+        emailConfirmedAt: "2026-11-20T08:00:00.000Z",
+      },
+      capabilities: [...ALL_SUPABASE_ADMIN_CAPABILITIES],
+      counts: {
+        profiles: 1,
+        activeProfiles: 1,
+        superAdmins: 1,
+        projects: 0,
+        licenseKeys: 0,
+        auditLogs: 0,
+      },
+      profiles: [],
+      recentAuditLogs: [],
+    };
+    const panelClarityHtml = renderToStaticMarkup(
+      React.createElement(PdiSupabaseSuperAdminPanelView, {
+        state: { loading: false, overview: overviewObj, error: null },
+        activeSection: "clarity",
+        locale: "en",
+        onRefresh: () => {},
+      })
+    );
+    expect(panelClarityHtml).toContain('data-testid="sa04-clarity-loading"');
+    expect(panelClarityHtml).not.toContain('data-testid="supabase-admin-section-pending"');
+
+    // Isolation stricte : aucun import @microsoft/clarity, src/server/, secret ou contournement dans les modules Super Admin UI
+    const clientFiles = [
+      path.join(ROOT, "src/pdi/superadmin/sa04ClarityFoundation.ts"),
+      path.join(ROOT, "src/lib/supabaseSuperAdminClarityApi.ts"),
+      path.join(ROOT, "src/pdi/superadmin/Sa04ClaritySection.tsx"),
+      path.join(ROOT, "src/pdi/superadmin/PdiSupabaseSuperAdminPanel.tsx"),
+    ];
+    for (const filePath of clientFiles) {
+      const src = fs.readFileSync(filePath, "utf8");
+      expect(src).not.toContain("@microsoft/clarity");
+      expect(src).not.toContain("CLARITY_API_TOKEN");
+      expect(src).not.toContain("SUPABASE_SECRET_KEY");
+      expect(src).not.toContain("src/server/");
+      expect(src).not.toContain("localStorage");
+    }
+  });
+});
+

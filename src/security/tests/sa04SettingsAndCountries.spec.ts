@@ -1169,7 +1169,6 @@ describe("SA-04 LOT 02 — Settings Management, Country Restrictions & Portabili
       expect(SA04_OPERATIONAL_SECTION_IDS).toContain("settings");
       expect(SA04_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
         "sanity_cms",
-        "clarity",
       ]);
       expect(getSupabaseSuperAdminSection("country_restrictions").availability).toBe(
         "operational_sa04"

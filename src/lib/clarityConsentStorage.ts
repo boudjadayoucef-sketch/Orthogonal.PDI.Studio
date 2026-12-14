@@ -13,8 +13,8 @@
  * ============================================================================
  */
 
-import type { ClarityConsentDecision, ClarityConsentStatus } from "./clarityGovernance";
-import { resolveScopedStorageKey } from "./stagingSandbox";
+import type { ClarityConsentDecision, ClarityConsentStatus } from "./clarityGovernance.js";
+import { resolveScopedStorageKey } from "./stagingSandbox.js";
 
 export const CLARITY_CONSENT_STORAGE_KEY = "pdi.privacy.clarity_consent.v1" as const;
 export const CLARITY_CONSENT_POLICY_VERSION = "2026-12-14.v1" as const;

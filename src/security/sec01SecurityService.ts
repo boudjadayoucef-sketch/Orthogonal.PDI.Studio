@@ -1247,7 +1247,9 @@ export function verifyProductionConfig(
     "SANITY_API_TOKEN",
     "SANITY_WRITE_TOKEN",
     "SANITY_AUTH_TOKEN",
-    "SANITY_WEBHOOK_SECRET"
+    "SANITY_WEBHOOK_SECRET",
+    "CLARITY_API_TOKEN",
+    "CLARITY_EXPORT_API_TOKEN"
   ];
 
   for (const name of sensitiveSecretNames) {

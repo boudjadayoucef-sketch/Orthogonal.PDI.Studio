@@ -11,7 +11,7 @@
  * ============================================================================
  */
 
-import { isStagingSandboxMode } from "./stagingSandbox";
+import { isStagingSandboxMode } from "./stagingSandbox.js";
 
 export type ClarityConsentStatus =
   | "unavailable"

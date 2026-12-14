@@ -1201,9 +1201,9 @@ describe("SA-04 Lot 03 — Feedback Management (HTTP, Sécurité, Audit, PGlite 
 
     expect(SA04_OPERATIONAL_SECTION_IDS).toContain("feedback");
     expect(getSupabaseSuperAdminSection("feedback").availability).toBe("operational_sa04");
-    expect(SA04_PENDING_DEVELOPMENT_SECTION_IDS).toEqual(["sanity_cms", "clarity"]);
+    expect(SA04_PENDING_DEVELOPMENT_SECTION_IDS).toEqual(["sanity_cms"]);
     expect(getSupabaseSuperAdminSection("sanity_cms").availability).toBe("pending_development");
-    expect(getSupabaseSuperAdminSection("clarity").availability).toBe("pending_development");
+    expect(getSupabaseSuperAdminSection("clarity").availability).toBe("operational_sa04");
 
     // UI SSR states
     const loadingHtml = renderToStaticMarkup(

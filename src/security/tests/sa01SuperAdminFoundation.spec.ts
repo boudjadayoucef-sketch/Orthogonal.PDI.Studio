@@ -184,7 +184,6 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     ]);
     expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
       "sanity_cms",
-      "clarity",
     ]);
 
     for (const id of SA01_OPERATIONAL_SECTION_IDS) {
@@ -199,6 +198,7 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     expect(getSupabaseSuperAdminSection("country_restrictions").availability).toBe("operational_sa04");
     expect(getSupabaseSuperAdminSection("settings").availability).toBe("operational_sa04");
     expect(getSupabaseSuperAdminSection("feedback").availability).toBe("operational_sa04");
+    expect(getSupabaseSuperAdminSection("clarity").availability).toBe("operational_sa04");
     for (const id of SA01_PENDING_DEVELOPMENT_SECTION_IDS) {
       expect(getSupabaseSuperAdminSection(id).availability).toBe("pending_development");
     }
