@@ -64,14 +64,9 @@ export const Sa02SanityCmsSection: React.FC<Sa02SanityCmsSectionProps> = ({
     try {
       const result = await listSanityAnnouncements();
       setItems(result.announcements);
-      if (selected) {
-        const refreshed = result.announcements.find((item) => item.id === selected.id) ?? null;
-        setSelected(refreshed);
-        if (refreshed) setForm(toForm(refreshed));
-      }
     } catch (err) { setError(errorText(err)); setItems([]); }
     finally { setLoading(false); }
-  }, [selected]);
+  }, []);
 
   useEffect(() => { void load(); }, [load]);
 
