@@ -172,7 +172,7 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
     }
   });
 
-  it("A3. vérifie la structure des 14 sections de la console (3 SA-01 + 2 SA-02 + 4 SA-03 + 2 SA-04 opérationnelles + 3 « À développer »)", () => {
+  it("A3. vérifie la structure des 14 sections de la console (13 opérationnelles et Clarity « À développer »)", () => {
     expect(SUPABASE_SUPER_ADMIN_SECTIONS).toHaveLength(14);
     expect(SA01_OPERATIONAL_SECTION_IDS).toEqual(["overview", "users_accounts", "audit_logs"]);
     expect(SA02_OPERATIONAL_SECTION_IDS).toEqual([
@@ -182,10 +182,7 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
       "subscriber_usage",
       "audit_logs",
     ]);
-    expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
-      "sanity_cms",
-      "clarity",
-    ]);
+    expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toEqual(["clarity"]);
 
     for (const id of SA01_OPERATIONAL_SECTION_IDS) {
       expect(getSupabaseSuperAdminSection(id).availability).toBe("operational_sa01");
