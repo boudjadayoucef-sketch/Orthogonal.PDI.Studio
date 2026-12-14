@@ -382,19 +382,22 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
         httpStatus: number;
         expectedCode: string;
         expectedRetryable: boolean;
+        expectedConfigured?: boolean;
       }> = [
         { httpStatus: 401, expectedCode: "sanity/unauthorized", expectedRetryable: false },
         { httpStatus: 403, expectedCode: "sanity/forbidden", expectedRetryable: false },
         { httpStatus: 429, expectedCode: "sanity/rate-limited", expectedRetryable: true },
-        { httpStatus: 500, expectedCode: "sanity/upstream-error", expectedRetryable: true },
-        { httpStatus: 502, expectedCode: "sanity/upstream-error", expectedRetryable: true },
-        { httpStatus: 503, expectedCode: "sanity/upstream-error", expectedRetryable: true },
+        { httpStatus: 500, expectedCode: "sanity/upstream-error", expectedRetryable: true, expectedConfigured: true },
+        { httpStatus: 502, expectedCode: "sanity/upstream-error", expectedRetryable: true, expectedConfigured: true },
+        { httpStatus: 503, expectedCode: "sanity/upstream-error", expectedRetryable: true, expectedConfigured: true },
+        { httpStatus: 503, expectedCode: "sanity/upstream-error", expectedRetryable: true, expectedConfigured: false },
       ];
 
       for (const tc of httpCases) {
         const fetchMock = vi.fn(async () =>
           makeJsonResponse(tc.httpStatus, {
             ok: false,
+            ...(tc.expectedConfigured === undefined ? {} : { isConfigured: tc.expectedConfigured }),
             error: `Upstream error ${tc.httpStatus}`,
           })
         );
@@ -406,6 +409,7 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
         expect(res.error?.code).toBe(tc.expectedCode);
         expect(res.error?.httpStatus).toBe(tc.httpStatus);
         expect(res.error?.retryable).toBe(tc.expectedRetryable);
+        expect(res.isConfigured).toBe(tc.expectedConfigured ?? true);
       }
 
       // Vérifie également qu'un message contenant un secret n'est pas propagé par classifySanityHttpError
