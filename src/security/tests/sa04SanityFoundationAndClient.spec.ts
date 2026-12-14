@@ -432,6 +432,76 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
       expect(result.error?.retryable).toBe(true);
     });
 
+    it("valide strictement les enveloppes JSON de succès et la cohérence de leurs états", async () => {
+      const validCases = [
+        { status: "unconfigured", isConfigured: false, announcements: [] },
+        { status: "empty", isConfigured: true, announcements: [] },
+        {
+          status: "available",
+          isConfigured: true,
+          announcements: [{
+            id: "ann-contract",
+            title: "Annonce de contrat valide",
+            slug: "annonce-contrat-valide",
+            tag: "info",
+            status: "published",
+            content: "Contenu suffisamment long pour valider le contrat JSON public.",
+          }],
+          generatedAt: "2026-12-14T08:00:00.000Z",
+        },
+      ];
+
+      for (const payload of validCases) {
+        const result = await getSanityAnnouncements({
+          fetchImpl: vi.fn(async () => makeJsonResponse(200, { ok: true, ...payload })) as unknown as typeof fetch,
+        });
+        expect(result.status).toBe(payload.status);
+      }
+
+      const invalidPayloads: unknown[] = [
+        null,
+        [],
+        { ok: true, status: "unknown", isConfigured: true, announcements: [] },
+        { ok: true, status: "empty", isConfigured: false, announcements: [] },
+        { ok: true, status: "unconfigured", isConfigured: true, announcements: [] },
+        { ok: true, status: "available", isConfigured: true, announcements: [] },
+        { ok: true, status: "empty", isConfigured: true, announcements: [{}] },
+        { ok: true, status: "empty", isConfigured: true, announcements: [], generatedAt: "not-a-date" },
+        { ok: true, status: "empty", isConfigured: true, announcements: [], generatedAt: 123 },
+        { ok: true, status: "empty", announcements: [] },
+      ];
+
+      for (const payload of invalidPayloads) {
+        const result = await getSanityAnnouncements({
+          fetchImpl: vi.fn(async () => makeJsonResponse(200, payload)) as unknown as typeof fetch,
+        });
+        expect(result).toMatchObject({
+          status: "error",
+          error: { code: "sanity/invalid-response", retryable: false },
+        });
+      }
+    });
+
+    it("rejette les enveloppes d'erreur HTTP malformées sans exposer leur contenu", async () => {
+      const invalidErrorPayloads = [
+        { ok: false, isConfigured: true, code: "unknown/code", error: "Erreur" },
+        { ok: false, isConfigured: true, code: "sanity/upstream-error", error: "" },
+        { ok: false, isConfigured: true, code: "sanity/upstream-error", error: "x".repeat(241) },
+        { ok: false, isConfigured: true, code: "sanity/upstream-error", error: "Erreur", retryable: "yes" },
+        { ok: false, code: "sanity/upstream-error", error: "Erreur" },
+      ];
+
+      for (const payload of invalidErrorPayloads) {
+        const result = await getSanityAnnouncements({
+          fetchImpl: vi.fn(async () => makeJsonResponse(503, payload)) as unknown as typeof fetch,
+        });
+        expect(result.error?.code).toBe("sanity/invalid-response");
+        expect(result.error?.message).toBe(
+          "Invalid response payload received from public announcements proxy."
+        );
+      }
+    });
+
     it("ne masque jamais les erreurs réseau ni HTTP 401, 403, 429 et 5xx", async () => {
       const fetchNetworkFail = vi.fn(async () => {
         throw new TypeError("Failed to fetch");
@@ -463,8 +533,10 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
         const fetchMock = vi.fn(async () =>
           makeJsonResponse(tc.httpStatus, {
             ok: false,
-            ...(tc.expectedConfigured === undefined ? {} : { isConfigured: tc.expectedConfigured }),
+            isConfigured: tc.expectedConfigured ?? true,
+            code: tc.expectedConfigured === false ? "sanity/misconfigured" : "sanity/upstream-error",
             error: `Upstream error ${tc.httpStatus}`,
+            retryable: tc.expectedRetryable,
           })
         );
         const res = await getSanityAnnouncements({
