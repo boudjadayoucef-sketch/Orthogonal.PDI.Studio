@@ -201,13 +201,26 @@ describe("S02-C2 — routes HTTP d’administration des annonces Sanity", () => 
     expect(result.body).toMatchObject({ ok: true, announcement });
     expect(service.createAnnouncementDraft).toHaveBeenCalledOnce();
     expect(getAdminClient).toHaveBeenCalled();
-    expect(auditMock).toHaveBeenCalledWith(
+    expect(auditMock).toHaveBeenNthCalledWith(
+      1,
       expect.anything(),
-      expect.objectContaining({ actorSession: session }),
       expect.objectContaining({
+        actorSession: session,
         action: "sanity_announcement_create_requested",
         resourceType: "sanity_announcement",
         capability: "admin.content_communications.manage",
+        outcome: "success",
+      })
+    );
+    expect(auditMock).toHaveBeenNthCalledWith(
+      2,
+      expect.anything(),
+      expect.objectContaining({
+        actorSession: session,
+        action: "sanity_announcement_create_completed",
+        resourceType: "sanity_announcement",
+        resourceId: announcement.id,
+        outcome: "success",
       })
     );
   });
@@ -366,12 +379,15 @@ describe("S02-C2 — routes HTTP d’administration des annonces Sanity", () => 
     expect(result.response.status).toBe(500);
     expect(result.body.error).toBe("Sanity announcement administration failed.");
     expect(JSON.stringify(result.body)).not.toContain("credential");
-    expect(auditMock).toHaveBeenCalledWith(
+    expect(auditMock).toHaveBeenNthCalledWith(
+      2,
       expect.anything(),
-      expect.objectContaining({ actorSession: session }),
       expect.objectContaining({
+        actorSession: session,
         action: "sanity_announcement_create_failed",
+        resourceType: "sanity_announcement",
         outcome: "failure",
+        severity: "warning",
       })
     );
   });
