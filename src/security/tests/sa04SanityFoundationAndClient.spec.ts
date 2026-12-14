@@ -400,6 +400,38 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
       });
     });
 
+    it("applique aussi le délai maximal à la lecture du corps JSON de la réponse", async () => {
+      let capturedSignal: AbortSignal | undefined;
+      const fetchWithHangingBody = vi.fn(
+        (_input: RequestInfo | URL, init?: RequestInit) => {
+          capturedSignal = init?.signal as AbortSignal | undefined;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              new Promise<unknown>((_resolve, reject) => {
+                capturedSignal?.addEventListener(
+                  "abort",
+                  () => reject(new DOMException("The operation was aborted.", "AbortError")),
+                  { once: true }
+                );
+              }),
+          } as Response);
+        }
+      );
+
+      const result = await getSanityAnnouncements({
+        fetchImpl: fetchWithHangingBody as unknown as typeof fetch,
+        timeoutMs: 5,
+      });
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(result.error?.message).toBe(
+        "Request timed out while contacting public Sanity announcements proxy."
+      );
+      expect(result.error?.retryable).toBe(true);
+    });
+
     it("ne masque jamais les erreurs réseau ni HTTP 401, 403, 429 et 5xx", async () => {
       const fetchNetworkFail = vi.fn(async () => {
         throw new TypeError("Failed to fetch");
