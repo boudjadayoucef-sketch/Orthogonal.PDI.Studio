@@ -31,6 +31,7 @@ import plantScan3D from "../../assets/images/pdi_plant_scan_3d_1787006555680.jpg
 import cadSpool3D from "../../assets/images/pdi_cad_spool_3d_1787006567003.jpg";
 import { NetworkAnimation } from "../../components/NetworkAnimation";
 import PdiInfoModals, { ModalType } from "../modals/PdiInfoModals";
+import { PublicAnnouncementsSection } from "./PublicAnnouncementsSection";
 
 export interface HomePdiProps {
   onEnterModule?: (moduleId: string) => void;
@@ -328,6 +329,8 @@ export const HomePdi: React.FC<HomePdiProps> = ({
           </div>
         </div>
       </section>
+
+      <PublicAnnouncementsSection />
 
       {/* Pricing Section (4 Offers: Étudiant, Starter, Pro, Entreprise with Monthly & Annual Prices) */}
       <section id="pricing" className="relative z-10 px-6 py-16 max-w-7xl mx-auto w-full border-t border-white/10">
