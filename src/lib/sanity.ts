@@ -174,35 +174,77 @@ export async function getSanityAnnouncements(
     };
   }
 
+  const invalidResponse = () => ({
+    status: "error" as const,
+    isConfigured: true,
+    announcements: [],
+    error: {
+      code: "sanity/invalid-response" as const,
+      httpStatus: response.status,
+      retryable: false,
+      message: "Invalid response payload received from public announcements proxy.",
+    },
+  });
+
   if (!response.ok) {
-    const serverMsg =
-      body && typeof body.error === "string" ? body.error : undefined;
+    // Le proxy renvoie toujours une enveloppe d'erreur publique assainie.
+    // Une réponse HTTP non conforme n'est jamais interprétée comme une erreur métier.
+    const validErrorEnvelope =
+      body !== null &&
+      body.ok === false &&
+      typeof body.isConfigured === "boolean" &&
+      typeof body.code === "string" &&
+      /^sanity\/[a-z-]{1,64}$/.test(body.code) &&
+      typeof body.error === "string" &&
+      body.error.trim().length > 0 &&
+      body.error.length <= 240 &&
+      (body.retryable === undefined || typeof body.retryable === "boolean");
+
+    if (!validErrorEnvelope) {
+      return invalidResponse();
+    }
+
     return {
       status: "error",
-      isConfigured:
-        body && typeof body.isConfigured === "boolean"
-          ? body.isConfigured
-          : true,
+      isConfigured: body.isConfigured as boolean,
       announcements: [],
-      error: classifySanityHttpError(response.status, serverMsg),
+      error: classifySanityHttpError(response.status, body.error as string),
     };
   }
 
-  if (!body || body.ok !== true) {
-    return {
-      status: "error",
-      isConfigured: false,
-      announcements: [],
-      error: {
-        code: "sanity/invalid-response",
-        httpStatus: response.status,
-        retryable: false,
-        message: "Invalid response payload received from public announcements proxy.",
-      },
-    };
+  const validGeneratedAt = (value: unknown): boolean =>
+    typeof value === "string" &&
+    value.length <= 64 &&
+    /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?(?:Z|[+-]\\d{2}:\\d{2})$/.test(value) &&
+    !Number.isNaN(Date.parse(value));
+
+  if (
+    !body ||
+    body.ok !== true ||
+    !["unconfigured", "empty", "available"].includes(String(body.status)) ||
+    typeof body.isConfigured !== "boolean" ||
+    !Array.isArray(body.announcements) ||
+    (Object.prototype.hasOwnProperty.call(body, "generatedAt") &&
+      !validGeneratedAt(body.generatedAt))
+  ) {
+    return invalidResponse();
   }
 
-  if (body.isConfigured === false || body.status === "unconfigured") {
+  const declaredStatus = body.status;
+  const rawAnnouncements = body.announcements;
+
+  if (
+    (declaredStatus === "unconfigured" &&
+      (body.isConfigured !== false || rawAnnouncements.length !== 0)) ||
+    (declaredStatus === "empty" &&
+      (body.isConfigured !== true || rawAnnouncements.length !== 0)) ||
+    (declaredStatus === "available" &&
+      (body.isConfigured !== true || rawAnnouncements.length === 0))
+  ) {
+    return invalidResponse();
+  }
+
+  if (declaredStatus === "unconfigured") {
     return {
       status: "unconfigured",
       isConfigured: false,
@@ -211,39 +253,23 @@ export async function getSanityAnnouncements(
     };
   }
 
-  if (!Array.isArray(body.announcements)) {
-    return {
-      status: "error",
-      isConfigured: true,
-      announcements: [],
-      error: {
-        code: "sanity/invalid-response",
-        httpStatus: response.status,
-        retryable: false,
-        message: "Public announcements payload is missing an announcements array.",
-      },
-    };
-  }
-
   const sanitizedAnnouncements: SanityPublicAnnouncement[] = [];
-  for (const item of body.announcements) {
+  for (const item of rawAnnouncements) {
     const normalized = normalizePublicSanityAnnouncement(item);
     if (normalized) {
       sanitizedAnnouncements.push(normalized);
     }
   }
 
-  if (sanitizedAnnouncements.length === 0) {
-    return {
-      status: "empty",
-      isConfigured: true,
-      announcements: [],
-      error: null,
-    };
+  if (
+    (declaredStatus === "empty" && sanitizedAnnouncements.length !== 0) ||
+    (declaredStatus === "available" && sanitizedAnnouncements.length === 0)
+  ) {
+    return invalidResponse();
   }
 
   return {
-    status: "available",
+    status: declaredStatus,
     isConfigured: true,
     announcements: sanitizedAnnouncements,
     error: null,
