@@ -386,11 +386,11 @@ export const SUPABASE_SUPER_ADMIN_SECTIONS: readonly SupabaseSuperAdminSectionDe
     order: 11,
     label: "Sanity CMS",
     titleFr: "Sanity CMS",
-    availability: "pending_development",
+    availability: "operational_sa04",
     requiredCapability: "admin.content_communications.manage",
-    dataSourceLabel: "Intégration indépendante Sanity CMS",
+    dataSourceLabel: "API serveur /api/admin/sanity/announcements (Sanity CMS)",
     description:
-      "Module de pilotage éditorial Sanity CMS (intégration externe indépendante) prévu dans un lot ultérieur.",
+      "Gestion des annonces éditoriales via API serveur protégée Supabase, avec révisions Sanity et audit obligatoire.",
   },
   {
     id: "clarity",
