@@ -116,6 +116,22 @@ import {
   getSandboxSyntheticProfile,
   getSandboxSyntheticAuthUser,
 } from "../../lib/stagingSandbox";
+import { ClarityConsentBanner } from "../../components/ClarityConsentBanner";
+import {
+  readClarityConsentState,
+  saveClarityConsentDecision,
+  type ClarityConsentState,
+} from "../../lib/clarityConsentStorage";
+import {
+  getClarityGovernanceState,
+  revokeClarityConsent,
+} from "../../lib/clarity";
+import {
+  isAuthenticatedClarityContext,
+  neutralizeClarityOnLogoutOrExit,
+  shouldRenderClarityConsentUi,
+  syncClarityLifecycle,
+} from "../../lib/clarityLifecycle";
 
 export type PdiModule = "home" | "isometric" | "drive" | "vision" | "sketch" | "cad" | "json" | "pdf" | "projects" | "assistant" | "profile" | "subscription" | "super_admin_console" | "license_keys";
 type PdiWorkspaceTab = { id: string; title: string; module: PdiModule; projectId: string; dirty?: boolean; createdAt: string };
@@ -981,6 +997,94 @@ export default function PdiUnifiedApp() {
     return supabaseAuthUserRef.current;
   }, []);
 
+  // SA-04 / CLARITY 04-C.1 : État versionné du consentement et raccordement strict du cycle de vie
+  const [clarityConsentState, setClarityConsentState] = useState<ClarityConsentState>(() =>
+    readClarityConsentState()
+  );
+  const [clarityLocationKey, setClarityLocationKey] = useState<string>(() => {
+    try {
+      return typeof window !== "undefined"
+        ? `${window.location.pathname}|${window.location.search}|${window.location.hash}`
+        : "";
+    } catch {
+      return "";
+    }
+  });
+
+  useEffect(() => {
+    const syncLocationKey = () => {
+      try {
+        setClarityLocationKey(
+          `${window.location.pathname}|${window.location.search}|${window.location.hash}`
+        );
+      } catch {}
+    };
+    window.addEventListener("hashchange", syncLocationKey);
+    window.addEventListener("popstate", syncLocationKey);
+    return () => {
+      window.removeEventListener("hashchange", syncLocationKey);
+      window.removeEventListener("popstate", syncLocationKey);
+    };
+  }, []);
+
+  const hasClarityAuthUser = Boolean(
+    supabaseAuthUserRef.current?.uid ||
+      (sandboxActive ? getEffectiveAuthUser()?.uid : false)
+  );
+
+  const clarityContextInput = useMemo(
+    () => ({
+      authReady,
+      stage,
+      activeModule,
+      authMode,
+      hasVerifiedSession: Boolean(verifiedSession),
+      hasAuthUser: hasClarityAuthUser,
+      sandboxActive,
+    }),
+    [
+      authReady,
+      stage,
+      activeModule,
+      authMode,
+      verifiedSession,
+      hasClarityAuthUser,
+      sandboxActive,
+    ]
+  );
+
+  useEffect(() => {
+    syncClarityLifecycle({
+      ...clarityContextInput,
+      consent: clarityConsentState,
+    });
+  }, [clarityContextInput, clarityConsentState, clarityLocationKey]);
+
+  const handleAcceptClarityConsent = React.useCallback(() => {
+    const saved = saveClarityConsentDecision("granted");
+    setClarityConsentState(saved.state);
+    if (saved.ok) {
+      syncClarityLifecycle({
+        ...clarityContextInput,
+        consent: saved.state,
+      });
+    }
+  }, [clarityContextInput]);
+
+  const handleRejectClarityConsent = React.useCallback(() => {
+    if (getClarityGovernanceState().initialized) {
+      revokeClarityConsent();
+    }
+    const saved = saveClarityConsentDecision("denied");
+    setClarityConsentState(saved.state);
+  }, []);
+
+  const handleRevokeClarityConsent = React.useCallback(() => {
+    revokeClarityConsent();
+    const saved = saveClarityConsentDecision("revoked");
+    setClarityConsentState(saved.state);
+  }, []);
+
   // BLOC C1 : Fonction centrale unique d'entrée et de navigation dans le workspace
   const tryEnterWorkspace = React.useCallback(
     (targetModule?: string, explicitSession?: WorkspaceSessionResolution | null): boolean => {
@@ -1139,6 +1243,7 @@ export default function PdiUnifiedApp() {
 
   // BLOC A4 & MIG-04-AUTH-01-FIX-02 : Déconnexion exclusive Supabase Auth verrouillant immédiatement le workspace
   const handleLogoutToHome = React.useCallback(async () => {
+    neutralizeClarityOnLogoutOrExit({ stage: "auth", activeModule: "home" });
     verifiedSessionRef.current = null;
     supabaseAuthUserRef.current = null;
     authProviderRef.current = null;
@@ -1499,38 +1604,56 @@ export default function PdiUnifiedApp() {
 
   // STAGE 1 : PAGE COMMERCIALE (HOME PDI / LANDING)
   if (stage === "landing") {
+    const isLandingAuthenticated = isAuthenticatedClarityContext({
+      authMode,
+      hasVerifiedSession: Boolean(verifiedSession),
+      hasAuthUser: hasClarityAuthUser,
+    });
+    const showClarityConsentUi = shouldRenderClarityConsentUi(clarityContextInput);
+
     return (
       <>
         {sandboxBannerNode}
-        <HomePdi
-          onEnterModule={(mod) => {
-            const target = (mod && mod !== "home") ? (mod as PdiModule) : "home";
-            if (target !== "home") {
-              openModuleInTab(target);
-            } else {
-              tryEnterWorkspace("home");
-            }
-          }}
-          onNewProject={() => {
-            if (tryEnterWorkspace("home")) {
-              setNewProjectModalOpen(true);
-            }
-          }}
-          onOpenProject={() => {
-            openModuleInTab("projects", "Mes Projets");
-          }}
-          onLoginRequest={(req) => {
-            if (req === "register") {
-              setAuthPageTab("register");
-            } else {
-              setAuthPageTab("login");
-            }
-            setStage("auth");
-            try { window.location.hash = "auth"; } catch {}
-          }}
-          userEmail={pdiUserProfile.email}
-          isLoggedIn={authMode === "client" || authMode === "super_admin"}
-        />
+        <div data-clarity-mask={isLandingAuthenticated ? "true" : undefined}>
+          <HomePdi
+            onEnterModule={(mod) => {
+              const target = (mod && mod !== "home") ? (mod as PdiModule) : "home";
+              if (target !== "home") {
+                openModuleInTab(target);
+              } else {
+                tryEnterWorkspace("home");
+              }
+            }}
+            onNewProject={() => {
+              if (tryEnterWorkspace("home")) {
+                setNewProjectModalOpen(true);
+              }
+            }}
+            onOpenProject={() => {
+              openModuleInTab("projects", "Mes Projets");
+            }}
+            onLoginRequest={(req) => {
+              if (req === "register") {
+                setAuthPageTab("register");
+              } else {
+                setAuthPageTab("login");
+              }
+              setStage("auth");
+              try { window.location.hash = "auth"; } catch {}
+            }}
+            userEmail={isLandingAuthenticated ? pdiUserProfile.email : undefined}
+            isLoggedIn={authMode === "client" || authMode === "super_admin"}
+          />
+        </div>
+        {showClarityConsentUi && (
+          <ClarityConsentBanner
+            consentState={clarityConsentState}
+            sessionRevoked={getClarityGovernanceState().revoked}
+            onAccept={handleAcceptClarityConsent}
+            onReject={handleRejectClarityConsent}
+            onRevoke={handleRevokeClarityConsent}
+          />
+        )}
       </>
     );
   }

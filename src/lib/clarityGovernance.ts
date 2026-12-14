@@ -46,6 +46,8 @@ export interface ClarityRuntimeContext {
   readonly hash?: string;
   readonly activeModule?: string | null;
   readonly stage?: string | null;
+  readonly isAuthenticated?: boolean;
+  readonly authMode?: string | null;
   readonly env?: Record<string, unknown>;
 }
 
@@ -139,6 +141,22 @@ export function classifySensitiveClarityContext(
     typeof context.stage === "string"
       ? context.stage.trim().toLowerCase()
       : null;
+  const rawAuthMode =
+    typeof context.authMode === "string"
+      ? context.authMode.trim().toLowerCase()
+      : null;
+
+  // 0. Session authentifiée (même sur la landing publique -> interdiction absolue)
+  if (
+    context.isAuthenticated === true ||
+    (rawAuthMode !== null && rawAuthMode !== "" && rawAuthMode !== "guest")
+  ) {
+    return {
+      isSensitive: true,
+      reason: "sensitive_context_auth_or_recovery",
+      category: "authenticated_session",
+    };
+  }
 
   // 1. Écran secondaire multi-moniteur (3D, spool, BOM/MTO, bibliothèque, documents)
   if (

@@ -104,6 +104,8 @@ function buildEffectiveRuntimeContext(
     hash: context?.hash ?? loc?.hash ?? "",
     activeModule: context?.activeModule,
     stage: context?.stage,
+    isAuthenticated: context?.isAuthenticated,
+    authMode: context?.authMode,
     env: context?.env,
   };
 }

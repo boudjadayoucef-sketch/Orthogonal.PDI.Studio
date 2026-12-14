@@ -96,7 +96,10 @@ export const HomePdi: React.FC<HomePdiProps> = ({
   ];
 
   return (
-    <div className="min-h-screen bg-[#060608] text-neutral-100 flex flex-col font-sans select-none overflow-x-hidden">
+    <div
+      className="min-h-screen bg-[#060608] text-neutral-100 flex flex-col font-sans select-none overflow-x-hidden"
+      data-clarity-mask={isLoggedIn ? "true" : undefined}
+    >
       {/* Ambient Top Glow (Black & Orange) */}
       <div className="fixed top-0 left-1/2 -translate-x-1/2 w-full max-w-7xl h-96 bg-gradient-to-b from-orange-500/10 via-amber-500/5 to-transparent blur-3xl pointer-events-none z-0" />
 
@@ -122,7 +125,10 @@ export const HomePdi: React.FC<HomePdiProps> = ({
         </div>
 
         {/* Action Controls */}
-        <div className="flex items-center gap-2 sm:gap-3">
+        <div
+          className="flex items-center gap-2 sm:gap-3"
+          data-clarity-mask={isLoggedIn ? "true" : undefined}
+        >
           <button
             onClick={() => onLoginRequest?.("login")}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-white/5 hover:bg-white/10 text-neutral-200 border border-white/10 transition-colors"
