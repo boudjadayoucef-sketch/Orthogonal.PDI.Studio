@@ -38,12 +38,16 @@ export const SANITY_PUBLIC_ANNOUNCEMENTS_PROXY_PATH =
 /** Le proxy serveur GET /api/public/announcements est implémenté en B2-2C.1. */
 export const SANITY_PUBLIC_PROXY_READY_FOR_B2 = true as const;
 
+export const SANITY_PUBLIC_ANNOUNCEMENTS_TIMEOUT_MS = 10_000 as const;
+
 export interface GetSanityAnnouncementsOptions {
   /**
    * Implémentation fetch injectable pour les tests unitaires/contrats.
    * Si absente, utilise fetch natif pour appeler le proxy local same-origin.
    */
   readonly fetchImpl?: typeof fetch;
+  /** Délai maximal d'attente du proxy ; valeur invalide = délai par défaut. */
+  readonly timeoutMs?: number;
   /**
    * Permet aux tests ou au raccordement B2 d'activer explicitement l'appel HTTP
    * vers `GET /api/public/announcements`.
@@ -103,6 +107,20 @@ export async function getSanityAnnouncements(
 
   const endpoint = options.endpoint ?? SANITY_PUBLIC_ANNOUNCEMENTS_PROXY_PATH;
 
+  const requestedTimeout = options.timeoutMs;
+  const timeoutMs =
+    typeof requestedTimeout === "number" &&
+    Number.isFinite(requestedTimeout) &&
+    requestedTimeout > 0
+      ? Math.min(requestedTimeout, 60_000)
+      : SANITY_PUBLIC_ANNOUNCEMENTS_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
   let response: Response;
   try {
     response = await fetchFn(endpoint, {
@@ -111,6 +129,7 @@ export async function getSanityAnnouncements(
         Accept: "application/json",
       },
       cache: "no-store",
+      signal: controller.signal,
     });
   } catch {
     return {
@@ -121,9 +140,13 @@ export async function getSanityAnnouncements(
         code: "sanity/network-error",
         httpStatus: null,
         retryable: true,
-        message: "Network error while contacting public Sanity announcements proxy.",
+        message: timedOut
+          ? "Request timed out while contacting public Sanity announcements proxy."
+          : "Network error while contacting public Sanity announcements proxy.",
       },
     };
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   let body: Record<string, unknown> | null = null;
