@@ -1,80 +1,132 @@
-import React from "react";
-import orthogonaiLogo from "./assets/orthogonai-logo.png";
-import pdiBadge from "./assets/pdi-badge.jpg";
-import isoEditorReal from "./assets/iso-editor-real.png";
-import view3dSupports from "./assets/view3d-supports.jpg";
+import React, { useEffect, useState } from "react";
+import { CharcoalRail } from "./components/CharcoalRail";
+import { CommercialNoticeModal } from "./components/CommercialNoticeModal";
+import { SiteHeader } from "./components/SiteHeader";
+import { SystemRequirementsModal } from "./components/SystemRequirementsModal";
+import { useMarketingNavigation } from "./hooks/useMarketingNavigation";
+import { DEFAULT_LANGUAGE } from "./i18n/translations";
+import type { CadTabKey, Language, NoticeTopic } from "./i18n/types";
+import { ComparisonSection } from "./sections/ComparisonSection";
+import { ComplianceSection } from "./sections/ComplianceSection";
+import { EditorialSuiteSection } from "./sections/EditorialSuiteSection";
+import { FooterSection } from "./sections/FooterSection";
+import { HeroSection } from "./sections/HeroSection";
+import { PricingSection } from "./sections/PricingSection";
+import { RoadmapSection } from "./sections/RoadmapSection";
+import { StudioLiveSection } from "./sections/StudioLiveSection";
 
 export const MARKETING_MODULE_META = {
-  lot: "LP-02",
-  status: "initialized",
+  lot: "LP-03",
+  status: "ported",
   studioLiveBackground: "#FFFFFF",
   rootBackground: "#0A0D10",
+  defaultLanguage: DEFAULT_LANGUAGE,
 } as const;
 
-export function App(): React.ReactElement {
+export interface AppProps {
+  initialLanguage?: Language;
+  initialCadTab?: CadTabKey;
+  initialRailCollapsed?: boolean;
+  initialSysReqOpen?: boolean;
+  initialNoticeTopic?: NoticeTopic | null;
+}
+
+export function App({
+  initialLanguage = DEFAULT_LANGUAGE,
+  initialCadTab = "editor",
+  initialRailCollapsed = false,
+  initialSysReqOpen = false,
+  initialNoticeTopic = null,
+}: AppProps): React.ReactElement {
+  const [language, setLanguage] = useState<Language>(initialLanguage);
+  const [activeTab, setActiveTab] = useState<CadTabKey>(initialCadTab);
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(initialRailCollapsed);
+  const [sysReqOpen, setSysReqOpen] = useState<boolean>(initialSysReqOpen);
+  const [noticeTopic, setNoticeTopic] = useState<NoticeTopic | null>(
+    initialNoticeTopic
+  );
+
+  const { activeSection, isHeaderHidden, scrollToSection } =
+    useMarketingNavigation();
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = language;
+    }
+  }, [language]);
+
   return (
-    <div className="oe-marketing-root" data-testid="oe-marketing-root">
-      <div className="oe-lp02-shell">
-        <header className="oe-lp02-header">
-          <div className="oe-lp02-brand">
-            <img
-              src={orthogonaiLogo}
-              alt="OrthogonAI Engineering"
-              className="oe-lp02-logo"
-            />
-            <img
-              src={pdiBadge}
-              alt="Orthogonal PD&I Studio"
-              className="oe-lp02-badge"
-            />
-          </div>
-          <span className="oe-lp02-tag">
-            Module autonome • Socle {MARKETING_MODULE_META.lot}
-          </span>
-        </header>
+    <div
+      className="oe-marketing-root"
+      data-testid="oe-marketing-root"
+      data-lang={language}
+    >
+      <a href="#main-content" className="oe-skip-link">
+        {language === "fr"
+          ? "Aller au contenu principal"
+          : "Skip to main content"}
+      </a>
 
-        <main>
-          <section className="oe-lp02-card">
-            <h1>Module marketing autonome initialisé</h1>
-            <p>
-              Socle technique indépendant préparé pour les lots LP-03+ sans
-              couplage au cœur SaaS, à l&apos;authentification ou aux moteurs métier.
-            </p>
-          </section>
+      <SiteHeader
+        language={language}
+        activeSection={activeSection}
+        isHeaderHidden={isHeaderHidden}
+        onLanguageChange={setLanguage}
+        onNavigateSection={scrollToSection}
+      />
 
-          <section
-            id="studio-live"
-            className="oe-lp02-card oe-studio-live-surface"
-            aria-label="Vérification des captures extraites"
-          >
-            <p>
-              Surface <code>#studio-live</code> initialisée sur fond blanc{" "}
-              <code>{MARKETING_MODULE_META.studioLiveBackground}</code> avec assets
-              extraits localement.
-            </p>
-            <div className="oe-lp02-preview-grid">
-              <figure className="oe-lp02-preview-frame">
-                <img
-                  src={isoEditorReal}
-                  alt="Capture Éditeur Isométrique"
-                />
-                <figcaption className="oe-lp02-caption">
-                  iso-editor-real.png
-                </figcaption>
-              </figure>
-              <figure className="oe-lp02-preview-frame">
-                <img
-                  src={view3dSupports}
-                  alt="Capture Vue 3D et Supportage"
-                />
-                <figcaption className="oe-lp02-caption">
-                  view3d-supports.jpg
-                </figcaption>
-              </figure>
-            </div>
-          </section>
-        </main>
-      </div>
+      <CharcoalRail
+        language={language}
+        activeSection={activeSection}
+        isHeaderCompact={isHeaderHidden}
+        collapsed={railCollapsed}
+        onToggleCollapse={() => setRailCollapsed((prev) => !prev)}
+        onNavigateSection={scrollToSection}
+        onOpenSystemRequirements={() => setSysReqOpen(true)}
+      />
+
+      <main id="main-content">
+        <HeroSection
+          language={language}
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          onNavigateSection={scrollToSection}
+        />
+
+        <StudioLiveSection language={language} />
+
+        <EditorialSuiteSection
+          language={language}
+          onNavigateSection={scrollToSection}
+        />
+
+        <ComparisonSection language={language} />
+
+        <ComplianceSection language={language} />
+
+        <RoadmapSection language={language} />
+
+        <PricingSection language={language} onOpenNotice={setNoticeTopic} />
+      </main>
+
+      <FooterSection
+        language={language}
+        onNavigateSection={scrollToSection}
+        onOpenNotice={setNoticeTopic}
+      />
+
+      <SystemRequirementsModal
+        open={sysReqOpen}
+        language={language}
+        onClose={() => setSysReqOpen(false)}
+      />
+
+      <CommercialNoticeModal
+        topic={noticeTopic}
+        language={language}
+        onClose={() => setNoticeTopic(null)}
+        onNavigateSection={scrollToSection}
+      />
     </div>
   );
 }

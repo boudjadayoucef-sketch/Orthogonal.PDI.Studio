@@ -33,3 +33,33 @@ jobs:
 
       - name: Build production bundle
         run: npm run build
+
+  marketing:
+    name: Marketing Site Lint, Test & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/marketing-site
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: apps/marketing-site/package-lock.json
+
+      - name: Install marketing dependencies (npm ci)
+        run: npm ci
+
+      - name: Run marketing TypeScript check (lint)
+        run: npm run lint
+
+      - name: Run marketing test suite
+        run: npm test
+
+      - name: Build marketing production bundle
+        run: npm run build
