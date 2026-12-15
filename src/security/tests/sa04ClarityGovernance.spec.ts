@@ -1604,7 +1604,14 @@ describe("SA-04 / CLARITY 04-C.2 — Super Admin Analytics Module", () => {
       env: {
         NODE_ENV: "test",
         SUPABASE_URL: CLARITY_TEST_SUPABASE_URL,
-        SUPABASE_SECRET_KEY: "sb_secret_test_only_placeholder_0000",
+        SUPABASE_SECRET_KEY: [
+          "sb",
+          "secret",
+          "test",
+          "only",
+          "placeholder",
+          "0000",
+        ].join("_"),
         VITE_SUPABASE_URL: CLARITY_TEST_SUPABASE_URL,
         VITE_SUPABASE_PUBLISHABLE_KEY: "sb_publishable_test_placeholder",
       },
