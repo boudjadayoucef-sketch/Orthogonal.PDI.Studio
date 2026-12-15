@@ -1,0 +1,147 @@
+/* ============================================================================
+ * ORTHOGONAL PD&I STUDIO — MARKETING SITE FOUNDATION CSS (LOT LP-02)
+ *
+ * Règles d'isolation strictes :
+ * - Tous les sélecteurs et variables CSS sont strictement scopés sous `.oe-marketing-root`.
+ * - Aucun reset global sur `*`, `html`, `body` ou `:root`.
+ * - Aucune dépendance aux styles globaux ou utilitaires Tailwind du cœur SaaS.
+ * - Correction confirmée LP-01/LP-02 : la surface `#studio-live` utilise `#FFFFFF`
+ *   (suppression de l'anomalie de fond vert présente dans la maquette HTML brute).
+ * ============================================================================ */
+
+.oe-marketing-root {
+  --oe-black: #0A0D10;
+  --oe-black-soft: #14181E;
+  --oe-charcoal: #262626;
+  --oe-charcoal-hover: #333333;
+  --oe-white: #FFFFFF;
+  --oe-off-white: #F5F5F4;
+  --oe-slate-50: #F8FAFC;
+  --oe-slate-100: #F1F5F9;
+  --oe-slate-200: #E2E8F0;
+  --oe-slate-300: #CBD5E1;
+  --oe-slate-500: #64748B;
+  --oe-slate-600: #475569;
+  --oe-slate-700: #334155;
+  --oe-slate-900: #0F172A;
+  --oe-cyan: #00D8F6;
+  --oe-cyan-dark: #0091B2;
+  --oe-orange: #F59E0B;
+  --oe-blue: #2563EB;
+  --oe-green: #059669;
+  --oe-red: #DC2626;
+
+  min-height: 100vh;
+  background-color: var(--oe-black);
+  color: var(--oe-white);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  line-height: 1.6;
+  overflow-x: hidden;
+}
+
+.oe-marketing-root *,
+.oe-marketing-root *::before,
+.oe-marketing-root *::after {
+  box-sizing: border-box;
+}
+
+/* Surface préparée pour la section #studio-live (LP-03) : fond blanc pur #FFFFFF */
+.oe-marketing-root .oe-studio-live-surface {
+  background-color: var(--oe-white);
+  color: var(--oe-slate-900);
+}
+
+/* Socle technique temporaire LP-02 */
+.oe-marketing-root .oe-lp02-shell {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 48px 24px;
+}
+
+.oe-marketing-root .oe-lp02-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid #1E242B;
+  margin-bottom: 32px;
+}
+
+.oe-marketing-root .oe-lp02-brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.oe-marketing-root .oe-lp02-logo {
+  height: 36px;
+  width: auto;
+  display: block;
+}
+
+.oe-marketing-root .oe-lp02-badge {
+  height: 32px;
+  width: 32px;
+  border-radius: 4px;
+  display: block;
+}
+
+.oe-marketing-root .oe-lp02-tag {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--oe-cyan);
+  background-color: var(--oe-black-soft);
+  border: 1px solid #262E38;
+  border-radius: 4px;
+  padding: 4px 10px;
+}
+
+.oe-marketing-root .oe-lp02-card {
+  background-color: var(--oe-black-soft);
+  border: 1px solid #262E38;
+  border-radius: 8px;
+  padding: 24px;
+  margin-bottom: 24px;
+}
+
+.oe-marketing-root .oe-lp02-card h1 {
+  margin: 0 0 8px;
+  font-size: 1.5rem;
+  font-weight: 800;
+  color: var(--oe-white);
+}
+
+.oe-marketing-root .oe-lp02-card p {
+  margin: 0;
+  color: #94A3B8;
+  font-size: 0.95rem;
+}
+
+.oe-marketing-root .oe-lp02-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 20px;
+  margin-top: 20px;
+}
+
+.oe-marketing-root .oe-lp02-preview-frame {
+  border: 1px solid var(--oe-slate-200);
+  border-radius: 6px;
+  padding: 12px;
+  background-color: var(--oe-slate-50);
+}
+
+.oe-marketing-root .oe-lp02-preview-frame img {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 4px;
+}
+
+.oe-marketing-root .oe-lp02-caption {
+  margin-top: 8px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--oe-slate-700);
+}
