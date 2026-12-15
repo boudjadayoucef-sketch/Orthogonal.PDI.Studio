@@ -1,4 +1,5 @@
 import React, { useEffect } from "react";
+import { resolveMarketingNavigationContract } from "../contracts/navigationContract";
 import { NOTICE_MODAL_COPY, pickText } from "../i18n/translations";
 import type { Language, NoticeTopic, SectionId } from "../i18n/types";
 
@@ -38,6 +39,7 @@ export function CommercialNoticeModal({
 
   const content = NOTICE_MODAL_COPY[topic];
   const closeText = language === "fr" ? "Fermer" : "Close";
+  const navContract = resolveMarketingNavigationContract();
 
   return (
     <div
@@ -46,6 +48,8 @@ export function CommercialNoticeModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="commercialNoticeTitle"
+      data-integration-phase={navContract.integrationPhase}
+      data-integration-status={navContract.destinations.saasSignIn.status}
       onClick={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
