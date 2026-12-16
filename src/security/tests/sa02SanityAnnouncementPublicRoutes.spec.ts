@@ -3,20 +3,24 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSanityAnnouncementPublicRouter } from "../../server/sanityAnnouncementPublicRoutes.js";
 import type { AnnouncementSummary } from "../../server/sanityAnnouncementService.js";
 
-const published = {
+const published: AnnouncementSummary = {
   id: "announcement-1",
   revision: "internal-revision",
   title: "Test de connexion Sanity",
   slug: "test-connexion-sanity",
-  tag: "info" as const,
+  tag: "info",
   content: "Annonce temporaire destinée à vérifier la connexion entre le Super Admin et Sanity.",
-  status: "published" as const,
+  status: "published",
   author: "Orthogonal PD&I Studio",
   publishedAt: "2026-12-16T08:00:00.000Z",
-  nativeState: "published" as const,
+  nativeState: "published",
   draftRevision: "internal-draft-revision",
   publishedRevision: "internal-published-revision",
-  distribution: { channels: ["footer" as const], audience: { type: "all" as const }, priority: "normal" as const },
+  distribution: {
+    channels: ["footer"],
+    audience: { type: "all" },
+    priority: "normal",
+  },
   editorialMedia: { images: [], attachments: [] },
 };
 
@@ -39,11 +43,13 @@ async function request(
 }
 
 function createApp(
-  listPublishedAnnouncements: () => Promise<AnnouncementSummary[]> = vi.fn(async () => [published])
+  listPublishedAnnouncements: () => Promise<AnnouncementSummary[]> = vi.fn(async () => [published]),
+  now: () => Date = () => new Date("2026-12-16T12:00:00.000Z")
 ) {
   const app = express();
   app.use("/api/public/announcements", createSanityAnnouncementPublicRouter({
     service: { listPublishedAnnouncements },
+    now,
   }));
   return { app, listPublishedAnnouncements };
 }
@@ -55,14 +61,15 @@ afterEach(() => {
   }
 });
 
-describe("S02-C4 — API publique des annonces Sanity", () => {
-  it("expose uniquement les champs éditoriaux publiés sans identifiants internes", async () => {
+describe("COM-03 — distribution publique des annonces marketing", () => {
+  it("préserve le canal footer par défaut et n'expose aucun identifiant interne", async () => {
     const { app, listPublishedAnnouncements } = createApp();
     const result = await request(app);
     expect(result.response.status).toBe(200);
     expect(result.response.headers.get("cache-control")).toContain("s-maxage=60");
     expect(result.body).toMatchObject({
       ok: true,
+      channel: "footer",
       announcements: [{
         title: published.title,
         slug: published.slug,
@@ -77,7 +84,43 @@ describe("S02-C4 — API publique des annonces Sanity", () => {
     expect(item).not.toHaveProperty("revision");
     expect(item).not.toHaveProperty("draftRevision");
     expect(item).not.toHaveProperty("publishedRevision");
+    expect(item).not.toHaveProperty("distribution");
     expect(listPublishedAnnouncements).toHaveBeenCalledOnce();
+  });
+
+  it("retourne uniquement les annonces du canal marketing demandé", async () => {
+    const rows: AnnouncementSummary[] = [
+      { ...published, distribution: { ...published.distribution, channels: ["featured", "footer"] } },
+      { ...published, id: "client-only", slug: "client-only", distribution: { ...published.distribution, channels: ["client_notification"] } },
+    ];
+    const { app } = createApp(async () => rows);
+    const result = await request(app, "/api/public/announcements?channel=featured");
+    expect(result.body).toMatchObject({
+      ok: true,
+      channel: "featured",
+      announcements: [{ slug: published.slug }],
+    });
+  });
+
+  it("exclut les annonces avant leur date de début et à partir de leur date de fin", async () => {
+    const rows: AnnouncementSummary[] = [
+      { ...published, slug: "future", distribution: { ...published.distribution, startsAt: "2026-12-16T13:00:00.000Z" } },
+      { ...published, slug: "expired", distribution: { ...published.distribution, endsAt: "2026-12-16T12:00:00.000Z" } },
+      { ...published, slug: "active", distribution: { ...published.distribution, startsAt: "2026-12-16T11:00:00.000Z", endsAt: "2026-12-16T13:00:00.000Z" } },
+    ];
+    const { app } = createApp(async () => rows);
+    const result = await request(app);
+    expect(result.body.announcements).toEqual([
+      expect.objectContaining({ slug: "active" }),
+    ]);
+  });
+
+  it("rejette tout canal inconnu sans interroger Sanity", async () => {
+    const { app, listPublishedAnnouncements } = createApp();
+    const result = await request(app, "/api/public/announcements?channel=client_notification");
+    expect(result.response.status).toBe(400);
+    expect(result.body).toMatchObject({ ok: false, code: "public/invalid-announcement-channel" });
+    expect(listPublishedAnnouncements).not.toHaveBeenCalled();
   });
 
   it("retire toute entrée qui n'est pas explicitement publiée", async () => {
