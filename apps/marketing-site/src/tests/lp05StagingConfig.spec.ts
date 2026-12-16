@@ -38,7 +38,15 @@ describe("LP-05 — Configuration Vercel indépendante & documentation de stagin
     });
 
     const serialized = JSON.stringify(cfg);
-    expect(serialized).not.toMatch(/\/api\//);
+    expect(cfg.rewrites).toContainEqual({
+      source: "/api/public/announcements",
+      destination: "https://orthogonal-pdi-studio.vercel.app/api/public/announcements",
+    });
+    const apiRewrites = cfg.rewrites?.filter((rule) => rule.source.startsWith("/api/")) ?? [];
+    expect(apiRewrites).toHaveLength(1);
+    expect(apiRewrites[0].destination).toBe(
+      "https://orthogonal-pdi-studio.vercel.app/api/public/announcements"
+    );
     expect(serialized).not.toContain("build:vercel-api");
   });
 
