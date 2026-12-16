@@ -139,6 +139,8 @@ describe("S02-B2 — service éditorial des annonces Sanity", () => {
       expect(payload._id).toMatch(/^drafts\.[0-9a-f-]{36}$/i);
       expect(payload._type).toBe("announcement");
       expect(payload.publishedAt).toBe("2026-12-10T10:00:00.000Z");
+      expect(payload.distribution).toMatchObject({ channels: ["footer"], audience: { type: "all" }, priority: "normal" });
+      expect(payload.editorialMedia).toEqual({ images: [], attachments: [] });
     });
 
     it.each([
@@ -342,6 +344,71 @@ describe("S02-B2 — service éditorial des annonces Sanity", () => {
   });
 });
 
+
+describe("COM-02 — médias Sanity et diffusion éditoriale", () => {
+  it("résout un asset image uniquement depuis le CDN Sanity", async () => {
+    const { service, mocks } = createGateway();
+    mocks.queryAdmin.mockResolvedValueOnce({
+      _id: "image-test-123-jpg",
+      _type: "sanity.imageAsset",
+      url: "https://cdn.sanity.io/images/project/production/image-test-123.jpg",
+      mimeType: "image/jpeg",
+      originalFilename: "visuel.jpg",
+    } as unknown as Record<string, unknown>[]);
+    await expect(service.resolveMediaAsset("image-test-123-jpg")).resolves.toMatchObject({
+      assetId: "image-test-123-jpg",
+      kind: "image",
+      url: "https://cdn.sanity.io/images/project/production/image-test-123.jpg",
+      filename: "visuel.jpg",
+    });
+    expect(mocks.queryAdmin).toHaveBeenCalledWith(
+      '*[_id == $assetId && _type in ["sanity.imageAsset", "sanity.fileAsset"]][0]{_id, _type, url, mimeType, originalFilename}',
+      { assetId: "image-test-123-jpg" },
+      { perspective: "raw" }
+    );
+  });
+
+  it("rejette les références hostiles et les URLs externes lors de la résolution média", async () => {
+    const { service, mocks } = createGateway();
+    await expect(service.resolveMediaAsset("../outside")).rejects.toThrow("Référence d'asset Sanity invalide");
+    expect(mocks.queryAdmin).not.toHaveBeenCalled();
+    mocks.queryAdmin.mockResolvedValueOnce({
+      _id: "image-test-123-jpg", _type: "sanity.imageAsset",
+      url: "https://attacker.example/image.jpg",
+    } as unknown as Record<string, unknown>[]);
+    await expect(service.resolveMediaAsset("image-test-123-jpg")).resolves.toBeNull();
+  });
+
+  it("persiste canaux, ciblage et médias dans le brouillon Sanity", async () => {
+    const { service, mocks } = createGateway();
+    await service.createAnnouncementDraft({
+      ...validInput,
+      distribution: {
+        channels: ["featured", "client_notification"],
+        startsAt: "2026-12-16T10:00:00.000Z",
+        endsAt: "2026-12-20T10:00:00.000Z",
+        audience: { type: "plans", plans: ["pro", "team"] },
+        priority: "urgent",
+      },
+      editorialMedia: {
+        images: [{ assetId: "image-hero-123-jpg", kind: "image", alt: "Visuel principal" }],
+        attachments: [{ assetId: "file-spec-123-pdf", kind: "document" }],
+        videoUrl: "https://youtu.be/abcdefghijk",
+      },
+    });
+    const payload = mocks.createDocument.mock.calls[0][0];
+    expect(payload.distribution).toMatchObject({
+      channels: ["featured", "client_notification"],
+      audience: { type: "plans", plans: ["pro", "team"] },
+      priority: "urgent",
+    });
+    expect(payload.editorialMedia).toMatchObject({
+      images: [{ assetId: "image-hero-123-jpg", kind: "image" }],
+      attachments: [{ assetId: "file-spec-123-pdf", kind: "document" }],
+      videoUrl: "https://youtu.be/abcdefghijk",
+    });
+  });
+});
 
 describe("S02-B3 — lecture publique des annonces Sanity", () => {
   it("ne retourne que les documents publiés via la perspective publique", async () => {

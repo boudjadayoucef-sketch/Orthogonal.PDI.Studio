@@ -10,6 +10,34 @@ import {
 } from "./supabaseAuth";
 
 export type SanityAnnouncementTag = "feature" | "maintenance" | "info";
+export type AnnouncementChannel = "featured" | "footer" | "client_notification";
+export type AnnouncementPlan = "starter" | "pro" | "team";
+export type AnnouncementPriority = "normal" | "important" | "urgent";
+export interface AnnouncementAudience {
+  readonly type: "all" | "plans";
+  readonly plans?: readonly AnnouncementPlan[];
+}
+export interface AnnouncementDistribution {
+  readonly channels: readonly AnnouncementChannel[];
+  readonly startsAt?: string;
+  readonly endsAt?: string;
+  readonly audience: AnnouncementAudience;
+  readonly priority: AnnouncementPriority;
+}
+export interface AnnouncementMedia {
+  readonly assetId: string;
+  readonly kind: "image" | "document";
+  readonly alt?: string;
+  readonly caption?: string;
+}
+export interface AnnouncementEditorialMedia {
+  readonly images: readonly AnnouncementMedia[];
+  readonly videoUrl?: string;
+  readonly attachments: readonly AnnouncementMedia[];
+}
+export const DEFAULT_ANNOUNCEMENT_DISTRIBUTION: AnnouncementDistribution = {
+  channels: ["footer"], audience: { type: "all" }, priority: "normal",
+};
 export interface SanityAnnouncement {
   readonly id: string;
   readonly revision: string;
@@ -24,6 +52,8 @@ export interface SanityAnnouncement {
   readonly nativeState: "draft" | "published";
   readonly draftRevision?: string;
   readonly publishedRevision?: string;
+  readonly distribution: AnnouncementDistribution;
+  readonly editorialMedia: AnnouncementEditorialMedia;
 }
 export interface SanityAnnouncementInput {
   readonly title: string;
@@ -32,6 +62,8 @@ export interface SanityAnnouncementInput {
   readonly content: string;
   readonly author?: string;
   readonly publishedAt?: string;
+  readonly distribution?: AnnouncementDistribution;
+  readonly editorialMedia?: AnnouncementEditorialMedia;
 }
 export type SanityAnnouncementPatch = Partial<SanityAnnouncementInput>;
 interface MutationResult { readonly transactionId: string; readonly documentIds: readonly string[]; }
@@ -68,6 +100,14 @@ async function callSanityAdmin<T>(path: string, init: RequestInit = {}, deps: Su
     throw new PdiSupabaseAuthError(message, code, response.status);
   }
   return body as T;
+}
+
+export function resolveSanityAnnouncementAsset(assetId: string, deps: SupabaseAuthDependencies = {}) {
+  return callSanityAdmin<{ ok: true; asset: { assetId: string; kind: "image" | "document"; url: string; mimeType?: string; filename?: string } }>(
+    `/api/admin/sanity/announcements/assets/${encodeURIComponent(assetId)}`,
+    { method: "GET" },
+    deps
+  );
 }
 
 export function listSanityAnnouncements(deps: SupabaseAuthDependencies = {}) {

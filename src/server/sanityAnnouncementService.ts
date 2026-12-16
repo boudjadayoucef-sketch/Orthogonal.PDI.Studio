@@ -8,6 +8,13 @@
  */
 
 import { randomUUID } from "node:crypto";
+import {
+  LEGACY_ANNOUNCEMENT_DISTRIBUTION,
+  normalizeAnnouncementDistribution,
+  normalizeAnnouncementMedia,
+  type AnnouncementDistribution,
+  type AnnouncementEditorialMedia,
+} from "./sanityAnnouncementContract.js";
 import type {
   SanityDocumentWritePayload,
   SanityGateway,
@@ -29,6 +36,8 @@ export interface AnnouncementInput {
   readonly content: string;
   readonly author?: string;
   readonly publishedAt?: string;
+  readonly distribution?: AnnouncementDistribution;
+  readonly editorialMedia?: AnnouncementEditorialMedia;
 }
 
 export interface AnnouncementPatch {
@@ -38,6 +47,8 @@ export interface AnnouncementPatch {
   readonly content?: string;
   readonly author?: string | null;
   readonly publishedAt?: string | null;
+  readonly distribution?: AnnouncementDistribution;
+  readonly editorialMedia?: AnnouncementEditorialMedia;
 }
 
 export interface AnnouncementSummary {
@@ -54,6 +65,8 @@ export interface AnnouncementSummary {
   readonly nativeState: "draft" | "published";
   readonly draftRevision?: string;
   readonly publishedRevision?: string;
+  readonly distribution: AnnouncementDistribution;
+  readonly editorialMedia: AnnouncementEditorialMedia;
 }
 
 export interface AnnouncementDeleteConfirmation {
@@ -64,6 +77,7 @@ export interface AnnouncementDeleteConfirmation {
 
 export interface SanityAnnouncementService {
   listAnnouncements(): Promise<AnnouncementSummary[]>;
+  resolveMediaAsset(assetId: string): Promise<{ readonly assetId: string; readonly kind: "image" | "document"; readonly url: string; readonly mimeType?: string; readonly filename?: string } | null>;
   listPublishedAnnouncements(): Promise<AnnouncementSummary[]>;
   getAnnouncement(id: string): Promise<AnnouncementSummary | null>;
   createAnnouncementDraft(input: AnnouncementInput): Promise<AnnouncementSummary>;
@@ -99,6 +113,8 @@ type SanityAnnouncementDocument = Record<string, unknown> & {
   author?: string;
   publishedAt?: string;
   _updatedAt?: string;
+  distribution?: unknown;
+  editorialMedia?: unknown;
 };
 
 function invalid(message: string): never {
@@ -183,6 +199,8 @@ function normalizeDocument(
       ? { updatedAt: doc._updatedAt }
       : {}),
     nativeState,
+    distribution: normalizeAnnouncementDistribution(doc.distribution),
+    editorialMedia: normalizeAnnouncementMedia(doc.editorialMedia),
   };
 }
 
@@ -205,6 +223,8 @@ function toWritePayload(
     ...(validateOptionalDate(input.publishedAt)
       ? { publishedAt: validateOptionalDate(input.publishedAt) }
       : {}),
+    distribution: normalizeAnnouncementDistribution(input.distribution ?? LEGACY_ANNOUNCEMENT_DISTRIBUTION),
+    editorialMedia: normalizeAnnouncementMedia(input.editorialMedia),
   };
 }
 
@@ -234,6 +254,30 @@ export function createSanityAnnouncementService(
   }
 
   return {
+    async resolveMediaAsset(assetId) {
+      if (typeof assetId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,180}$/.test(assetId)) {
+        invalid("Référence d'asset Sanity invalide.");
+      }
+      const asset = await gateway.queryAdmin<Record<string, unknown> | null>(
+        '*[_id == $assetId && _type in ["sanity.imageAsset", "sanity.fileAsset"]][0]{_id, _type, url, mimeType, originalFilename}',
+        { assetId },
+        { perspective: "raw" }
+      );
+      if (!asset || asset._id !== assetId || typeof asset.url !== "string") return null;
+      let url: URL;
+      try { url = new URL(asset.url); } catch { return null; }
+      if (url.protocol !== "https:" || url.hostname !== "cdn.sanity.io") return null;
+      const kind = asset._type === "sanity.imageAsset" ? "image" : asset._type === "sanity.fileAsset" ? "document" : null;
+      if (!kind) return null;
+      return {
+        assetId,
+        kind,
+        url: url.toString(),
+        ...(typeof asset.mimeType === "string" ? { mimeType: asset.mimeType.slice(0, 120) } : {}),
+        ...(typeof asset.originalFilename === "string" ? { filename: asset.originalFilename.slice(0, 180) } : {}),
+      };
+    },
+
     async listPublishedAnnouncements() {
       const rows = await gateway.queryPublic<SanityAnnouncementDocument[]>(
         '*[_type == $type && status == "published" && defined(publishedAt)] | order(publishedAt desc)[0...20]',
@@ -316,6 +360,12 @@ export function createSanityAnnouncementService(
       if (patch.publishedAt !== undefined) {
         const date = validateOptionalDate(patch.publishedAt);
         set.publishedAt = date ?? null;
+      }
+      if (patch.distribution !== undefined) {
+        set.distribution = normalizeAnnouncementDistribution(patch.distribution);
+      }
+      if (patch.editorialMedia !== undefined) {
+        set.editorialMedia = normalizeAnnouncementMedia(patch.editorialMedia);
       }
       if (Object.keys(set).length === 0) invalid("Aucun champ éditorial à modifier.");
 

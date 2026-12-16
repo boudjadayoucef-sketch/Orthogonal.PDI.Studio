@@ -148,6 +148,22 @@ export function createSanityAnnouncementAdminRouter(
     }
   });
 
+  router.get("/assets/:assetId", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const asset = await service.resolveMediaAsset(String(req.params.assetId ?? ""));
+      if (!asset) {
+        return res.status(404).json({
+          error: "Sanity media asset not found.",
+          code: "sanity/media-asset-not-found",
+        });
+      }
+      return res.json({ ok: true, asset });
+    } catch (error) {
+      return sendError(res, error, "sanity/media-asset-read-failed");
+    }
+  });
+
   router.get("/:id", async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     try {
