@@ -65,7 +65,6 @@ const SketchToIsoModule = React.lazy(() =>
   import("../sketch/SketchToIsoModule").then((m) => ({ default: m.SketchToIsoModule }))
 );
 // PATCH 004c : modules applicatifs PD&I
-import HomePdi from "../home/HomePdi";
 import PdiIllustratorHome from "../home/PdiIllustratorHome";
 const PdiAuthPage = React.lazy(() => import("../auth/PdiAuthPage"));
 import { PdiLoginLoadingOverlay } from "../auth/PdiLoginLoadingOverlay";
@@ -1599,61 +1598,7 @@ export default function PdiUnifiedApp() {
     <StagingSandboxBanner onResetSandboxTestData={handleResetSandboxTestData} />
   ) : null;
 
-  // STAGE 1 : PAGE COMMERCIALE (HOME PDI / LANDING)
-  if (stage === "landing") {
-    const isLandingAuthenticated = isAuthenticatedClarityContext({
-      authMode,
-      hasVerifiedSession: Boolean(verifiedSession),
-      hasAuthUser: hasClarityAuthUser,
-    });
-    const showClarityConsentUi = shouldRenderClarityConsentUi(clarityContextInput);
 
-    return (
-      <>
-        {sandboxBannerNode}
-        <div data-clarity-mask={isLandingAuthenticated ? "true" : undefined}>
-          <HomePdi
-            onEnterModule={(mod) => {
-              const target = (mod && mod !== "home") ? (mod as PdiModule) : "home";
-              if (target !== "home") {
-                openModuleInTab(target);
-              } else {
-                tryEnterWorkspace("home");
-              }
-            }}
-            onNewProject={() => {
-              if (tryEnterWorkspace("home")) {
-                setNewProjectModalOpen(true);
-              }
-            }}
-            onOpenProject={() => {
-              openModuleInTab("projects", "Mes Projets");
-            }}
-            onLoginRequest={(req) => {
-              if (req === "register") {
-                setAuthPageTab("register");
-              } else {
-                setAuthPageTab("login");
-              }
-              setStage("auth");
-              try { window.location.hash = "auth"; } catch {}
-            }}
-            userEmail={isLandingAuthenticated ? pdiUserProfile.email : undefined}
-            isLoggedIn={authMode === "client" || authMode === "super_admin"}
-          />
-        </div>
-        {showClarityConsentUi && (
-          <ClarityConsentBanner
-            consentState={clarityConsentState}
-            sessionRevoked={getClarityGovernanceState().revoked}
-            onAccept={handleAcceptClarityConsent}
-            onReject={handleRejectClarityConsent}
-            onRevoke={handleRevokeClarityConsent}
-          />
-        )}
-      </>
-    );
-  }
 
   const handleExitPasswordRecovery = () => {
     passwordRecoveryActiveRef.current = false;

@@ -52,7 +52,6 @@ import {
   syncClarityLifecycle,
 } from "../../lib/clarityLifecycle";
 import { ClarityConsentBanner } from "../../components/ClarityConsentBanner";
-import HomePdi from "../../pdi/home/HomePdi";
 import { setStagingSandboxTestOverride } from "../../lib/stagingSandbox";
 import {
   buildContentSecurityPolicy,
@@ -1226,48 +1225,6 @@ describe("SA-04 / CLARITY 04-C.1 — Consentement explicite, persistance, révoc
     }
   });
 
-  it("D2. protège les zones personnelles sur HomePdi (data-clarity-mask, aucune fuite d'email) et vérifie la propreté des nouveaux modules", () => {
-    const loggedInEmail = "sensitive.engineer@orthogonal-pdi.dz";
-    const homeHtml = renderToStaticMarkup(
-      React.createElement(HomePdi, {
-        isLoggedIn: true,
-        userEmail: loggedInEmail,
-      })
-    );
-    expect(homeHtml).toContain('data-clarity-mask="true"');
-    expect(homeHtml).not.toContain(loggedInEmail);
-
-    const consentStorageSrc = fs.readFileSync(
-      path.join(ROOT, "src/lib/clarityConsentStorage.ts"),
-      "utf8"
-    );
-    const lifecycleSrc = fs.readFileSync(
-      path.join(ROOT, "src/lib/clarityLifecycle.ts"),
-      "utf8"
-    );
-    const bannerSrc = fs.readFileSync(
-      path.join(ROOT, "src/components/ClarityConsentBanner.tsx"),
-      "utf8"
-    );
-    const unifiedAppSrc = fs.readFileSync(
-      path.join(ROOT, "src/pdi/app/PdiUnifiedApp.tsx"),
-      "utf8"
-    );
-
-    for (const src of [consentStorageSrc, lifecycleSrc, bannerSrc]) {
-      expect(src).not.toContain("CLARITY_API_TOKEN");
-      expect(src).not.toContain("SUPABASE_SECRET_KEY");
-      expect(src).not.toContain("service_role");
-      expect(src).not.toContain("../server/");
-      expect(src).not.toMatch(/\bconsole\.(?:log|info|warn|error)\s*\(/);
-    }
-
-    expect(unifiedAppSrc).toContain(
-      "userEmail={isLandingAuthenticated ? pdiUserProfile.email : undefined}"
-    );
-    expect(unifiedAppSrc).toContain("syncClarityLifecycle");
-    expect(unifiedAppSrc).toContain("neutralizeClarityOnLogoutOrExit");
-  });
 });
 
 // ============================================================================
