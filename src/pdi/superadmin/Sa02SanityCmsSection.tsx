@@ -228,7 +228,7 @@ export const Sa02SanityCmsSection: React.FC<Sa02SanityCmsSectionProps> = ({
     if (!window.confirm(`${text("Confirmer", "Confirm")} : ${labels[action]} « ${selected.title} » ?`)) return;
     setSaving(true); setError(null); setSuccess(null);
     try {
-      if (action === "publish") await publishSanityAnnouncement(selected.id, selected.revision);
+      if (action === "publish") await publishSanityAnnouncement(selected.id, selected.draftRevision ?? selected.revision, selected.publishedRevision);
       else if (action === "unpublish") await unpublishSanityAnnouncement(selected.id, selected.revision);
       else if (action === "archive") await archiveSanityAnnouncement(selected.id, selected.publishedRevision ?? selected.revision);
       else if (action === "restore") await restoreSanityAnnouncement(selected.id, selected.publishedRevision ?? selected.revision);
