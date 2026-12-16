@@ -7,9 +7,6 @@ BEGIN
   IF to_regclass('public.profiles') IS NULL THEN
     RAISE EXCEPTION 'COM-04 prerequisite failure: public.profiles is missing.' USING ERRCODE = '55000';
   END IF;
-  IF to_regprocedure('public.is_service_role()') IS NULL THEN
-    RAISE EXCEPTION 'COM-04 prerequisite failure: public.is_service_role() is missing.' USING ERRCODE = '55000';
-  END IF;
   IF to_regclass('public.announcement_notification_receipts') IS NOT NULL THEN
     RAISE EXCEPTION 'COM-04 refuses to overwrite an existing public.announcement_notification_receipts table.' USING ERRCODE = '55000';
   END IF;
