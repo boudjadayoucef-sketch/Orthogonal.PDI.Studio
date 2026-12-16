@@ -16,7 +16,7 @@ const published = {
   nativeState: "published" as const,
   draftRevision: "internal-draft-revision",
   publishedRevision: "internal-published-revision",
-  distribution: { channels: ["footer"], audience: { type: "all" }, priority: "normal" },
+  distribution: { channels: ["footer" as const], audience: { type: "all" as const }, priority: "normal" as const },
   editorialMedia: { images: [], attachments: [] },
 };
 
