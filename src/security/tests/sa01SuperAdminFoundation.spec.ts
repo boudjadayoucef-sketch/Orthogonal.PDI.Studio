@@ -182,9 +182,7 @@ describe("SA-01 — A. Tests unitaires : Modèle de capacités, Audit administra
       "subscriber_usage",
       "audit_logs",
     ]);
-    expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([
-      "sanity_cms",
-    ]);
+    expect(SA02_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([]);
 
     for (const id of SA01_OPERATIONAL_SECTION_IDS) {
       expect(getSupabaseSuperAdminSection(id).availability).toBe("operational_sa01");

@@ -97,7 +97,7 @@ const CAPABILITY_LIST: readonly SupabaseAdminCapabilityDescriptor[] = [
     label: "Gestion des contenus et communications",
     category: "gestion",
     description:
-      "Gestion autoritative des retours utilisateurs (public.feedback — SA-04 Lot 03) et de la gouvernance/analytics Microsoft Clarity (04-C.2) ; Sanity CMS reste en lot suivant.",
+      "Gestion des retours utilisateurs, de la gouvernance Microsoft Clarity et des annonces éditoriales Sanity CMS via services serveur dédiés et audit obligatoire.",
     lotStatus: "operational_sa04",
     allowedRoles: ["super_admin"],
   },
@@ -386,11 +386,11 @@ export const SUPABASE_SUPER_ADMIN_SECTIONS: readonly SupabaseSuperAdminSectionDe
     order: 11,
     label: "Sanity CMS",
     titleFr: "Sanity CMS",
-    availability: "pending_development",
+    availability: "operational_sa04",
     requiredCapability: "admin.content_communications.manage",
-    dataSourceLabel: "Intégration indépendante Sanity CMS",
+    dataSourceLabel: "API serveur /api/admin/sanity/announcements (Sanity CMS)",
     description:
-      "Module de pilotage éditorial Sanity CMS (intégration externe indépendante) prévu dans un lot ultérieur.",
+      "Gestion des annonces éditoriales via API serveur protégée Supabase, révisions Sanity et audit obligatoire.",
   },
   {
     id: "clarity",

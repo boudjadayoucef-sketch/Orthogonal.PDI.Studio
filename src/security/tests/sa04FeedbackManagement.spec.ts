@@ -1201,8 +1201,8 @@ describe("SA-04 Lot 03 — Feedback Management (HTTP, Sécurité, Audit, PGlite 
 
     expect(SA04_OPERATIONAL_SECTION_IDS).toContain("feedback");
     expect(getSupabaseSuperAdminSection("feedback").availability).toBe("operational_sa04");
-    expect(SA04_PENDING_DEVELOPMENT_SECTION_IDS).toEqual(["sanity_cms"]);
-    expect(getSupabaseSuperAdminSection("sanity_cms").availability).toBe("pending_development");
+    expect(SA04_PENDING_DEVELOPMENT_SECTION_IDS).toEqual([]);
+    expect(getSupabaseSuperAdminSection("sanity_cms").availability).toBe("operational_sa04");
     expect(getSupabaseSuperAdminSection("clarity").availability).toBe("operational_sa04");
 
     // UI SSR states
@@ -1335,7 +1335,8 @@ describe("SA-04 Lot 03 — Feedback Management (HTTP, Sécurité, Audit, PGlite 
         onRefresh: () => {},
       })
     );
-    expect(panelSanityHtml).toContain('data-testid="supabase-admin-section-pending"');
+    expect(panelSanityHtml).toContain('data-testid="supabase-admin-section-sanity_cms"');
+    expect(panelSanityHtml).not.toContain('data-testid="supabase-admin-section-pending"');
 
     // Browser isolation checks
     const browserFiles = [
