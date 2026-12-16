@@ -32,6 +32,7 @@ export function createSanityAnnouncementPublicRouter(
       const eligible = rows.filter((item) =>
         item.status === "published" &&
         item.nativeState === "published" &&
+        !item.archivedAt &&
         item.distribution.audience.type === "all" &&
         isWithinSchedule(item.distribution.startsAt, item.distribution.endsAt, now)
       );

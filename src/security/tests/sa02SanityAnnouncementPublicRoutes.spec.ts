@@ -171,6 +171,15 @@ describe("COM-03 — distribution publique des annonces marketing", () => {
       .toEqual([published.slug]);
   });
 
+  it("exclut les annonces archivées du flux Marketing public", async () => {
+    const archived = { ...published, id: "archived-announcement", archivedAt: "2026-12-15T10:00:00.000Z" };
+    const { app } = createApp(async () => [published, archived]);
+    const result = await request(app);
+    expect((result.body.footer as Array<Record<string, unknown>>).map((item) => item.slug))
+      .toEqual([published.slug]);
+    expect(JSON.stringify(result.body)).not.toContain("archived-announcement");
+  });
+
   it("retire toute entrée qui n'est pas explicitement publiée", async () => {
     const { app } = createApp(async () => [
       published,

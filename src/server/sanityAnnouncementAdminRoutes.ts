@@ -274,6 +274,42 @@ export function createSanityAnnouncementAdminRouter(
     }
   });
 
+  router.post("/:id/archive", async (req: SupabaseAuthRequest, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (rejectActorOverride(req, res)) return;
+    const body = requireObjectBody(req, res);
+    if (!body) return;
+    try {
+      const revision = typeof body.ifPublishedRevisionId === "string" ? body.ifPublishedRevisionId : "";
+      await audit(options.getAdminClient(), req, "archive", String(req.params.id), "success", "requested");
+      const announcement = await service.archiveAnnouncement(String(req.params.id), revision);
+      await audit(options.getAdminClient(), req, "archive", String(req.params.id), "success", "completed");
+      return res.json({ ok: true, announcement });
+    } catch (error) {
+      try { await audit(options.getAdminClient(), req, "archive", String(req.params.id), "failure", "failed"); }
+      catch (auditError) { return sendError(res, auditError, "admin/audit-write-failed"); }
+      return sendError(res, error, "sanity/announcement-archive-failed");
+    }
+  });
+
+  router.post("/:id/restore", async (req: SupabaseAuthRequest, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (rejectActorOverride(req, res)) return;
+    const body = requireObjectBody(req, res);
+    if (!body) return;
+    try {
+      const revision = typeof body.ifPublishedRevisionId === "string" ? body.ifPublishedRevisionId : "";
+      await audit(options.getAdminClient(), req, "restore", String(req.params.id), "success", "requested");
+      const announcement = await service.restoreAnnouncement(String(req.params.id), revision);
+      await audit(options.getAdminClient(), req, "restore", String(req.params.id), "success", "completed");
+      return res.json({ ok: true, announcement });
+    } catch (error) {
+      try { await audit(options.getAdminClient(), req, "restore", String(req.params.id), "failure", "failed"); }
+      catch (auditError) { return sendError(res, auditError, "admin/audit-write-failed"); }
+      return sendError(res, error, "sanity/announcement-restore-failed");
+    }
+  });
+
   router.delete("/:id", async (req: SupabaseAuthRequest, res) => {
     res.setHeader("Cache-Control", "no-store");
     if (rejectActorOverride(req, res)) return;
