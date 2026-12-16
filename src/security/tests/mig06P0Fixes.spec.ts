@@ -7967,6 +7967,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         "20261130000100_mig06_phase2_remote_alignment_final.sql",
         "20261130000200_mig06_fix03_support_profiles_view_security_invoker.sql",
         "20261130000300_mig06_fix04_support_profiles_rpc_service_role_guard.sql",
+        "20261216000100_com04_announcement_notification_receipts.sql",
       ]);
 
       // Aucune des 5 anciennes migrations Phase 2 ne doit figurer dans supabase/migrations/ ni dans MIG06_MIGRATION_FILES

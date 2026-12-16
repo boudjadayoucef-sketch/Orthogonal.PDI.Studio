@@ -114,6 +114,7 @@ import { createSanityGateway, type SanityGateway } from "./src/server/sanityClie
 import { createSanityAnnouncementService, type SanityAnnouncementService } from "./src/server/sanityAnnouncementService.js";
 import { createSanityAnnouncementAdminRouter } from "./src/server/sanityAnnouncementAdminRoutes.js";
 import { createSanityAnnouncementPublicRouter } from "./src/server/sanityAnnouncementPublicRoutes.js";
+import { createClientAnnouncementRouter } from "./src/server/clientAnnouncementRoutes.js";
 
 export interface PdiServerDependencies {
   requireAuthMiddleware?: express.RequestHandler;
@@ -419,6 +420,15 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   app.use(
     "/api/public/announcements",
     createSanityAnnouncementPublicRouter({ service: sanityAnnouncementService })
+  );
+  app.use(
+    "/api/client/notifications",
+    sandboxGuard,
+    createClientAnnouncementRouter({
+      service: sanityAnnouncementService,
+      getAdminClient: getSupabaseAdminClient,
+      authMiddleware: supabaseAuthMiddleware,
+    })
   );
   app.use(
     "/api/admin/sanity/announcements",
