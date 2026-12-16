@@ -92,6 +92,17 @@ describe("COM-04 — notifications SaaS sécurisées", () => {
     expect((body.notifications as Array<{ id: string }>).map((item) => item.id)).toEqual(["pro-only"]);
   });
 
+  it("exclut les annonces archivées des notifications et des reçus utilisateur", async () => {
+    const archived = { ...base, id: "archived-client-notice", archivedAt: "2026-12-15T10:00:00.000Z" };
+    const { app, db } = createApp([base, archived]);
+    const { response, body } = await request(app);
+    expect(response.status).toBe(200);
+    expect((body.notifications as Array<{ id: string }>).map((item) => item.id)).toEqual([base.id]);
+    const archivedRead = await request(app, "/archived-client-notice/read", { method: "POST" });
+    expect(archivedRead.response.status).toBe(404);
+    expect(db.upsert).not.toHaveBeenCalled();
+  });
+
   it("marque une notification éligible comme lue pour l'utilisateur authentifié", async () => {
     const { app, db } = createApp();
     const { response, body } = await request(app, `/${base.id}/read`, { method: "POST" });
