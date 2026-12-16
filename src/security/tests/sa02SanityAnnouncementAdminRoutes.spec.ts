@@ -77,8 +77,6 @@ function createService(): SanityAnnouncementService {
       transactionId: "tx-delete",
       documentIds: [announcement.id],
     })),
-    archiveAnnouncement: vi.fn(async () => ({ ...announcement, status: "published" as const, nativeState: "published" as const, archivedAt: "2026-12-16T12:00:00.000Z" })),
-    restoreAnnouncement: vi.fn(async () => ({ ...announcement, status: "published" as const, nativeState: "published" as const, archivedAt: undefined })),
   };
 }
 
