@@ -54,6 +54,7 @@ const openServers: Array<{ close(callback: (error?: Error) => void): void }> = [
 function createService(): SanityAnnouncementService {
   return {
     listAnnouncements: vi.fn(async () => [announcement]),
+    listPublishedAnnouncements: vi.fn(async () => [announcement]),
     getAnnouncement: vi.fn(async (id: string) =>
       id === announcement.id ? announcement : null
     ),
