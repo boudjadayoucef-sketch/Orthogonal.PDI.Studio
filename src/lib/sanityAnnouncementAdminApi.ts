@@ -102,6 +102,14 @@ async function callSanityAdmin<T>(path: string, init: RequestInit = {}, deps: Su
   return body as T;
 }
 
+export function resolveSanityAnnouncementAsset(assetId: string, deps: SupabaseAuthDependencies = {}) {
+  return callSanityAdmin<{ ok: true; asset: { assetId: string; kind: "image" | "document"; url: string; mimeType?: string; filename?: string } }>(
+    `/api/admin/sanity/announcements/assets/${encodeURIComponent(assetId)}`,
+    { method: "GET" },
+    deps
+  );
+}
+
 export function listSanityAnnouncements(deps: SupabaseAuthDependencies = {}) {
   return callSanityAdmin<{ ok: true; announcements: SanityAnnouncement[] }>("/api/admin/sanity/announcements", { method: "GET" }, deps);
 }
