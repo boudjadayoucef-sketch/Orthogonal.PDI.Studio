@@ -40,10 +40,11 @@ function createGateway(seed: Record<string, Record<string, unknown>> = {}) {
       documents.set(String(payload._id), created);
       return created;
     }),
-    patchDocument: vi.fn(async (id: string, patch: { set?: Record<string, unknown> }) => {
+    patchDocument: vi.fn(async (id: string, patch: { set?: Record<string, unknown>; unset?: string[] }) => {
       const current = documents.get(id);
       if (!current) throw new Error("missing");
       const updated = { ...current, ...(patch.set ?? {}), _rev: "rev-updated" };
+      for (const key of patch.unset ?? []) delete updated[key];
       documents.set(id, updated);
       return updated;
     }),
@@ -268,6 +269,46 @@ describe("S02-B2 — service éditorial des annonces Sanity", () => {
         both.service.unpublishAnnouncement("announcement-1", "rev-published")
       ).rejects.toThrow("Un brouillon existe déjà");
       expect(both.mocks.unpublishDocument).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("archivage non destructif", () => {
+    it("archive une annonce publiée avec contrôle de révision et conserve le document", async () => {
+      const { service, mocks, documents } = createGateway({
+        "announcement-1": doc("announcement-1", "rev-published"),
+      });
+      const result = await service.archiveAnnouncement("announcement-1", "rev-published");
+      expect(result).toMatchObject({ id: "announcement-1", nativeState: "published", archivedAt: expect.any(String) });
+      expect(mocks.patchDocument).toHaveBeenCalledWith(
+        "announcement-1",
+        { set: { archivedAt: expect.any(String) } },
+        { ifRevisionId: "rev-published" }
+      );
+      expect(documents.has("announcement-1")).toBe(true);
+    });
+
+    it("restaure une annonce archivée sans supprimer son contenu", async () => {
+      const { service, mocks, documents } = createGateway({
+        "announcement-1": doc("announcement-1", "rev-archived", { archivedAt: "2026-12-15T10:00:00.000Z" }),
+      });
+      const result = await service.restoreAnnouncement("announcement-1", "rev-archived");
+      expect(result.archivedAt).toBeUndefined();
+      expect(mocks.patchDocument).toHaveBeenCalledWith(
+        "announcement-1",
+        { unset: ["archivedAt"] },
+        { ifRevisionId: "rev-archived" }
+      );
+      expect(documents.has("announcement-1")).toBe(true);
+    });
+
+    it("refuse l'archivage en présence d'un brouillon ou avec une révision manquante", async () => {
+      const { service, mocks } = createGateway({
+        "drafts.announcement-1": doc("drafts.announcement-1", "rev-draft"),
+        "announcement-1": doc("announcement-1", "rev-published"),
+      });
+      await expect(service.archiveAnnouncement("announcement-1", "rev-published")).rejects.toThrow("Un brouillon existe déjà");
+      await expect(service.archiveAnnouncement("announcement-1", "")).rejects.toThrow("révision Sanity");
+      expect(mocks.patchDocument).not.toHaveBeenCalled();
     });
   });
 
