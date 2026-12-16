@@ -387,10 +387,16 @@ describe("S02-C2 — routes HTTP d’administration des annonces Sanity", () => 
     expect(restored.body).toMatchObject({ ok: true, announcement: { status: "published" } });
     expect(service.restoreAnnouncement).toHaveBeenCalledWith("announcement-1", "rev-archived");
     expect(auditMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      action: "archive", resourceId: "announcement-1", outcome: "success",
+      action: "sanity_announcement_archive_requested",
+      resourceId: "announcement-1",
+      outcome: "success",
+      context: expect.objectContaining({ phase: "requested" }),
     }));
     expect(auditMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      action: "restore", resourceId: "announcement-1", outcome: "success",
+      action: "sanity_announcement_restore_requested",
+      resourceId: "announcement-1",
+      outcome: "success",
+      context: expect.objectContaining({ phase: "requested" }),
     }));
   });
 
