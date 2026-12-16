@@ -71,6 +71,8 @@ function createService(): SanityAnnouncementService {
       transactionId: "tx-unpublish",
       documentIds: [announcement.id],
     })),
+    archiveAnnouncement: vi.fn(async () => ({ ...announcement, status: "published" as const, nativeState: "published" as const, archivedAt: "2026-12-16T12:00:00.000Z" })),
+    restoreAnnouncement: vi.fn(async () => ({ ...announcement, status: "published" as const, nativeState: "published" as const })),
     deleteAnnouncement: vi.fn(async () => ({
       transactionId: "tx-delete",
       documentIds: [announcement.id],
@@ -364,6 +366,32 @@ describe("S02-C2 — routes HTTP d’administration des annonces Sanity", () => 
     });
     expect(result.response.status).toBe(503);
     expect(service.archiveAnnouncement).not.toHaveBeenCalled();
+  });
+
+  it("archive et restaure avec révision publiée, audit et réponses sans cache", async () => {
+    const { app, service } = createApp();
+    const archived = await request(app, "/api/admin/sanity/announcements/announcement-1/archive", {
+      method: "POST",
+      body: JSON.stringify({ ifPublishedRevisionId: "rev-published" }),
+    });
+    expect(archived.response.status).toBe(200);
+    expect(archived.response.headers.get("cache-control")).toBe("no-store");
+    expect(archived.body).toMatchObject({ ok: true, announcement: { archivedAt: "2026-12-16T12:00:00.000Z" } });
+    expect(service.archiveAnnouncement).toHaveBeenCalledWith("announcement-1", "rev-published");
+
+    const restored = await request(app, "/api/admin/sanity/announcements/announcement-1/restore", {
+      method: "POST",
+      body: JSON.stringify({ ifPublishedRevisionId: "rev-archived" }),
+    });
+    expect(restored.response.status).toBe(200);
+    expect(restored.body).toMatchObject({ ok: true, announcement: { status: "published" } });
+    expect(service.restoreAnnouncement).toHaveBeenCalledWith("announcement-1", "rev-archived");
+    expect(auditMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "archive", resourceId: "announcement-1", outcome: "success",
+    }));
+    expect(auditMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "restore", resourceId: "announcement-1", outcome: "success",
+    }));
   });
 
   it("exige la confirmation littérale avant suppression", async () => {
