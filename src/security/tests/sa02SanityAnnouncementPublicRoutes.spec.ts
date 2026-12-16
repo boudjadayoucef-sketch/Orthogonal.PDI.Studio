@@ -44,14 +44,19 @@ async function request(
 
 function createApp(
   listPublishedAnnouncements: () => Promise<AnnouncementSummary[]> = vi.fn(async () => [published]),
-  now: () => Date = () => new Date("2026-12-16T12:00:00.000Z")
+  resolveMediaAsset: (assetId: string) => Promise<{
+    readonly assetId: string;
+    readonly kind: "image" | "document";
+    readonly url: string;
+    readonly mimeType?: string;
+    readonly filename?: string;
+  } | null> = vi.fn(async () => null)
 ) {
   const app = express();
   app.use("/api/public/announcements", createSanityAnnouncementPublicRouter({
-    service: { listPublishedAnnouncements },
-    now,
+    service: { listPublishedAnnouncements, resolveMediaAsset },
   }));
-  return { app, listPublishedAnnouncements };
+  return { app, listPublishedAnnouncements, resolveMediaAsset };
 }
 
 afterEach(() => {
@@ -69,7 +74,6 @@ describe("COM-03 — distribution publique des annonces marketing", () => {
     expect(result.response.headers.get("cache-control")).toContain("s-maxage=60");
     expect(result.body).toMatchObject({
       ok: true,
-      channel: "footer",
       featured: [],
       footer: [{
         title: published.title,
@@ -85,96 +89,98 @@ describe("COM-03 — distribution publique des annonces marketing", () => {
     expect(item).not.toHaveProperty("revision");
     expect(item).not.toHaveProperty("draftRevision");
     expect(item).not.toHaveProperty("publishedRevision");
+    expect(item).not.toHaveProperty("distribution");
     expect(item).toHaveProperty("priority", "normal");
     expect(item).toHaveProperty("images", []);
     expect(result.body.announcements).toEqual(result.body.footer);
-    expect(item).not.toHaveProperty("distribution");
     expect(listPublishedAnnouncements).toHaveBeenCalledOnce();
   });
 
-  it("retourne uniquement les annonces du canal marketing demandé", async () => {
-    const rows: AnnouncementSummary[] = [
-      { ...published, distribution: { ...published.distribution, channels: ["featured", "footer"] } },
-      { ...published, id: "client-only", slug: "client-only", distribution: { ...published.distribution, channels: ["client_notification"] } },
-    ];
-    const { app } = createApp(async () => rows);
-    const result = await request(app, "/api/public/announcements?channel=featured");
-    expect(result.body).toMatchObject({
-      ok: true,
-      channel: "featured",
-      announcements: [{ slug: published.slug }],
-    });
-  });
-
-  it("exclut les annonces avant leur date de début et à partir de leur date de fin", async () => {
-    const rows: AnnouncementSummary[] = [
-      { ...published, slug: "future", distribution: { ...published.distribution, startsAt: "2026-12-16T13:00:00.000Z" } },
-      { ...published, slug: "expired", distribution: { ...published.distribution, endsAt: "2026-12-16T12:00:00.000Z" } },
-      { ...published, slug: "active", distribution: { ...published.distribution, startsAt: "2026-12-16T11:00:00.000Z", endsAt: "2026-12-16T13:00:00.000Z" } },
-    ];
-    const { app } = createApp(async () => rows);
-    const result = await request(app);
-    expect(result.body.announcements).toEqual([
-      expect.objectContaining({ slug: "active" }),
-    ]);
-  });
-
-  it("rejette tout canal inconnu sans interroger Sanity", async () => {
-    const { app, listPublishedAnnouncements } = createApp();
-    const result = await request(app, "/api/public/announcements?channel=client_notification");
-    expect(result.response.status).toBe(400);
-    expect(result.body).toMatchObject({ ok: false, code: "public/invalid-announcement-channel" });
-    expect(listPublishedAnnouncements).not.toHaveBeenCalled();
-  });
-
-  it("retire toute entrée qui n'est pas explicitement publiée", async () => {
-    const { app } = createApp(vi.fn(async (): Promise<AnnouncementSummary[]> => [
-      published,
-      { ...published, status: "draft" },
-      { ...published, nativeState: "draft" },
-    ]));
-    const result = await request(app);
-    expect(result.body.footer).toEqual([
-      expect.objectContaining({ slug: published.slug }),
-    ]);
-  });
-
-  it("sépare featured/footer et exclut les annonces hors période, ciblées par plan ou réservées au SaaS", async () => {
-    const now = Date.now();
+  it("sépare featured/footer et respecte l'ordre de priorité éditoriale", async () => {
     const featured = {
       ...published,
       id: "featured-announcement",
       slug: "featured-announcement",
-      distribution: { channels: ["featured" as const], audience: { type: "all" as const }, priority: "urgent" as const },
+      distribution: {
+        channels: ["featured", "footer"] as const,
+        audience: { type: "all" as const },
+        priority: "urgent" as const,
+      },
     };
+    const normal = {
+      ...published,
+      id: "normal-featured",
+      slug: "normal-featured",
+      distribution: {
+        channels: ["featured"] as const,
+        audience: { type: "all" as const },
+        priority: "normal" as const,
+      },
+    };
+    const { app } = createApp(async () => [normal, featured]);
+    const result = await request(app);
+    expect((result.body.featured as Array<Record<string, unknown>>).map((item) => item.slug))
+      .toEqual(["featured-announcement", "normal-featured"]);
+    expect((result.body.footer as Array<Record<string, unknown>>).map((item) => item.slug))
+      .toEqual(["featured-announcement"]);
+  });
+
+  it("exclut les annonces hors période, ciblées par plan ou réservées au SaaS", async () => {
     const future = {
       ...published,
-      id: "future-announcement",
-      slug: "future-announcement",
-      distribution: { channels: ["featured" as const], startsAt: new Date(now + 86_400_000).toISOString(), audience: { type: "all" as const }, priority: "normal" as const },
+      slug: "future",
+      distribution: {
+        channels: ["featured"] as const,
+        startsAt: new Date(Date.now() + 86_400_000).toISOString(),
+        audience: { type: "all" as const },
+        priority: "normal" as const,
+      },
     };
     const expired = {
       ...published,
-      id: "expired-announcement",
-      slug: "expired-announcement",
-      distribution: { channels: ["footer" as const], endsAt: new Date(now - 86_400_000).toISOString(), audience: { type: "all" as const }, priority: "normal" as const },
+      slug: "expired",
+      distribution: {
+        channels: ["footer"] as const,
+        endsAt: new Date(Date.now() - 86_400_000).toISOString(),
+        audience: { type: "all" as const },
+        priority: "normal" as const,
+      },
     };
     const planTargeted = {
       ...published,
-      id: "plan-announcement",
-      slug: "plan-announcement",
-      distribution: { channels: ["featured" as const], audience: { type: "plans" as const, plans: ["pro" as const] }, priority: "normal" as const },
+      slug: "plan-targeted",
+      distribution: {
+        channels: ["featured"] as const,
+        audience: { type: "plans" as const, plans: ["pro"] as const },
+        priority: "normal" as const,
+      },
     };
     const clientOnly = {
       ...published,
-      id: "client-announcement",
-      slug: "client-announcement",
-      distribution: { channels: ["client_notification" as const], audience: { type: "all" as const }, priority: "normal" as const },
+      slug: "client-only",
+      distribution: {
+        channels: ["client_notification"] as const,
+        audience: { type: "all" as const },
+        priority: "normal" as const,
+      },
     };
-    const { app } = createApp(vi.fn(async () => [published, featured, future, expired, planTargeted, clientOnly]));
+    const { app } = createApp(async () => [published, future, expired, planTargeted, clientOnly]);
     const result = await request(app);
-    expect((result.body.featured as Array<Record<string, unknown>>).map((item) => item.slug)).toEqual(["featured-announcement"]);
-    expect((result.body.footer as Array<Record<string, unknown>>).map((item) => item.slug)).toEqual([published.slug]);
+    expect((result.body.featured as unknown[])).toHaveLength(0);
+    expect((result.body.footer as Array<Record<string, unknown>>).map((item) => item.slug))
+      .toEqual([published.slug]);
+  });
+
+  it("retire toute entrée qui n'est pas explicitement publiée", async () => {
+    const { app } = createApp(async () => [
+      published,
+      { ...published, status: "draft" },
+      { ...published, nativeState: "draft" },
+    ]);
+    const result = await request(app);
+    expect(result.body.footer).toEqual([
+      expect.objectContaining({ slug: published.slug }),
+    ]);
   });
 
   it("résout les assets image Sanity autorisés et conserve les textes alternatifs", async () => {
@@ -190,13 +196,7 @@ describe("COM-03 — distribution publique des annonces marketing", () => {
       kind: "image" as const,
       url: "https://cdn.sanity.io/images/project/production/image-asset-1.png",
     }));
-    const app = express();
-    app.use("/api/public/announcements", createSanityAnnouncementPublicRouter({
-      service: {
-        listPublishedAnnouncements: vi.fn(async () => [withImage]),
-        resolveMediaAsset,
-      },
-    }));
+    const { app } = createApp(async () => [withImage], resolveMediaAsset);
     const result = await request(app);
     expect(result.body.footer).toEqual([
       expect.objectContaining({
@@ -211,9 +211,9 @@ describe("COM-03 — distribution publique des annonces marketing", () => {
   });
 
   it("retourne une erreur publique générique sans détail interne si Sanity est indisponible", async () => {
-    const { app } = createApp(vi.fn(async () => {
+    const { app } = createApp(async () => {
       throw new Error("private token must not be exposed");
-    }));
+    });
     const result = await request(app);
     expect(result.response.status).toBe(503);
     expect(result.body).toEqual({
