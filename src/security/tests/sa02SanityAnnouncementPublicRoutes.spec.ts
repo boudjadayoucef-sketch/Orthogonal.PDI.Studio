@@ -1,6 +1,7 @@
 import express from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSanityAnnouncementPublicRouter } from "../../server/sanityAnnouncementPublicRoutes.js";
+import type { AnnouncementSummary } from "../../server/sanityAnnouncementService.js";
 
 const published = {
   id: "announcement-1",
@@ -17,7 +18,7 @@ const published = {
   publishedRevision: "internal-published-revision",
 };
 
-const servers: Array<{ close(callback: (error?: Error) => void): void }> = [];
+const servers: Array<{ close(callback: (error?: Error) => void): void; closeAllConnections(): void }> = [];
 
 async function request(
   app: express.Express,
@@ -35,7 +36,9 @@ async function request(
   return { response, body: await response.json() as Record<string, unknown> };
 }
 
-function createApp(listPublishedAnnouncements = vi.fn(async () => [published])) {
+function createApp(
+  listPublishedAnnouncements: () => Promise<AnnouncementSummary[]> = vi.fn(async () => [published])
+) {
   const app = express();
   app.use("/api/public/announcements", createSanityAnnouncementPublicRouter({
     service: { listPublishedAnnouncements },
@@ -76,10 +79,10 @@ describe("S02-C4 — API publique des annonces Sanity", () => {
   });
 
   it("retire toute entrée qui n'est pas explicitement publiée", async () => {
-    const { app } = createApp(vi.fn(async () => [
+    const { app } = createApp(vi.fn(async (): Promise<AnnouncementSummary[]> => [
       published,
-      { ...published, status: "draft" as const },
-      { ...published, nativeState: "draft" as const },
+      { ...published, status: "draft" },
+      { ...published, nativeState: "draft" },
     ]));
     const result = await request(app);
     expect(result.body.announcements).toEqual([
