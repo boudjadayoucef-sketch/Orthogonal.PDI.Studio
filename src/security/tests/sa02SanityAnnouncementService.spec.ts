@@ -354,7 +354,7 @@ describe("COM-02 — médias Sanity et diffusion éditoriale", () => {
       url: "https://cdn.sanity.io/images/project/production/image-test-123.jpg",
       mimeType: "image/jpeg",
       originalFilename: "visuel.jpg",
-    });
+    } as unknown as Record<string, unknown>[]);
     await expect(service.resolveMediaAsset("image-test-123-jpg")).resolves.toMatchObject({
       assetId: "image-test-123-jpg",
       kind: "image",
@@ -375,7 +375,7 @@ describe("COM-02 — médias Sanity et diffusion éditoriale", () => {
     mocks.queryAdmin.mockResolvedValueOnce({
       _id: "image-test-123-jpg", _type: "sanity.imageAsset",
       url: "https://attacker.example/image.jpg",
-    });
+    } as unknown as Record<string, unknown>[]);
     await expect(service.resolveMediaAsset("image-test-123-jpg")).resolves.toBeNull();
   });
 
