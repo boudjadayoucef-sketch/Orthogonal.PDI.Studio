@@ -2,12 +2,21 @@ import express from "express";
 import type { SanityAnnouncementService } from "./sanityAnnouncementService.js";
 
 export interface SanityAnnouncementPublicRouterOptions {
-  readonly service: Pick<SanityAnnouncementService, "listPublishedAnnouncements">;
+  readonly service: Pick<SanityAnnouncementService, "listPublishedAnnouncements" | "resolveMediaAsset">;
 }
 
-/**
- * Public, read-only feed. The service uses Sanity's published perspective;
- * no draft IDs, revisions, authoring controls, or credentials are exposed.
+function isWithinSchedule(startsAt?: string, endsAt?: string, now = Date.now()): boolean {
+  if (startsAt && Date.parse(startsAt) > now) return false;
+  if (endsAt && Date.parse(endsAt) <= now) return false;
+  return true;
+}
+
+function priorityRank(priority: string): number {
+  return priority === "urgent" ? 3 : priority === "important" ? 2 : 1;
+}
+
+/** Public, read-only marketing feed. Drafts, plan-targeted notices and client-only
+ * notifications are excluded. Sanity remains the editorial source of truth.
  */
 export function createSanityAnnouncementPublicRouter(
   options: SanityAnnouncementPublicRouterOptions
@@ -19,17 +28,57 @@ export function createSanityAnnouncementPublicRouter(
     res.setHeader("X-Content-Type-Options", "nosniff");
     try {
       const rows = await options.service.listPublishedAnnouncements();
-      const announcements = rows
-        .filter((item) => item.status === "published" && item.nativeState === "published")
-        .map((item) => ({
+      const now = Date.now();
+      const eligible = rows.filter((item) =>
+        item.status === "published" &&
+        item.nativeState === "published" &&
+        item.distribution.audience.type === "all" &&
+        isWithinSchedule(item.distribution.startsAt, item.distribution.endsAt, now)
+      );
+
+      const toPublicItem = async (item: (typeof eligible)[number]) => {
+        const images = await Promise.all(item.editorialMedia.images.map(async (media) => {
+          try {
+            const asset = await options.service.resolveMediaAsset(media.assetId);
+            if (!asset || asset.kind !== "image") return null;
+            return {
+              url: asset.url,
+              ...(media.alt ? { alt: media.alt } : {}),
+              ...(media.caption ? { caption: media.caption } : {}),
+            };
+          } catch {
+            // A missing optional image must not hide the announcement text.
+            return null;
+          }
+        }));
+        return {
           title: item.title,
           slug: item.slug,
           tag: item.tag,
           content: item.content,
+          priority: item.distribution.priority,
+          images: images.filter((image): image is NonNullable<typeof image> => image !== null),
+          ...(item.editorialMedia.videoUrl ? { videoUrl: item.editorialMedia.videoUrl } : {}),
           ...(item.author ? { author: item.author } : {}),
           ...(item.publishedAt ? { publishedAt: item.publishedAt } : {}),
-        }));
-      return res.json({ ok: true, announcements });
+        };
+      };
+
+      const selectChannel = async (channel: "featured" | "footer") => {
+        const selected = eligible.filter((item) => item.distribution.channels.includes(channel));
+        selected.sort((a, b) =>
+          priorityRank(b.distribution.priority) - priorityRank(a.distribution.priority) ||
+          Date.parse(b.publishedAt ?? "") - Date.parse(a.publishedAt ?? "")
+        );
+        return Promise.all(selected.slice(0, 12).map(toPublicItem));
+      };
+
+      const [featured, footer] = await Promise.all([
+        selectChannel("featured"),
+        selectChannel("footer"),
+      ]);
+      // Preserve the original announcements field as a footer compatibility alias.
+      return res.json({ ok: true, featured, footer, announcements: footer });
     } catch {
       return res.status(503).json({
         ok: false,

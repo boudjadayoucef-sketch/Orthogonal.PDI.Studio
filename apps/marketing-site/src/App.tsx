@@ -97,6 +97,8 @@ export function App({
           onNavigateSection={scrollToSection}
         />
 
+        <PublicAnnouncementsSection language={language} channel="featured" />
+
         <StudioLiveSection language={language} />
 
         <EditorialSuiteSection
@@ -110,7 +112,6 @@ export function App({
 
         <RoadmapSection language={language} />
 
-        <PublicAnnouncementsSection language={language} />
 
         <PricingSection
           language={language}

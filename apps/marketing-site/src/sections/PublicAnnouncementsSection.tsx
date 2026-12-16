@@ -1,26 +1,35 @@
 import React, { useEffect, useState } from "react";
 import type { Language } from "../i18n/types";
 
+type AnnouncementTag = "feature" | "maintenance" | "info";
+type AnnouncementPriority = "normal" | "important" | "urgent";
+
 interface PublicAnnouncement {
   title: string;
   slug: string;
-  tag: "feature" | "maintenance" | "info";
+  tag: AnnouncementTag;
   content: string;
   author?: string;
   publishedAt?: string;
+  priority: AnnouncementPriority;
+  images: Array<{ url: string; alt?: string; caption?: string }>;
+  videoUrl?: string;
 }
 
 interface PublicAnnouncementsResponse {
   ok: boolean;
-  announcements?: PublicAnnouncement[];
+  featured?: PublicAnnouncement[];
+  footer?: PublicAnnouncement[];
 }
 
 export interface PublicAnnouncementsSectionProps {
   language: Language;
+  channel: "featured" | "footer";
 }
 
 export function PublicAnnouncementsSection({
   language,
+  channel,
 }: PublicAnnouncementsSectionProps): React.ReactElement | null {
   const [announcements, setAnnouncements] = useState<PublicAnnouncement[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -30,7 +39,7 @@ export function PublicAnnouncementsSection({
     fetch("/api/public/announcements", {
       method: "GET",
       headers: { Accept: "application/json" },
-      cache: "no-store",
+      cache: "default",
       signal: controller.signal,
     })
       .then(async (response) => {
@@ -38,12 +47,14 @@ export function PublicAnnouncementsSection({
         return response.json() as Promise<PublicAnnouncementsResponse>;
       })
       .then((body) => {
-        if (body.ok && Array.isArray(body.announcements)) {
-          setAnnouncements(body.announcements.filter((item) =>
+        const selected = channel === "featured" ? body.featured : body.footer;
+        if (body.ok && Array.isArray(selected)) {
+          setAnnouncements(selected.filter((item) =>
             item &&
             typeof item.title === "string" &&
             typeof item.content === "string" &&
-            typeof item.slug === "string"
+            typeof item.slug === "string" &&
+            Array.isArray(item.images)
           ));
         }
       })
@@ -55,34 +66,48 @@ export function PublicAnnouncementsSection({
       });
 
     return () => controller.abort();
-  }, []);
+  }, [channel]);
 
   if (!loaded || announcements.length === 0) return null;
 
   const isFrench = language === "fr";
+  const isFeatured = channel === "featured";
   const dateFormatter = new Intl.DateTimeFormat(isFrench ? "fr-FR" : "en-GB", {
     dateStyle: "medium",
   });
 
   return (
-    <section id="announcements" className="oe-announcements-section" aria-labelledby="oe-announcements-title">
+    <section
+      id={isFeatured ? "announcements-featured" : "announcements-footer"}
+      className={`oe-announcements-section ${isFeatured ? "oe-announcements-section--featured" : "oe-announcements-section--footer"}`}
+      aria-labelledby={isFeatured ? "oe-announcements-featured-title" : "oe-announcements-footer-title"}
+      data-announcement-channel={channel}
+    >
       <div className="oe-announcements-container">
         <p className="oe-announcements-eyebrow">
-          {isFrench ? "ACTUALITÉS DU STUDIO" : "STUDIO UPDATES"}
+          {isFeatured
+            ? (isFrench ? "À LA UNE" : "FEATURED")
+            : (isFrench ? "ACTUALITÉS DU STUDIO" : "STUDIO UPDATES")}
         </p>
-        <h2 id="oe-announcements-title">
-          {isFrench ? "Actualités & annonces" : "News & announcements"}
+        <h2 id={isFeatured ? "oe-announcements-featured-title" : "oe-announcements-footer-title"}>
+          {isFeatured
+            ? (isFrench ? "À la une" : "Featured")
+            : (isFrench ? "Actualités & annonces" : "News & announcements")}
         </h2>
         <div className="oe-announcements-grid">
           {announcements.map((announcement) => (
             <article className="oe-announcement-card" key={announcement.slug}>
               <div className="oe-announcement-meta">
                 <span className="oe-announcement-tag">
-                  {announcement.tag === "feature"
-                    ? (isFrench ? "Nouveauté" : "Feature")
-                    : announcement.tag === "maintenance"
-                      ? (isFrench ? "Maintenance" : "Maintenance")
-                      : (isFrench ? "Information" : "Information")}
+                  {announcement.priority === "urgent"
+                    ? "Urgent"
+                    : announcement.priority === "important"
+                      ? (isFrench ? "Important" : "Important")
+                      : announcement.tag === "feature"
+                        ? (isFrench ? "Nouveauté" : "Feature")
+                        : announcement.tag === "maintenance"
+                          ? "Maintenance"
+                          : (isFrench ? "Information" : "Information")}
                 </span>
                 {announcement.publishedAt && Number.isFinite(Date.parse(announcement.publishedAt)) && (
                   <time dateTime={announcement.publishedAt}>
@@ -92,6 +117,23 @@ export function PublicAnnouncementsSection({
               </div>
               <h3>{announcement.title}</h3>
               <p>{announcement.content}</p>
+              {announcement.images.length > 0 && (
+                <div className="oe-announcement-media-grid">
+                  {announcement.images.map((image) => (
+                    <figure key={image.url}>
+                      <img src={image.url} alt={image.alt ?? ""} loading="lazy" />
+                      {image.caption && <figcaption>{image.caption}</figcaption>}
+                    </figure>
+                  ))}
+                </div>
+              )}
+              {announcement.videoUrl && (
+                <p className="oe-announcement-video">
+                  <a href={announcement.videoUrl} target="_blank" rel="noopener noreferrer">
+                    {isFrench ? "Voir la vidéo" : "Watch video"}
+                  </a>
+                </p>
+              )}
               {announcement.author && <p className="oe-announcement-author">{announcement.author}</p>}
             </article>
           ))}

@@ -5,6 +5,7 @@ import {
 } from "../contracts/navigationContract";
 import { FOOTER_COPY, pickText } from "../i18n/translations";
 import type { Language, NoticeTopic, SectionId } from "../i18n/types";
+import { PublicAnnouncementsSection } from "./PublicAnnouncementsSection";
 
 export interface FooterSectionProps {
   language: Language;
@@ -64,6 +65,7 @@ export function FooterSection({
 
   return (
     <footer className="oe-site-footer">
+      <PublicAnnouncementsSection language={language} channel="footer" />
       <div className="oe-container">
         <div className="oe-footer-grid">
           {/* Column 1 — PD&I Studio */}
