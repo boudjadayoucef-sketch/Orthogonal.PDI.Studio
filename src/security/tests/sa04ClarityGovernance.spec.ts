@@ -1984,7 +1984,7 @@ describe("SA-04 / CLARITY 04-C.2 — Super Admin Analytics Module", () => {
   it("5. rend tous les états UI SSR Clarity (loading, forbidden, error, unavailable, loaded) et préserve l'isolation navigateur & 04-C.1", () => {
     expect(getSupabaseSuperAdminSection("clarity").availability).toBe("operational_sa04");
     expect(getSupabaseSuperAdminSection("sanity_cms").availability).toBe(
-      "pending_development"
+      "operational_sa04"
     );
 
     // Loading
