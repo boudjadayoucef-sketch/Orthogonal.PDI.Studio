@@ -37,7 +37,6 @@ describe("LP-05 — Configuration Vercel indépendante & documentation de stagin
       destination: "/index.html",
     });
 
-    const serialized = JSON.stringify(cfg);
     expect(cfg.rewrites).toContainEqual({
       source: "/api/public/announcements",
       destination: "https://orthogonal-pdi-studio.vercel.app/api/public/announcements",
@@ -47,7 +46,7 @@ describe("LP-05 — Configuration Vercel indépendante & documentation de stagin
     expect(apiRewrites[0].destination).toBe(
       "https://orthogonal-pdi-studio.vercel.app/api/public/announcements"
     );
-    expect(serialized).not.toContain("build:vercel-api");
+    expect(JSON.stringify(cfg)).not.toContain("build:vercel-api");
   });
 
   it("2. applique des en-têtes HTTP de sécurité stricts et compatibles avec les ressources réelles", () => {
