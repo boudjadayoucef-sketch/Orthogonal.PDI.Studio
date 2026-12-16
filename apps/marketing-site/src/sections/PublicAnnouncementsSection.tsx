@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from "react";
 import type { Language } from "../i18n/types";
 
+export type MarketingAnnouncementChannel = "featured" | "footer";
+
 interface PublicAnnouncement {
   title: string;
   slug: string;
@@ -12,22 +14,25 @@ interface PublicAnnouncement {
 
 interface PublicAnnouncementsResponse {
   ok: boolean;
+  channel?: MarketingAnnouncementChannel;
   announcements?: PublicAnnouncement[];
 }
 
 export interface PublicAnnouncementsSectionProps {
   language: Language;
+  channel: MarketingAnnouncementChannel;
 }
 
 export function PublicAnnouncementsSection({
   language,
+  channel,
 }: PublicAnnouncementsSectionProps): React.ReactElement | null {
   const [announcements, setAnnouncements] = useState<PublicAnnouncement[]>([]);
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch("/api/public/announcements", {
+    fetch(`/api/public/announcements?channel=${channel}`, {
       method: "GET",
       headers: { Accept: "application/json" },
       cache: "no-store",
@@ -38,7 +43,7 @@ export function PublicAnnouncementsSection({
         return response.json() as Promise<PublicAnnouncementsResponse>;
       })
       .then((body) => {
-        if (body.ok && Array.isArray(body.announcements)) {
+        if (body.ok && body.channel === channel && Array.isArray(body.announcements)) {
           setAnnouncements(body.announcements.filter((item) =>
             item &&
             typeof item.title === "string" &&
@@ -55,23 +60,34 @@ export function PublicAnnouncementsSection({
       });
 
     return () => controller.abort();
-  }, []);
+  }, [channel]);
 
   if (!loaded || announcements.length === 0) return null;
 
   const isFrench = language === "fr";
+  const isFeatured = channel === "featured";
+  const sectionId = isFeatured ? "featured-announcements" : "footer-announcements";
   const dateFormatter = new Intl.DateTimeFormat(isFrench ? "fr-FR" : "en-GB", {
     dateStyle: "medium",
   });
 
   return (
-    <section id="announcements" className="oe-announcements-section" aria-labelledby="oe-announcements-title">
+    <section
+      id={sectionId}
+      className={`oe-announcements-section oe-announcements-section--${channel}`}
+      aria-labelledby={`${sectionId}-title`}
+      data-testid={`oe-announcements-${channel}`}
+    >
       <div className="oe-announcements-container">
         <p className="oe-announcements-eyebrow">
-          {isFrench ? "ACTUALITÉS DU STUDIO" : "STUDIO UPDATES"}
+          {isFeatured
+            ? (isFrench ? "À LA UNE" : "FEATURED")
+            : (isFrench ? "ACTUALITÉS DU STUDIO" : "STUDIO UPDATES")}
         </p>
-        <h2 id="oe-announcements-title">
-          {isFrench ? "Actualités & annonces" : "News & announcements"}
+        <h2 id={`${sectionId}-title`}>
+          {isFeatured
+            ? (isFrench ? "À la une du studio" : "Featured studio news")
+            : (isFrench ? "Dernières actualités" : "Latest studio updates")}
         </h2>
         <div className="oe-announcements-grid">
           {announcements.map((announcement) => (
