@@ -64,6 +64,7 @@ export interface AnnouncementDeleteConfirmation {
 
 export interface SanityAnnouncementService {
   listAnnouncements(): Promise<AnnouncementSummary[]>;
+  listPublishedAnnouncements(): Promise<AnnouncementSummary[]>;
   getAnnouncement(id: string): Promise<AnnouncementSummary | null>;
   createAnnouncementDraft(input: AnnouncementInput): Promise<AnnouncementSummary>;
   updateAnnouncementDraft(
@@ -233,6 +234,21 @@ export function createSanityAnnouncementService(
   }
 
   return {
+    async listPublishedAnnouncements() {
+      const rows = await gateway.queryPublic<SanityAnnouncementDocument[]>(
+        '*[_type == $type && status == "published" && defined(publishedAt)] | order(publishedAt desc)[0...20]',
+        { type: DOCUMENT_TYPE }
+      );
+      return rows
+        .filter((row) =>
+          row && row._type === DOCUMENT_TYPE &&
+          typeof row._id === "string" &&
+          !row._id.startsWith("drafts.")
+        )
+        .map((row) => normalizeDocument(row, "published"))
+        .filter((row) => row.status === "published");
+    },
+
     async listAnnouncements() {
       const rows = await gateway.queryAdmin<SanityAnnouncementDocument[]>(
         '*[_type == $type] | order(_updatedAt desc)[0...100]',

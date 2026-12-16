@@ -1822,3 +1822,74 @@
     animation-duration: 0.01ms;
   }
 }
+
+
+/* Public Sanity announcements — optional editorial feed */
+.oe-marketing-root .oe-announcements-section {
+  background: #10161D;
+  color: #F8FAFC;
+  padding: clamp(56px, 7vw, 96px) 5%;
+}
+.oe-marketing-root .oe-announcements-container {
+  width: min(1180px, 100%);
+  margin: 0 auto;
+}
+.oe-marketing-root .oe-announcements-eyebrow {
+  color: var(--oe-cyan);
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  margin-bottom: 10px;
+}
+.oe-marketing-root .oe-announcements-section h2 {
+  color: #F8FAFC;
+  font-size: clamp(1.8rem, 4vw, 2.7rem);
+  line-height: 1.15;
+  margin-bottom: 28px;
+}
+.oe-marketing-root .oe-announcements-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 18px;
+}
+.oe-marketing-root .oe-announcement-card {
+  background: #171F28;
+  border: 1px solid #2B3947;
+  border-radius: 10px;
+  padding: 24px;
+  min-width: 0;
+}
+.oe-marketing-root .oe-announcement-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: #AAB8C7;
+  font-size: 0.78rem;
+  margin-bottom: 16px;
+}
+.oe-marketing-root .oe-announcement-tag {
+  color: #06232A;
+  background: var(--oe-cyan);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-weight: 800;
+}
+.oe-marketing-root .oe-announcement-card h3 {
+  color: #FFFFFF;
+  font-size: 1.2rem;
+  line-height: 1.35;
+  margin-bottom: 12px;
+}
+.oe-marketing-root .oe-announcement-card > p {
+  color: #D5DEE8;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.oe-marketing-root .oe-announcement-card .oe-announcement-author {
+  color: #8FA2B6;
+  font-size: 0.82rem;
+  margin-top: 18px;
+}

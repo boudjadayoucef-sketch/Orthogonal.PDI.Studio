@@ -15,6 +15,7 @@ import { HeroSection } from "./sections/HeroSection";
 import { PricingSection } from "./sections/PricingSection";
 import { RoadmapSection } from "./sections/RoadmapSection";
 import { StudioLiveSection } from "./sections/StudioLiveSection";
+import { PublicAnnouncementsSection } from "./sections/PublicAnnouncementsSection";
 
 export const MARKETING_MODULE_META = {
   lot: "LP-07",
@@ -108,6 +109,8 @@ export function App({
         <ComplianceSection language={language} />
 
         <RoadmapSection language={language} />
+
+        <PublicAnnouncementsSection language={language} />
 
         <PricingSection
           language={language}

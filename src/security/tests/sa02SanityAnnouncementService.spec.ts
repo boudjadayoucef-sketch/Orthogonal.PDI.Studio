@@ -341,3 +341,34 @@ describe("S02-B2 — service éditorial des annonces Sanity", () => {
     expect(mocks.deleteDocuments).not.toHaveBeenCalled();
   });
 });
+
+
+describe("S02-B3 — lecture publique des annonces Sanity", () => {
+  it("ne retourne que les documents publiés via la perspective publique", async () => {
+    const { service, mocks } = createGateway();
+    mocks.queryPublic.mockResolvedValue([
+      doc("announcement-1", "rev-published", {
+        status: "published",
+        publishedAt: "2026-12-10T10:00:00.000Z",
+      }),
+    ]);
+    await expect(service.listPublishedAnnouncements()).resolves.toMatchObject([
+      {
+        id: "announcement-1",
+        status: "published",
+        nativeState: "published",
+        title: "Annonce de test",
+      },
+    ]);
+    expect(mocks.queryPublic).toHaveBeenCalledWith(
+      '*[_type == $type && status == "published" && defined(publishedAt)] | order(publishedAt desc)[0...20]',
+      { type: "announcement" }
+    );
+  });
+
+  it("ne retourne aucun document si le dataset public est vide", async () => {
+    const { service, mocks } = createGateway();
+    mocks.queryPublic.mockResolvedValue([]);
+    await expect(service.listPublishedAnnouncements()).resolves.toEqual([]);
+  });
+});

@@ -678,12 +678,15 @@ describe("SA-04 Lot 04-B2-1 — Sanity Server Config, Lazy Gateway & Secret Sani
   });
 
   // =========================================================================
-  // 14. PÉRIMÈTRE B2-1 STRICT (ZÉRO ROUTE MONTÉE, ZÉRO IMPORT NAVIGATEUR)
+  // 14. ROUTES SANITY CONTRÔLÉES ET ISOLATION NAVIGATEUR
   // =========================================================================
-  describe("Périmètre strict B2-1 et isolation navigateur", () => {
-    it("vérifie qu'aucune route Sanity n'est montée dans server.ts durant B2-1 et qu'aucun module navigateur n'importe sanityClient", () => {
+  describe("Routes Sanity contrôlées et isolation navigateur", () => {
+    it("monte les routes publiques et administratives explicites sans ancienne route Supabase", () => {
       const serverSrc = fs.readFileSync(path.join(ROOT, "server.ts"), "utf8");
-      expect(serverSrc).not.toContain("/api/public/announcements");
+      expect(serverSrc).toContain("/api/public/announcements");
+      expect(serverSrc).toContain("createSanityAnnouncementPublicRouter");
+      expect(serverSrc).toContain("/api/admin/sanity/announcements");
+      expect(serverSrc).toContain("createSanityAnnouncementAdminRouter");
       expect(serverSrc).not.toContain("/api/admin/supabase/sanity");
 
       const sanityClientSrc = fs.readFileSync(

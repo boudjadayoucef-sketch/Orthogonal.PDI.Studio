@@ -113,6 +113,7 @@ import { PDI_DEFAULT_COUNTRIES } from "./src/pdi/data/pdiGeoData.js";
 import { createSanityGateway, type SanityGateway } from "./src/server/sanityClient.js";
 import { createSanityAnnouncementService, type SanityAnnouncementService } from "./src/server/sanityAnnouncementService.js";
 import { createSanityAnnouncementAdminRouter } from "./src/server/sanityAnnouncementAdminRoutes.js";
+import { createSanityAnnouncementPublicRouter } from "./src/server/sanityAnnouncementPublicRoutes.js";
 
 export interface PdiServerDependencies {
   requireAuthMiddleware?: express.RequestHandler;
@@ -415,6 +416,10 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   };
   const sanityAnnouncementService =
     deps.sanityAnnouncementService ?? createSanityAnnouncementService(getSanityGateway());
+  app.use(
+    "/api/public/announcements",
+    createSanityAnnouncementPublicRouter({ service: sanityAnnouncementService })
+  );
   app.use(
     "/api/admin/sanity/announcements",
     sandboxGuard,

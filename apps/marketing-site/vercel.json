@@ -5,6 +5,10 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
+      "source": "/api/public/announcements",
+      "destination": "https://orthogonal-pdi-studio.vercel.app/api/public/announcements"
+    },
+    {
       "source": "/((?!assets/).*)",
       "destination": "/index.html"
     }
