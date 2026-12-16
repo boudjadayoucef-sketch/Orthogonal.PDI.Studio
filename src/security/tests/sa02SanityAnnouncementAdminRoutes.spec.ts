@@ -141,6 +141,19 @@ afterEach(() => {
 });
 
 describe("S02-C2 — routes HTTP d’administration des annonces Sanity", () => {
+  it("résout les aperçus médias via une route authentifiée et sans cache", async () => {
+    const { app, service } = createApp();
+    const result = await request(app, "/api/admin/sanity/announcements/assets/image-test-123-jpg");
+    expect(result.response.status).toBe(200);
+    expect(result.response.headers.get("cache-control")).toBe("no-store");
+    expect(result.body).toMatchObject({
+      ok: true,
+      asset: { assetId: "image-test-123-jpg", kind: "image", url: "https://cdn.sanity.io/images/test/production/image-test.jpg" },
+    });
+    expect(service.resolveMediaAsset).toHaveBeenCalledWith("image-test-123-jpg");
+  });
+
+
   it("protège toutes les routes par authentification, Super Admin et capacité", async () => {
     const auth = vi.fn((_req: Request, res: ExpressResponse) =>
       res.status(401).json({ code: "auth/missing-token" })
