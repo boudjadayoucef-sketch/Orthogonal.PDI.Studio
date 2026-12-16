@@ -518,7 +518,7 @@ describe("S02-B3 — lecture publique des annonces Sanity", () => {
       },
     ]);
     expect(mocks.queryPublic).toHaveBeenCalledWith(
-      '*[_type == $type && status == "published" && defined(publishedAt)] | order(publishedAt desc)[0...20]',
+      '*[_type == $type && status == "published" && defined(publishedAt) && !defined(archivedAt)] | order(publishedAt desc)[0...20]',
       { type: "announcement" }
     );
   });
