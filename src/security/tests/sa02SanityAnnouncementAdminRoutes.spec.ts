@@ -46,6 +46,8 @@ const announcement: AnnouncementSummary = {
   content: "Contenu éditorial suffisamment long pour le test HTTP.",
   status: "draft",
   nativeState: "draft",
+  distribution: { channels: ["footer"], audience: { type: "all" }, priority: "normal" },
+  editorialMedia: { images: [], attachments: [] },
 };
 
 const auditMock = vi.mocked(recordSupabaseAdminAuditEvent);
