@@ -8,6 +8,13 @@
  */
 
 import { randomUUID } from "node:crypto";
+import {
+  LEGACY_ANNOUNCEMENT_DISTRIBUTION,
+  normalizeAnnouncementDistribution,
+  normalizeAnnouncementMedia,
+  type AnnouncementDistribution,
+  type AnnouncementEditorialMedia,
+} from "./sanityAnnouncementContract.js";
 import type {
   SanityDocumentWritePayload,
   SanityGateway,
@@ -29,6 +36,8 @@ export interface AnnouncementInput {
   readonly content: string;
   readonly author?: string;
   readonly publishedAt?: string;
+  readonly distribution?: AnnouncementDistribution;
+  readonly editorialMedia?: AnnouncementEditorialMedia;
 }
 
 export interface AnnouncementPatch {
@@ -38,6 +47,8 @@ export interface AnnouncementPatch {
   readonly content?: string;
   readonly author?: string | null;
   readonly publishedAt?: string | null;
+  readonly distribution?: AnnouncementDistribution;
+  readonly editorialMedia?: AnnouncementEditorialMedia;
 }
 
 export interface AnnouncementSummary {
@@ -54,6 +65,8 @@ export interface AnnouncementSummary {
   readonly nativeState: "draft" | "published";
   readonly draftRevision?: string;
   readonly publishedRevision?: string;
+  readonly distribution: AnnouncementDistribution;
+  readonly editorialMedia: AnnouncementEditorialMedia;
 }
 
 export interface AnnouncementDeleteConfirmation {
@@ -99,6 +112,8 @@ type SanityAnnouncementDocument = Record<string, unknown> & {
   author?: string;
   publishedAt?: string;
   _updatedAt?: string;
+  distribution?: unknown;
+  editorialMedia?: unknown;
 };
 
 function invalid(message: string): never {
@@ -183,6 +198,8 @@ function normalizeDocument(
       ? { updatedAt: doc._updatedAt }
       : {}),
     nativeState,
+    distribution: normalizeAnnouncementDistribution(doc.distribution),
+    editorialMedia: normalizeAnnouncementMedia(doc.editorialMedia),
   };
 }
 
@@ -205,6 +222,8 @@ function toWritePayload(
     ...(validateOptionalDate(input.publishedAt)
       ? { publishedAt: validateOptionalDate(input.publishedAt) }
       : {}),
+    distribution: normalizeAnnouncementDistribution(input.distribution ?? LEGACY_ANNOUNCEMENT_DISTRIBUTION),
+    editorialMedia: normalizeAnnouncementMedia(input.editorialMedia),
   };
 }
 
@@ -316,6 +335,12 @@ export function createSanityAnnouncementService(
       if (patch.publishedAt !== undefined) {
         const date = validateOptionalDate(patch.publishedAt);
         set.publishedAt = date ?? null;
+      }
+      if (patch.distribution !== undefined) {
+        set.distribution = normalizeAnnouncementDistribution(patch.distribution);
+      }
+      if (patch.editorialMedia !== undefined) {
+        set.editorialMedia = normalizeAnnouncementMedia(patch.editorialMedia);
       }
       if (Object.keys(set).length === 0) invalid("Aucun champ éditorial à modifier.");
 
