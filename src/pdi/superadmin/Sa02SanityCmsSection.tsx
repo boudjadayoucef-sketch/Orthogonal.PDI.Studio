@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, FileText, Image as ImageIcon, Loader2, Lock, Plus, RefreshCw, Save, Send, Trash2, Undo2 } from "lucide-react";
 import {
+  archiveSanityAnnouncement,
+  restoreSanityAnnouncement,
   createSanityAnnouncement,
   deleteSanityAnnouncement,
   listSanityAnnouncements,
@@ -20,6 +22,7 @@ import {
   type SanityAnnouncementTag,
 } from "../../lib/sanityAnnouncementAdminApi";
 import { PdiSupabaseAuthError } from "../../lib/supabaseAuth";
+import { getAnnouncementLifecycleStatus, type AnnouncementLifecycleStatus } from "../../lib/sanityAnnouncementLifecycle";
 import { DEFAULT_SUPER_ADMIN_LOCALE, type SuperAdminLocale } from "./i18n";
 
 interface DraftForm {
@@ -51,6 +54,20 @@ const CHANNELS: Array<{ id: AnnouncementChannel; fr: string; en: string }> = [
   { id: "client_notification", fr: "Notifications clients", en: "Client notifications" },
 ];
 const PLANS: AnnouncementPlan[] = ["starter", "pro", "team"];
+const LIFECYCLE_FILTERS: Array<"all" | AnnouncementLifecycleStatus> = [
+  "all", "draft", "pending", "scheduled", "active", "expired", "archived",
+];
+function lifecycleLabel(status: AnnouncementLifecycleStatus, language: boolean): string {
+  const labels: Record<AnnouncementLifecycleStatus, [string, string]> = {
+    draft: ["Brouillon", "Draft"],
+    pending: ["Modification en attente", "Pending revision"],
+    scheduled: ["Programmée", "Scheduled"],
+    active: ["En diffusion", "Active"],
+    expired: ["Expirée", "Expired"],
+    archived: ["Archivée", "Archived"],
+  };
+  return labels[status][language ? 0 : 1];
+}
 
 function localDateTime(value?: string): string {
   if (!value) return "";
@@ -132,9 +149,21 @@ export const Sa02SanityCmsSection: React.FC<Sa02SanityCmsSectionProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [assetPreviews, setAssetPreviews] = useState<Record<string, { kind: "image" | "document"; url: string; filename?: string } | null>>({});
+  const [lifecycleFilter, setLifecycleFilter] = useState<"all" | AnnouncementLifecycleStatus>("all");
   const language = locale === "fr";
   const text = (fr: string, en: string) => language ? fr : en;
-  const canEditSelected = canManageContent && (!selected || selected.nativeState === "draft");
+  const canEditSelected = canManageContent && (!selected || (selected.nativeState === "draft" && !selected.publishedRevision));
+  const lifecycleCounts = useMemo(() => {
+    const counts: Record<AnnouncementLifecycleStatus, number> = {
+      draft: 0, pending: 0, scheduled: 0, active: 0, expired: 0, archived: 0,
+    };
+    for (const item of items) counts[getAnnouncementLifecycleStatus(item)] += 1;
+    return counts;
+  }, [items]);
+  const visibleItems = useMemo(() => lifecycleFilter === "all"
+    ? items
+    : items.filter((item) => getAnnouncementLifecycleStatus(item) === lifecycleFilter),
+  [items, lifecycleFilter]);
 
   const load = useCallback(async () => {
     setLoading(true); setError(null);
@@ -193,21 +222,23 @@ export const Sa02SanityCmsSection: React.FC<Sa02SanityCmsSectionProps> = ({
     finally { setSaving(false); }
   };
 
-  const runAction = async (action: "publish" | "unpublish" | "delete") => {
+  const runAction = async (action: "publish" | "unpublish" | "archive" | "restore" | "delete") => {
     if (!selected || !canManageContent || saving) return;
-    const labels = { publish: text("publier", "publish"), unpublish: text("dépublier", "unpublish"), delete: text("supprimer définitivement", "permanently delete") };
+    const labels = { publish: text("publier", "publish"), unpublish: text("dépublier", "unpublish"), archive: text("archiver", "archive"), restore: text("restaurer", "restore"), delete: text("supprimer définitivement", "permanently delete") };
     if (!window.confirm(`${text("Confirmer", "Confirm")} : ${labels[action]} « ${selected.title} » ?`)) return;
     setSaving(true); setError(null); setSuccess(null);
     try {
       if (action === "publish") await publishSanityAnnouncement(selected.id, selected.revision);
       else if (action === "unpublish") await unpublishSanityAnnouncement(selected.id, selected.revision);
+      else if (action === "archive") await archiveSanityAnnouncement(selected.id, selected.publishedRevision ?? selected.revision);
+      else if (action === "restore") await restoreSanityAnnouncement(selected.id, selected.publishedRevision ?? selected.revision);
       else await deleteSanityAnnouncement(selected.id, {
         confirmed: true,
         ...(selected.draftRevision || selected.nativeState === "draft" ? { ifDraftRevisionId: selected.draftRevision ?? selected.revision } : {}),
         ...(selected.publishedRevision || selected.nativeState === "published" ? { ifPublishedRevisionId: selected.publishedRevision ?? selected.revision } : {}),
       });
       setSelected(null); setCreating(false); setForm(toForm());
-      setSuccess(action === "delete" ? text("Annonce supprimée.", "Announcement deleted.") : action === "publish" ? text("Annonce publiée.", "Announcement published.") : text("Annonce dépubliée.", "Announcement unpublished."));
+      setSuccess(action === "delete" ? text("Annonce supprimée.", "Announcement deleted.") : action === "publish" ? text("Annonce publiée.", "Announcement published.") : action === "unpublish" ? text("Annonce dépubliée.", "Announcement unpublished.") : action === "archive" ? text("Annonce archivée sans suppression.", "Announcement archived without deletion.") : text("Annonce restaurée.", "Announcement restored."));
       await load(); onContentMutated?.();
     } catch (err) { setError(errorText(err)); }
     finally { setSaving(false); }
@@ -238,12 +269,25 @@ export const Sa02SanityCmsSection: React.FC<Sa02SanityCmsSectionProps> = ({
       {success ? <div data-testid="sa02-sanity-success" role="status" className="mb-3 flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-950/30 p-3 text-xs text-emerald-200"><CheckCircle2 size={15}/>{success}</div> : null}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(260px,0.8fr)_minmax(0,1.5fr)]">
         <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-950/50">
-          <div className="border-b border-slate-800 px-3 py-2 text-xs font-bold text-slate-300">{text("Annonces", "Announcements")} ({items.length})</div>
-          {loading ? <div className="flex items-center justify-center gap-2 p-8 text-xs text-slate-400"><Loader2 size={15} className="animate-spin"/>Chargement…</div> : items.length === 0 ? <div data-testid="sa02-sanity-empty" className="p-6 text-center text-xs text-slate-500">{text("Aucune annonce éditoriale.", "No editorial announcements.")}</div> : <ul className="m-0 max-h-[650px] list-none divide-y divide-slate-800 overflow-y-auto p-0">
-            {items.map((item) => <li key={item.id}><button type="button" data-testid={`sa02-sanity-item-${item.id}`} onClick={() => selectItem(item)} className={`w-full p-3 text-left hover:bg-slate-900 ${selected?.id === item.id ? "bg-slate-900" : ""}`}>
-              <div className="flex items-center justify-between gap-2"><strong className="truncate text-xs text-slate-100">{item.title}</strong><span className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-bold ${item.nativeState === "draft" ? "bg-amber-500/15 text-amber-300" : "bg-emerald-500/15 text-emerald-300"}`}>{item.nativeState === "draft" ? "Draft" : "Published"}</span></div>
-              <div className="mt-1 text-[10px] text-slate-500">{item.tag} · {(item.distribution?.channels ?? ["footer"]).join(", ")} · {dateLabel(item.updatedAt)}</div>
-            </button></li>)}
+          <div className="border-b border-slate-800 px-3 py-3">
+            <div className="mb-2 text-xs font-bold text-slate-300">{text("Annonces", "Announcements")} ({items.length})</div>
+            <label className="block text-[10px] font-semibold text-slate-400">{text("Filtrer par cycle de vie", "Filter by lifecycle")}
+              <select data-testid="sa02-sanity-lifecycle-filter" className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-2 text-xs text-slate-100" value={lifecycleFilter} onChange={(event) => setLifecycleFilter(event.target.value as "all" | AnnouncementLifecycleStatus)}>
+                {LIFECYCLE_FILTERS.map((status) => <option key={status} value={status}>{status === "all" ? text("Toutes les annonces", "All announcements") : lifecycleLabel(status, language)}{status === "all" ? "" : ` (${lifecycleCounts[status]})`}</option>)}
+              </select>
+            </label>
+            <div className="mt-2 flex flex-wrap gap-1.5" data-testid="sa02-sanity-lifecycle-counts">
+              {(["draft", "pending", "scheduled", "active", "expired", "archived"] as AnnouncementLifecycleStatus[]).map((status) => <span key={status} className="rounded-md border border-slate-800 bg-slate-900 px-2 py-1 text-[9px] text-slate-400">{lifecycleLabel(status, language)}: {lifecycleCounts[status]}</span>)}
+            </div>
+          </div>
+          {loading ? <div className="flex items-center justify-center gap-2 p-8 text-xs text-slate-400"><Loader2 size={15} className="animate-spin"/>Chargement…</div> : items.length === 0 ? <div data-testid="sa02-sanity-empty" className="p-6 text-center text-xs text-slate-500">{text("Aucune annonce éditoriale.", "No editorial announcements.")}</div> : visibleItems.length === 0 ? <div data-testid="sa02-sanity-filter-empty" className="p-6 text-center text-xs text-slate-500">{text("Aucune annonce dans cette catégorie.", "No announcements in this category.")}</div> : <ul className="m-0 max-h-[650px] list-none divide-y divide-slate-800 overflow-y-auto p-0">
+            {visibleItems.map((item) => {
+              const lifecycle = getAnnouncementLifecycleStatus(item);
+              return <li key={item.id}><button type="button" data-testid={`sa02-sanity-item-${item.id}`} onClick={() => selectItem(item)} className={`w-full p-3 text-left hover:bg-slate-900 ${selected?.id === item.id ? "bg-slate-900" : ""}`}>
+                <div className="flex items-center justify-between gap-2"><strong className="truncate text-xs text-slate-100">{item.title}</strong><span data-testid={`sa02-sanity-status-${item.id}`} className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-bold ${lifecycle === "archived" || lifecycle === "expired" ? "bg-slate-700 text-slate-300" : lifecycle === "draft" || lifecycle === "pending" || lifecycle === "scheduled" ? "bg-amber-500/15 text-amber-300" : "bg-emerald-500/15 text-emerald-300"}`}>{lifecycleLabel(lifecycle, language)}</span></div>
+                <div className="mt-1 text-[10px] text-slate-500">{item.tag} · {(item.distribution?.channels ?? ["footer"]).join(", ")} · {dateLabel(item.updatedAt)}</div>
+              </button></li>;
+            })}
           </ul>}
         </div>
         {(creating || selected) ? <form onSubmit={save} data-testid="sa02-sanity-editor" className="space-y-4 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
@@ -277,7 +321,10 @@ export const Sa02SanityCmsSection: React.FC<Sa02SanityCmsSectionProps> = ({
 
           <label className="block text-[11px] font-semibold text-slate-400">{text("Date éditoriale de publication (facultative)", "Editorial publication date (optional)")}<input data-testid="sa02-sanity-published-at" type="date" className={inputClass} value={form.publishedAt} onChange={(e) => setForm((v) => ({...v,publishedAt:e.target.value}))} disabled={!canEditSelected || saving}/></label>
           {selected?.nativeState === "published" ? <p className="m-0 rounded-lg border border-amber-500/30 bg-amber-950/20 p-3 text-xs text-amber-200">{text("Cette annonce est publiée et en lecture seule. Dépubliez-la avant de modifier son contenu.", "This announcement is published and read-only. Unpublish it before editing.")}</p> : null}
-          <div className="flex flex-wrap justify-between gap-2 border-t border-slate-800 pt-3"><div className="flex flex-wrap gap-2">{selected ? <>{selected.nativeState === "draft" ? <button type="button" data-testid="sa02-sanity-publish" onClick={() => void runAction("publish")} disabled={!canManageContent || saving} className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-2 text-xs font-bold text-emerald-200 disabled:opacity-40"><Send size={13}/>{text("Publier", "Publish")}</button> : <button type="button" data-testid="sa02-sanity-unpublish" onClick={() => void runAction("unpublish")} disabled={!canManageContent || saving} className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-600/20 px-3 py-2 text-xs font-bold text-amber-200 disabled:opacity-40"><Undo2 size={13}/>{text("Dépublier", "Unpublish")}</button>}<button type="button" data-testid="sa02-sanity-delete" onClick={() => void runAction("delete")} disabled={!canManageContent || saving} className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-600/15 px-3 py-2 text-xs font-bold text-rose-200 disabled:opacity-40"><Trash2 size={13}/>{text("Supprimer", "Delete")}</button></> : null}</div><button type="submit" data-testid="sa02-sanity-save" disabled={!canEditSelected || saving} className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-600/20 px-4 py-2 text-xs font-bold text-sky-200 disabled:opacity-40"><Save size={13}/>{saving ? text("Enregistrement…", "Saving…") : text("Enregistrer le brouillon", "Save draft")}</button></div>
+          <div className="flex flex-wrap justify-between gap-2 border-t border-slate-800 pt-3"><div className="flex flex-wrap gap-2">{selected ? <>
+            {selected.nativeState === "draft" ? <button type="button" data-testid="sa02-sanity-publish" onClick={() => void runAction("publish")} disabled={!canManageContent || saving} className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-600/20 px-3 py-2 text-xs font-bold text-emerald-200 disabled:opacity-40"><Send size={13}/>{text("Publier", "Publish")}</button> : selected.archivedAt ? <button type="button" data-testid="sa02-sanity-restore" onClick={() => void runAction("restore")} disabled={!canManageContent || saving} className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-600/20 px-3 py-2 text-xs font-bold text-sky-200 disabled:opacity-40"><Undo2 size={13}/>{text("Restaurer", "Restore")}</button> : <><button type="button" data-testid="sa02-sanity-unpublish" onClick={() => void runAction("unpublish")} disabled={!canManageContent || saving} className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-600/20 px-3 py-2 text-xs font-bold text-amber-200 disabled:opacity-40"><Undo2 size={13}/>{text("Dépublier", "Unpublish")}</button><button type="button" data-testid="sa02-sanity-archive" onClick={() => void runAction("archive")} disabled={!canManageContent || saving} className="inline-flex items-center gap-1 rounded-lg border border-slate-500/40 bg-slate-700/40 px-3 py-2 text-xs font-bold text-slate-200 disabled:opacity-40">{text("Archiver", "Archive")}</button></>}
+            <button type="button" data-testid="sa02-sanity-delete" onClick={() => void runAction("delete")} disabled={!canManageContent || saving} className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-600/15 px-3 py-2 text-xs font-bold text-rose-200 disabled:opacity-40"><Trash2 size={13}/>{text("Supprimer", "Delete")}</button>
+          </> : null}</div><button type="submit" data-testid="sa02-sanity-save" disabled={!canEditSelected || saving} className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/50 bg-sky-600/20 px-4 py-2 text-xs font-bold text-sky-200 disabled:opacity-40"><Save size={13}/>{saving ? text("Enregistrement…", "Saving…") : text("Enregistrer le brouillon", "Save draft")}</button></div>
         </form> : <div className="flex min-h-64 items-center justify-center rounded-xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">{text("Sélectionnez une annonce ou créez un nouveau brouillon.", "Select an announcement or create a new draft.")}</div>}
       </div>
     </section>
