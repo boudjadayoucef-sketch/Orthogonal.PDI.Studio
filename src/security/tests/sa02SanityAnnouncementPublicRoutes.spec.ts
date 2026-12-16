@@ -43,8 +43,13 @@ function createApp(listPublishedAnnouncements = vi.fn(async () => [published])) 
   return { app, listPublishedAnnouncements };
 }
 
-afterEach(() => {
-  for (const server of servers.splice(0)) server.close(() => undefined);
+afterEach(async () => {
+  for (const server of servers.splice(0)) {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+    });
+  }
 });
 
 describe("S02-C4 — API publique des annonces Sanity", () => {
@@ -111,6 +116,7 @@ describe("S02-C4 — API publique des annonces Sanity", () => {
     const response = await fetch(`http://127.0.0.1:${address.port}/api/public/announcements`, {
       method: "POST",
     });
+    await response.text();
     expect(response.status).toBe(404);
     expect(listPublishedAnnouncements).not.toHaveBeenCalled();
   });
