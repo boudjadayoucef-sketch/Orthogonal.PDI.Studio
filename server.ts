@@ -110,6 +110,9 @@ import {
   SA04_FEEDBACK_MAX_TITLE_LENGTH,
 } from "./src/pdi/superadmin/sa04FeedbackFoundation.js";
 import { PDI_DEFAULT_COUNTRIES } from "./src/pdi/data/pdiGeoData.js";
+import { createSanityGateway, type SanityGateway } from "./src/server/sanityClient.js";
+import { createSanityAnnouncementService, type SanityAnnouncementService } from "./src/server/sanityAnnouncementService.js";
+import { createSanityAnnouncementAdminRouter } from "./src/server/sanityAnnouncementAdminRoutes.js";
 
 export interface PdiServerDependencies {
   requireAuthMiddleware?: express.RequestHandler;
@@ -120,6 +123,8 @@ export interface PdiServerDependencies {
   supabaseAdminSa04Service?: SupabaseSuperAdminSa04Service;
   supabaseAdminFeedbackService?: SupabaseSuperAdminFeedbackService;
   supabaseAdminClarityService?: SupabaseSuperAdminClarityService;
+  sanityGateway?: SanityGateway;
+  sanityAnnouncementService?: SanityAnnouncementService;
   pendingOrderRepository?: PendingOrderRepository;
   webhookIdempotencyRepository?: WebhookIdempotencyRepository;
   webhookAdminAuth?: WebhookAdminAuth;
@@ -399,6 +404,30 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   const supabaseAuthMiddleware = createRequireSupabaseAuth(runtimeEnv, {
     gateway: deps.supabaseAuthGateway,
   });
+
+  // SA-02 — CMS Sanity : passerelle lazy, mutations protégées Supabase + audit fail-closed.
+  let cachedSanityGateway: SanityGateway | null = deps.sanityGateway ?? null;
+  const getSanityGateway = (): SanityGateway => {
+    if (!cachedSanityGateway) {
+      cachedSanityGateway = createSanityGateway({ env: runtimeEnv });
+    }
+    return cachedSanityGateway;
+  };
+  const sanityAnnouncementService =
+    deps.sanityAnnouncementService ?? createSanityAnnouncementService(getSanityGateway());
+  app.use(
+    "/api/admin/sanity/announcements",
+    sandboxGuard,
+    createSanityAnnouncementAdminRouter({
+      service: sanityAnnouncementService,
+      getAdminClient: getSupabaseAdminClient,
+      authMiddleware: supabaseAuthMiddleware,
+      superAdminMiddleware: requireSupabaseSuperAdmin,
+      capabilityMiddleware: requireSupabaseAdminCapability(
+        "admin.content_communications.manage"
+      ),
+    })
+  );
 
   // LOT P0-02 : Middleware dédié EXCLUSIVEMENT à `POST /api/licenses/activate`
   // Autorise un compte `pending_activation` UNIQUEMENT si son email est confirmé (`email_confirmed_at IS NOT NULL`).
