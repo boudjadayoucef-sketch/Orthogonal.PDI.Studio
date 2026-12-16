@@ -19,7 +19,7 @@ interface VercelConfig {
 }
 
 describe("LP-05 — Configuration Vercel indépendante & documentation de staging", () => {
-  it("1. définit apps/marketing-site/vercel.json autonome pour un projet Vite statique sans route /api", () => {
+  it("1. définit apps/marketing-site/vercel.json autonome avec uniquement le proxy public des annonces", () => {
     const marketingVercelPath = path.join(MODULE_ROOT, "vercel.json");
     expect(fs.existsSync(marketingVercelPath)).toBe(true);
 
