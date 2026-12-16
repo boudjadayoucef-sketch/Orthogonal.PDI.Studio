@@ -966,14 +966,11 @@ export default function PdiUnifiedApp() {
       if (hash.includes("landing") || search.includes("landing") || search.includes("commercial")) {
         return "landing";
       }
-      if (hash.includes("auth") || hash.includes("login") || search.includes("auth") || search.includes("login")) {
-        return "auth";
-      }
       if (hash.includes("app") || search.includes("app") || window.sessionStorage.getItem(resolveScopedStorageKey(PDI_STAGE_KEY)) === "app") {
         return "app";
       }
     } catch {}
-    return "landing";
+    return "auth";
   });
   const stageRef = React.useRef<"landing" | "auth" | "app">(stage);
   useEffect(() => {
@@ -1700,8 +1697,11 @@ export default function PdiUnifiedApp() {
               if (passwordRecoveryActive) {
                 handleExitPasswordRecovery();
               }
-              setStage("landing");
-              try { window.location.hash = "landing"; } catch {}
+              try {
+                window.location.href = "https://orthogonal-pdi-marketing.vercel.app/";
+              } catch {
+                window.open("https://orthogonal-pdi-marketing.vercel.app/", "_blank");
+              }
             }}
             onSuccess={handleAuthSuccess}
           />
@@ -1743,8 +1743,11 @@ export default function PdiUnifiedApp() {
               if (passwordRecoveryActive) {
                 handleExitPasswordRecovery();
               }
-              setStage("landing");
-              try { window.location.hash = "landing"; } catch {}
+              try {
+                window.location.href = "https://orthogonal-pdi-marketing.vercel.app/";
+              } catch {
+                window.open("https://orthogonal-pdi-marketing.vercel.app/", "_blank");
+              }
             }}
             onSuccess={handleAuthSuccess}
           />
