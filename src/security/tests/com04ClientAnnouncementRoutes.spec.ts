@@ -105,7 +105,7 @@ describe("COM-04 — notifications SaaS sécurisées", () => {
 
   it("refuse un identifiant invalide et ne crée pas de reçu pour une annonce non éligible", async () => {
     const { app, db } = createApp();
-    const invalid = await request(app, "/../invalid/read", { method: "POST" });
+    const invalid = await request(app, "/bad%2Fid/read", { method: "POST" });
     expect(invalid.response.status).toBe(400);
     const missing = await request(app, "/not-a-notification/read", { method: "POST" });
     expect(missing.response.status).toBe(404);
