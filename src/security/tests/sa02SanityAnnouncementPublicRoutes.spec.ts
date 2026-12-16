@@ -43,12 +43,10 @@ function createApp(listPublishedAnnouncements = vi.fn(async () => [published])) 
   return { app, listPublishedAnnouncements };
 }
 
-afterEach(async () => {
+afterEach(() => {
   for (const server of servers.splice(0)) {
     server.closeAllConnections();
-    await new Promise<void>((resolve, reject) => {
-      server.close((error) => error ? reject(error) : resolve());
-    });
+    server.close(() => undefined);
   }
 });
 
