@@ -75,6 +75,8 @@ function createService(): SanityAnnouncementService {
       transactionId: "tx-delete",
       documentIds: [announcement.id],
     })),
+    archiveAnnouncement: vi.fn(async () => ({ ...announcement, status: "published" as const, nativeState: "published" as const, archivedAt: "2026-12-16T12:00:00.000Z" })),
+    restoreAnnouncement: vi.fn(async () => ({ ...announcement, status: "published" as const, nativeState: "published" as const, archivedAt: undefined })),
   };
 }
 
@@ -328,6 +330,40 @@ describe("S02-C2 — routes HTTP d’administration des annonces Sanity", () => 
       "announcement-1",
       "rev-published"
     );
+  });
+
+  it("archive et restaure avec révision attendue et audit fail-closed", async () => {
+    const { app, service } = createApp();
+    const archived = await request(app, "/api/admin/sanity/announcements/announcement-1/archive", {
+      method: "POST",
+      body: JSON.stringify({ ifPublishedRevisionId: "rev-published" }),
+    });
+    expect(archived.response.status).toBe(200);
+    expect(service.archiveAnnouncement).toHaveBeenCalledWith("announcement-1", "rev-published");
+    expect(auditMock).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ action: "sanity_announcement_archive_requested", resourceId: "announcement-1" })
+    );
+
+    const restored = await request(app, "/api/admin/sanity/announcements/announcement-1/restore", {
+      method: "POST",
+      body: JSON.stringify({ ifPublishedRevisionId: "rev-restored" }),
+    });
+    expect(restored.response.status).toBe(200);
+    expect(service.restoreAnnouncement).toHaveBeenCalledWith("announcement-1", "rev-restored");
+  });
+
+  it("bloque l'archivage si l'audit préalable échoue", async () => {
+    const { app, service } = createApp();
+    auditMock.mockRejectedValueOnce(
+      new SupabaseAdminAuditError("admin/audit-write-failed", 503, "Audit write failed.")
+    );
+    const result = await request(app, "/api/admin/sanity/announcements/announcement-1/archive", {
+      method: "POST",
+      body: JSON.stringify({ ifPublishedRevisionId: "rev-published" }),
+    });
+    expect(result.response.status).toBe(503);
+    expect(service.archiveAnnouncement).not.toHaveBeenCalled();
   });
 
   it("exige la confirmation littérale avant suppression", async () => {
