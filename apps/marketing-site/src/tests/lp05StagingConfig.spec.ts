@@ -88,8 +88,10 @@ describe("LP-05 — Configuration Vercel indépendante & documentation de stagin
 
     const envExample = fs.readFileSync(path.join(MODULE_ROOT, ".env.example"), "utf8");
     expect(envExample).toContain("VITE_MARKETING_PUBLIC_URL=\n");
-    expect(envExample).toContain("VITE_SAAS_APP_URL=https://app-staging.orthogonalpdi.invalid");
-    expect(envExample).toContain("VITE_SAAS_HANDOFF_ENABLED=false");
+    expect(envExample).toContain(
+      "VITE_SAAS_APP_URL=https://orthogonal-pdi-studio.vercel.app"
+    );
+    expect(envExample).toContain("VITE_SAAS_HANDOFF_ENABLED=true");
     expect(envExample).toContain("VITE_PUBLIC_API_BASE_URL=\n");
     expect(envExample).toContain("VITE_PUBLIC_ANNOUNCEMENTS_ENABLED=false");
     expect(envExample).toContain("VITE_CLARITY_CONSENT_ENABLED=false");

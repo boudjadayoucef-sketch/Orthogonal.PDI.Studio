@@ -1,4 +1,6 @@
 export {
+  DEFAULT_SAAS_HANDOFF_ENABLED,
+  DEFAULT_VERIFIED_SAAS_APP_URL,
   PLACEHOLDER_HOST_PATTERNS,
   buildSaasDestinationUrl,
   isAllowedPostAuthReturnUrl,

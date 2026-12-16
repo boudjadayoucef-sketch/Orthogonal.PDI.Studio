@@ -1,11 +1,15 @@
 import React, { useEffect } from "react";
-import { resolveMarketingNavigationContract } from "../contracts/navigationContract";
+import {
+  resolveMarketingNavigationContract,
+  type MarketingNavigationEnvInput,
+} from "../contracts/navigationContract";
 import { NOTICE_MODAL_COPY, pickText } from "../i18n/translations";
 import type { Language, NoticeTopic, SectionId } from "../i18n/types";
 
 export interface CommercialNoticeModalProps {
   topic: NoticeTopic | null;
   language: Language;
+  navigationEnv?: MarketingNavigationEnvInput;
   onClose: () => void;
   onNavigateSection: (sectionId: SectionId) => void;
 }
@@ -13,6 +17,7 @@ export interface CommercialNoticeModalProps {
 export function CommercialNoticeModal({
   topic,
   language,
+  navigationEnv,
   onClose,
   onNavigateSection,
 }: CommercialNoticeModalProps): React.ReactElement | null {
@@ -39,7 +44,7 @@ export function CommercialNoticeModal({
 
   const content = NOTICE_MODAL_COPY[topic];
   const closeText = language === "fr" ? "Fermer" : "Close";
-  const navContract = resolveMarketingNavigationContract();
+  const navContract = resolveMarketingNavigationContract(navigationEnv);
 
   return (
     <div

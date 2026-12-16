@@ -1,9 +1,14 @@
 import React from "react";
-import { FOOTER_COPY, SITE_META, pickText } from "../i18n/translations";
+import {
+  resolveMarketingNavigationContract,
+  type MarketingNavigationEnvInput,
+} from "../contracts/navigationContract";
+import { FOOTER_COPY, pickText } from "../i18n/translations";
 import type { Language, NoticeTopic, SectionId } from "../i18n/types";
 
 export interface FooterSectionProps {
   language: Language;
+  navigationEnv?: MarketingNavigationEnvInput;
   onNavigateSection: (sectionId: SectionId) => void;
   onOpenNotice: (topic: NoticeTopic) => void;
 }
@@ -40,49 +45,15 @@ function BrandMarkSvg(): React.ReactElement {
   );
 }
 
-function ShieldCheckIcon(): React.ReactElement {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-      <polyline points="9 12 11 14 15 10" />
-    </svg>
-  );
-}
-
-function LockIcon(): React.ReactElement {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-    </svg>
-  );
-}
-
 export function FooterSection({
   language,
+  navigationEnv,
   onNavigateSection,
   onOpenNotice,
 }: FooterSectionProps): React.ReactElement {
+  const navContract = resolveMarketingNavigationContract(navigationEnv);
+  const saasAuth = navContract.destinations.saasSignIn;
+
   const handleAnchor = (
     event: React.MouseEvent<HTMLAnchorElement>,
     target: SectionId
@@ -95,7 +66,7 @@ export function FooterSection({
     <footer className="oe-site-footer">
       <div className="oe-container">
         <div className="oe-footer-grid">
-          {/* Col 1 */}
+          {/* Column 1 — PD&I Studio */}
           <div className="oe-footer-brand">
             <div className="oe-footer-brand-head">
               <BrandMarkSvg />
@@ -108,20 +79,39 @@ export function FooterSection({
                 </div>
               </div>
             </div>
+
             <p className="oe-footer-brand-desc">
               {pickText(FOOTER_COPY.brandDescription, language)}
             </p>
-            <p className="oe-footer-copyright">
-              {pickText(FOOTER_COPY.copyright, language)}
-            </p>
+
+            <div className="oe-footer-studio-cta-wrap">
+              {saasAuth.href ? (
+                <a
+                  href={saasAuth.href}
+                  className="oe-footer-open-studio-btn"
+                  data-testid="footer-open-studio-link"
+                >
+                  {FOOTER_COPY.openStudioLabel}
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  className="oe-footer-open-studio-btn oe-btn-disabled"
+                  data-testid="footer-open-studio-fallback"
+                  onClick={() => onOpenNotice("saas-unconfigured")}
+                >
+                  {FOOTER_COPY.openStudioLabel}
+                </button>
+              )}
+            </div>
           </div>
 
-          {/* Col 2 */}
+          {/* Column 2 — Product */}
           <div className="oe-footer-col">
-            <h4>{pickText(FOOTER_COPY.colPagesHeading, language)}</h4>
+            <h4>{pickText(FOOTER_COPY.colProductHeading, language)}</h4>
             <ul>
-              {FOOTER_COPY.colPagesLinks.map((item) => (
-                <li key={item.label.en}>
+              {FOOTER_COPY.colProductLinks.map((item) => (
+                <li key={item.target}>
                   <a
                     href={`#${item.target}`}
                     onClick={(e) => handleAnchor(e, item.target)}
@@ -133,19 +123,10 @@ export function FooterSection({
             </ul>
           </div>
 
-          {/* Col 3 */}
+          {/* Column 3 — Contact & Legal */}
           <div className="oe-footer-col">
-            <h4>{pickText(FOOTER_COPY.colLegalHeading, language)}</h4>
+            <h4>{pickText(FOOTER_COPY.colContactLegalHeading, language)}</h4>
             <ul>
-              <li>
-                <button
-                  type="button"
-                  className="oe-footer-link-btn oe-footer-link-highlight"
-                  onClick={() => onOpenNotice("legal")}
-                >
-                  {pickText(FOOTER_COPY.legalActionLabel, language)}
-                </button>
-              </li>
               <li>
                 <a
                   href="#compliance"
@@ -154,97 +135,20 @@ export function FooterSection({
                   {pickText(FOOTER_COPY.standardsAnchorLabel, language)}
                 </a>
               </li>
-              <li>
-                <button
-                  type="button"
-                  className="oe-footer-link-btn"
-                  onClick={() => onOpenNotice("payment")}
-                >
-                  {pickText(FOOTER_COPY.paymentActionLabel, language)}
-                </button>
-              </li>
-              <li>
-                <button
-                  type="button"
-                  className="oe-footer-link-btn"
-                  onClick={() => onOpenNotice("gdpr")}
-                >
-                  {pickText(FOOTER_COPY.gdprActionLabel, language)}
-                </button>
-              </li>
             </ul>
-          </div>
-
-          {/* Col 4 */}
-          <div className="oe-footer-col">
-            <h4>{pickText(FOOTER_COPY.colAccountHeading, language)}</h4>
-            <ul>
-              <li>
-                <button
-                  type="button"
-                  className="oe-footer-link-btn oe-footer-link-strong"
-                  onClick={() => onOpenNotice("signup")}
-                >
-                  {pickText(FOOTER_COPY.signupActionLabel, language)}
-                </button>
-              </li>
-              <li>
-                <button
-                  type="button"
-                  className="oe-footer-link-btn"
-                  onClick={() => onOpenNotice("signin")}
-                >
-                  {pickText(FOOTER_COPY.signinActionLabel, language)}
-                </button>
-              </li>
-              <li>
-                <button
-                  type="button"
-                  className="oe-footer-link-btn"
-                  onClick={() => onOpenNotice("reset-password")}
-                >
-                  {pickText(FOOTER_COPY.resetPasswordActionLabel, language)}
-                </button>
-              </li>
-            </ul>
-
-            <div className="oe-footer-gdpr-wrap">
-              <span className="oe-footer-gdpr-badge">
-                <ShieldCheckIcon />
-                <span>{pickText(FOOTER_COPY.gdprBadge, language)}</span>
-              </span>
-            </div>
+            <p className="oe-footer-legal-note">
+              {pickText(FOOTER_COPY.legalScopeNotice, language)}
+            </p>
           </div>
         </div>
 
         <div className="oe-footer-bottom">
-          <div className="oe-footer-trust-list">
-            <span className="oe-trust-item oe-trust-green">
-              <ShieldCheckIcon />
-              <span>{pickText(FOOTER_COPY.bottomCompliance, language)}</span>
-            </span>
-            <span className="oe-trust-sep" aria-hidden="true">
-              •
-            </span>
-            <span className="oe-trust-item oe-trust-blue">
-              <LockIcon />
-              <span>{pickText(FOOTER_COPY.bottomEncryption, language)}</span>
-            </span>
-            <span className="oe-trust-sep" aria-hidden="true">
-              •
-            </span>
-            <span className="oe-trust-item oe-trust-amber">
-              {pickText(FOOTER_COPY.bottomStandards, language)}
-            </span>
-          </div>
-
-          <div className="oe-footer-version">
-            {SITE_META.footerEngineVersion}{" "}
-            <span className="oe-trust-sep" aria-hidden="true">
-              •
-            </span>{" "}
-            {FOOTER_COPY.bottomInfra}
-          </div>
+          <p className="oe-footer-copyright">
+            {pickText(FOOTER_COPY.copyright, language)}
+          </p>
+          <p className="oe-footer-scope-note">
+            {pickText(FOOTER_COPY.bottomScopeNote, language)}
+          </p>
         </div>
       </div>
     </footer>

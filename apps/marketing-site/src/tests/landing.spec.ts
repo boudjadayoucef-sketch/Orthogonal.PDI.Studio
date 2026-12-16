@@ -256,15 +256,21 @@ describe("LP-03 — Portail Landing React Orthogonal PD&I Studio", () => {
     }
   });
 
-  it("12. évite tout lien mort href=\"#\" ou route fictive (/demo, /contact, /legal, /privacy)", () => {
+  it("12. évite tout lien mort href=\"#\", route fictive ou domaine .invalid et gère le fallback fail-closed", () => {
     const html = renderToStaticMarkup(React.createElement(App));
     expect(html).not.toMatch(/href="#"/);
     expect(html).not.toMatch(/href="\/(?:demo|contact|legal|privacy|signup|login)"/i);
+    expect(html).not.toContain(".invalid");
+    expect(html).toContain('href="https://orthogonal-pdi-studio.vercel.app/#auth"');
 
     const noticeHtml = renderToStaticMarkup(
-      React.createElement(App, { initialNoticeTopic: "pro" })
+      React.createElement(App, {
+        initialNoticeTopic: "pro",
+        navigationEnv: { VITE_SAAS_HANDOFF_ENABLED: "false" },
+      })
     );
     expect(noticeHtml).toContain('id="commercialNoticeModal"');
     expect(noticeHtml).toContain("Pro Plan (€49–79 / user / mo)");
+    expect(noticeHtml).toContain('data-integration-status="placeholder_unwired"');
   });
 });

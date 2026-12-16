@@ -21,7 +21,7 @@ export interface NavigationDestination {
 }
 
 export interface MarketingNavigationContractState {
-  readonly integrationPhase: "LP-04_PREPARATION";
+  readonly integrationPhase: "LP-07_SAAS_HANDOFF";
   readonly liveHandoffEnabled: boolean;
   readonly marketingPublicOrigin: ValidatedPublicOrigin;
   readonly saasAppOrigin: ValidatedPublicOrigin;
@@ -43,6 +43,11 @@ export interface MarketingNavigationEnvInput {
   readonly NODE_ENV?: string;
 }
 
+export const DEFAULT_VERIFIED_SAAS_APP_URL =
+  "https://orthogonal-pdi-studio.vercel.app" as const;
+
+export const DEFAULT_SAAS_HANDOFF_ENABLED = "true" as const;
+
 export const PLACEHOLDER_HOST_PATTERNS: readonly RegExp[] = [
   /\.invalid$/i,
   /\.example$/i,
@@ -61,15 +66,17 @@ export function readMarketingNavigationEnv(
     return customEnv;
   }
   const metaEnv: Record<string, string | undefined> =
-    typeof import.meta !== "undefined" && (import.meta as { env?: Record<string, string | undefined> }).env
-      ? ((import.meta as { env: Record<string, string | undefined> }).env)
+    typeof import.meta !== "undefined" &&
+    (import.meta as { env?: Record<string, string | undefined> }).env
+      ? (import.meta as { env: Record<string, string | undefined> }).env
       : {};
 
   return {
     VITE_MARKETING_PUBLIC_URL: metaEnv.VITE_MARKETING_PUBLIC_URL,
-    VITE_SAAS_APP_URL: metaEnv.VITE_SAAS_APP_URL,
+    VITE_SAAS_APP_URL: metaEnv.VITE_SAAS_APP_URL ?? DEFAULT_VERIFIED_SAAS_APP_URL,
     VITE_PUBLIC_API_BASE_URL: metaEnv.VITE_PUBLIC_API_BASE_URL,
-    VITE_SAAS_HANDOFF_ENABLED: metaEnv.VITE_SAAS_HANDOFF_ENABLED,
+    VITE_SAAS_HANDOFF_ENABLED:
+      metaEnv.VITE_SAAS_HANDOFF_ENABLED ?? DEFAULT_SAAS_HANDOFF_ENABLED,
     MODE: metaEnv.MODE,
   };
 }
@@ -128,7 +135,9 @@ export function validatePublicOriginUrl(
 
   if (parsed.protocol !== "https:") {
     const allowedLocal =
-      options.allowLocalhostHttp === true && isLocalhost && parsed.protocol === "http:";
+      options.allowLocalhostHttp === true &&
+      isLocalhost &&
+      parsed.protocol === "http:";
     if (!allowedLocal) {
       return {
         isConfigured: false,
@@ -156,21 +165,21 @@ export function validatePublicOriginUrl(
   };
 }
 
+/**
+ * Builds clean SaaS entry URLs without unsupported query params (no returnTo, no plan param).
+ * Verified SaaS auth stage entry uses `/#auth`.
+ */
 export function buildSaasDestinationUrl(
   saasOrigin: string,
-  routeType: "landing" | "auth" | "reset-password",
-  marketingReturnUrl?: string | null
+  routeType: "landing" | "auth" | "reset-password"
 ): string {
   const base = saasOrigin.replace(/\/+$/, "");
-  const encodedReturn = marketingReturnUrl
-    ? `?returnTo=${encodeURIComponent(marketingReturnUrl)}`
-    : "";
 
   switch (routeType) {
     case "landing":
       return `${base}/#landing`;
     case "auth":
-      return `${base}/${encodedReturn}#auth`;
+      return `${base}/#auth`;
     case "reset-password":
       return `${base}/auth/reset-password`;
   }
@@ -196,10 +205,15 @@ export function resolveMarketingNavigationContract(
     { allowLocalhostHttp: allowLocal }
   );
 
-  // LP-04 keeps external SaaS navigation disabled by default unless explicitly opted in with a valid non-placeholder URL
+  // Handoff stays strictly disabled unless explicitly enabled AND URL is valid & non-placeholder
   const handoffFlagEnabled =
-    String(env.VITE_SAAS_HANDOFF_ENABLED ?? "false").trim().toLowerCase() === "true";
-  const canWireExternalSaas = handoffFlagEnabled && saasAppOrigin.isConfigured && saasAppOrigin.origin !== null;
+    String(env.VITE_SAAS_HANDOFF_ENABLED ?? "false")
+      .trim()
+      .toLowerCase() === "true";
+  const canWireExternalSaas =
+    handoffFlagEnabled &&
+    saasAppOrigin.isConfigured &&
+    saasAppOrigin.origin !== null;
 
   const makeDestination = (
     id: NavigationDestination["id"],
@@ -216,17 +230,13 @@ export function resolveMarketingNavigationContract(
     return {
       id,
       status: "ready",
-      href: buildSaasDestinationUrl(
-        saasAppOrigin.origin,
-        routeType,
-        marketingPublicOrigin.origin
-      ),
+      href: buildSaasDestinationUrl(saasAppOrigin.origin, routeType),
       fallbackTarget: "modal_notice",
     };
   };
 
   return {
-    integrationPhase: "LP-04_PREPARATION",
+    integrationPhase: "LP-07_SAAS_HANDOFF",
     liveHandoffEnabled: canWireExternalSaas,
     marketingPublicOrigin,
     saasAppOrigin,

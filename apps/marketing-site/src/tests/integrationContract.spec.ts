@@ -92,8 +92,10 @@ describe("LP-04 — Contrats d'intégration, isolation et préparation du stagin
       "utf8"
     );
     expect(envExample).toContain("VITE_MARKETING_PUBLIC_URL=");
-    expect(envExample).toContain("VITE_SAAS_APP_URL=");
-    expect(envExample).toContain("VITE_SAAS_HANDOFF_ENABLED=false");
+    expect(envExample).toContain(
+      "VITE_SAAS_APP_URL=https://orthogonal-pdi-studio.vercel.app"
+    );
+    expect(envExample).toContain("VITE_SAAS_HANDOFF_ENABLED=true");
     expect(envExample).toContain("VITE_PUBLIC_API_BASE_URL=");
     expect(envExample).toContain("VITE_PUBLIC_ANNOUNCEMENTS_ENABLED=false");
     expect(envExample).toContain("VITE_CLARITY_CONSENT_ENABLED=false");
@@ -101,19 +103,28 @@ describe("LP-04 — Contrats d'intégration, isolation et préparation du stagin
     expect(envExample).not.toMatch(/TOKEN|SECRET|SERVICE_ROLE|PASSWORD/i);
   });
 
-  it("2. gère de manière sûre les placeholders, URLs invalides et destinations SaaS non raccordées", () => {
-    // En LP-04 par défaut, les placeholders et handoff=false maintiennent les destinations non raccordées
-    const defaultContract = resolveMarketingNavigationContract({
+  it("2. gère de manière sûre les placeholders, URLs invalides et le handoff SaaS vérifié LP-07", () => {
+    // Par défaut sans override, la destination vérifiée LP-07 pointe vers /#auth
+    const verifiedDefault = resolveMarketingNavigationContract();
+    expect(verifiedDefault.integrationPhase).toBe("LP-07_SAAS_HANDOFF");
+    expect(verifiedDefault.liveHandoffEnabled).toBe(true);
+    expect(verifiedDefault.destinations.saasSignIn.status).toBe("ready");
+    expect(verifiedDefault.destinations.saasSignIn.href).toBe(
+      "https://orthogonal-pdi-studio.vercel.app/#auth"
+    );
+
+    // Un environnement explicitement désactivé ou placeholder reste fail-closed (href: null)
+    const disabledContract = resolveMarketingNavigationContract({
       VITE_SAAS_APP_URL: "https://app-staging.orthogonalpdi.invalid",
       VITE_SAAS_HANDOFF_ENABLED: "false",
     });
-    expect(defaultContract.integrationPhase).toBe("LP-04_PREPARATION");
-    expect(defaultContract.liveHandoffEnabled).toBe(false);
-    expect(defaultContract.saasAppOrigin.isPlaceholder).toBe(true);
-    expect(defaultContract.destinations.saasSignIn.status).toBe("placeholder_unwired");
-    expect(defaultContract.destinations.saasSignIn.href).toBeNull();
-    expect(defaultContract.destinations.saasSignUp.href).toBeNull();
-    expect(defaultContract.destinations.saasResetPassword.href).toBeNull();
+    expect(disabledContract.integrationPhase).toBe("LP-07_SAAS_HANDOFF");
+    expect(disabledContract.liveHandoffEnabled).toBe(false);
+    expect(disabledContract.saasAppOrigin.isPlaceholder).toBe(true);
+    expect(disabledContract.destinations.saasSignIn.status).toBe("placeholder_unwired");
+    expect(disabledContract.destinations.saasSignIn.href).toBeNull();
+    expect(disabledContract.destinations.saasSignUp.href).toBeNull();
+    expect(disabledContract.destinations.saasResetPassword.href).toBeNull();
 
     // Validation stricte des origines (rejet HTTP non local, javascript:, credentials, malformed)
     expect(validatePublicOriginUrl("javascript:alert(1)").isConfigured).toBe(false);
@@ -123,7 +134,7 @@ describe("LP-04 — Contrats d'intégration, isolation et préparation du stagin
     expect(validatePublicOriginUrl("http://localhost:3000", { allowLocalhostHttp: true }).isConfigured).toBe(true);
     expect(validatePublicOriginUrl("http://localhost:3000", { allowLocalhostHttp: false }).isConfigured).toBe(false);
 
-    // Résolution prête uniquement quand handoff explicitement activé avec domaine validé non placeholder
+    // Résolution prête quand handoff activé avec domaine validé non placeholder (sans returnTo ni ?plan=)
     const readyContract = resolveMarketingNavigationContract({
       VITE_MARKETING_PUBLIC_URL: "https://staging-vitrine.client-domain.com",
       VITE_SAAS_APP_URL: "https://staging-app.client-domain.com",
@@ -132,7 +143,7 @@ describe("LP-04 — Contrats d'intégration, isolation et préparation du stagin
     expect(readyContract.liveHandoffEnabled).toBe(true);
     expect(readyContract.destinations.saasSignIn.status).toBe("ready");
     expect(readyContract.destinations.saasSignIn.href).toBe(
-      "https://staging-app.client-domain.com/?returnTo=https%3A%2F%2Fstaging-vitrine.client-domain.com#auth"
+      "https://staging-app.client-domain.com/#auth"
     );
     expect(readyContract.destinations.saasResetPassword.href).toBe(
       "https://staging-app.client-domain.com/auth/reset-password"
@@ -154,11 +165,14 @@ describe("LP-04 — Contrats d'intégration, isolation et préparation du stagin
       ])
     ).toBe(false);
 
-    // Vérifie que la modale d'avis dans App expose l'état non raccordé proprement
+    // Vérifie que la modale d'avis dans App expose l'état non raccordé proprement quand désactivé
     const modalHtml = renderToStaticMarkup(
-      React.createElement(App, { initialNoticeTopic: "signin" })
+      React.createElement(App, {
+        initialNoticeTopic: "saas-unconfigured",
+        navigationEnv: { VITE_SAAS_HANDOFF_ENABLED: "false" },
+      })
     );
-    expect(modalHtml).toContain('data-integration-phase="LP-04_PREPARATION"');
+    expect(modalHtml).toContain('data-integration-phase="LP-07_SAAS_HANDOFF"');
     expect(modalHtml).toContain('data-integration-status="placeholder_unwired"');
     expect(modalHtml).not.toMatch(/href="#"/);
   });

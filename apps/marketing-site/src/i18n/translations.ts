@@ -16,11 +16,10 @@ export const DEFAULT_LANGUAGE: Language = "en";
 export const SITE_META = {
   brandName: "OrthogonAI Engineering",
   productName: "Orthogonal PD&I Studio",
-  productTag: "v4.8 Cloud CAD",
-  cadWindowUrl: "app.orthogonalpdi.com / workspace / ISO-LINE-042",
+  productTag: "Cloud Piping CAD",
+  cadWindowUrl: "Orthogonal PD&I Workspace — ISO-LINE-042",
   boqExtractTitle: "LIVE MTO / BOQ EXTRACT — LINE GDE-03 [35]",
   boqStandardBadge: "ASME B31.3",
-  footerEngineVersion: "PD&I Engine v48.0",
 } as const;
 
 export const TOP_NAV_ITEMS: readonly NavItem[] = [
@@ -71,7 +70,7 @@ export const RAIL_SECTIONS: readonly { target: SectionId; label: LocalizedText }
 export const HEADER_COPY = {
   languageSwitchAria: { en: "Language switch", fr: "Sélecteur de langue" },
   topNavAria: { en: "Primary navigation", fr: "Navigation principale" },
-  requestDemo: { en: "Request Demo", fr: "Demander une Démo" },
+  requestDemo: { en: "Plans & Pricing", fr: "Offres & Tarifs" },
   sectionsPrefix: { en: "Sections :", fr: "Sections :" },
   mobileMenuToggle: { en: "Menu", fr: "Menu" },
   railTitle: { en: "Orthogonal P&DI Studio", fr: "Orthogonal P&DI Studio" },
@@ -547,8 +546,8 @@ export const PRICING_COPY = {
     fr: "Démarrez directement sur votre navigateur avec des abonnements mensuels ou annuels prévisibles.",
   },
   commercialNotice: {
-    en: "Reference pricing preview — subject to final commercial validation prior to public launch.",
-    fr: "Grille tarifaire de référence — validation commerciale requise avant publication publique.",
+    en: "All plans open the SaaS authentication portal without automatic billing or checkout on this site.",
+    fr: "Toutes les offres redirigent vers le portail d'authentification SaaS, sans paiement ni souscription automatique sur cette vitrine.",
   },
 } as const;
 
@@ -594,7 +593,7 @@ export const PRICING_TIERS: readonly PricingTier[] = [
         fr: "Validation ASME B31.3 / B31.8 / B31.12",
       },
     ],
-    ctaLabel: { en: "Request Pro Access", fr: "Demander l'accès Pro" },
+    ctaLabel: { en: "Choose Plan", fr: "Choisir l'offre" },
   },
   {
     id: "team",
@@ -615,7 +614,7 @@ export const PRICING_TIERS: readonly PricingTier[] = [
         fr: "Chiffrage intégré des appels d'offres",
       },
     ],
-    ctaLabel: { en: "Contact Sales", fr: "Contacter l'équipe" },
+    ctaLabel: { en: "Subscribe", fr: "Accéder au Studio" },
   },
   {
     id: "enterprise",
@@ -635,7 +634,7 @@ export const PRICING_TIERS: readonly PricingTier[] = [
         fr: "Journal d'audit complet & support SLA",
       },
     ],
-    ctaLabel: { en: "Book Architecture Call", fr: "Planifier un échange" },
+    ctaLabel: { en: "Access SaaS Portal", fr: "Accéder au Portail" },
   },
 ];
 
@@ -643,80 +642,47 @@ export const FOOTER_COPY = {
   brandTitle: "PD&I Studio",
   brandSubtitle: "Pipeline Design & Isometrics",
   brandDescription: {
-    en: "Industrial piping engineering platform compliant with ASME B31.3 / EN 13480. 3D modeling, shop spools, and weld logs.",
-    fr: "Plateforme d'ingénierie tuyauterie industrielle aux normes ASME B31.3 / EN 13480. Modélisation 3D, spools de préfabrication et carnets de soudure.",
+    en: "Deterministic browser CAD platform for industrial piping engineering, isometric drafting, 3D modeling, and automated MTO/BOQ generation.",
+    fr: "Plateforme CAO déterministe sur navigateur pour l'ingénierie de tuyauterie industrielle, le tracé isométrique, la modélisation 3D et la génération de métrés (MTO/BOQ).",
   },
+  openStudioLabel: "Open Studio",
   copyright: {
-    en: "© copyright PD&I Studio 2026. All rights reserved.",
-    fr: "© copyright PD&I Studio 2026. Tous droits réservés.",
+    en: "© 2026 Orthogonal PD&I Studio. All rights reserved.",
+    fr: "© 2026 Orthogonal PD&I Studio. Tous droits réservés.",
   },
-  colPagesHeading: { en: "PAGES", fr: "PAGES" },
-  colPagesLinks: [
+  colProductHeading: { en: "PRODUCT", fr: "PRODUIT" },
+  colProductLinks: [
     { target: "top" as SectionId, label: { en: "All Products", fr: "Tous les Produits" } },
     {
       target: "studio-live" as SectionId,
       label: { en: "3D Isometric Drafting", fr: "Dessin Isométrique 3D" },
     },
     {
-      target: "studio-live" as SectionId,
+      target: "rd-roadmap" as SectionId,
       label: { en: "Sketching & Shop Spooling", fr: "Croquis & Spooling Atelier" },
     },
     {
       target: "suite-overview" as SectionId,
-      label: { en: "CAD & DXF Suite", fr: "Import CAO & DXF" },
+      label: { en: "CAD & DXF Suite", fr: "Suite CAO & DXF" },
     },
     {
       target: "pricing" as SectionId,
       label: { en: "Pricing & Plans", fr: "Tarification & Offres" },
     },
   ],
-  colLegalHeading: { en: "LEGAL & STANDARDS", fr: "LÉGAL & NORMES" },
-  legalActionLabel: {
-    en: "Legal Notice & Privacy",
-    fr: "Mentions Légales & Confidentialité",
-  },
+  colContactLegalHeading: { en: "CONTACT & LEGAL", fr: "CONTACT & LÉGAL" },
   standardsAnchorLabel: {
-    en: "Technical References & ASME Standards",
-    fr: "Références Techniques & Normes ASME",
+    en: "Technical References & Standards",
+    fr: "Références Techniques & Normes",
   },
-  paymentActionLabel: {
-    en: "Payment Terms & Security",
-    fr: "Modalités de Paiement & Sécurité",
+  legalScopeNotice: {
+    en: "Dedicated legal, contact, and billing pages are not hosted on this static marketing site. Account onboarding and subscription management take place inside the SaaS application.",
+    fr: "Aucune page légale, de contact ou de paiement dédiée n'est hébergée sur ce site marketing statique. La gestion de compte et des abonnements s'effectue dans l'application SaaS.",
   },
-  gdprActionLabel: {
-    en: "Data Protection (GDPR)",
-    fr: "Protection des Données (RGPD)",
+  bottomScopeNote: {
+    en: "Static Web Marketing Showcase — SaaS Application Hosted Independently",
+    fr: "Vitrine Web Statique — Application SaaS hébergée séparément",
   },
-  colAccountHeading: { en: "MY ACCOUNT", fr: "MON COMPTE" },
-  signupActionLabel: {
-    en: "Sign Up (30-Day Trial)",
-    fr: "S'inscrire (Essai 30 Jours)",
-  },
-  signinActionLabel: {
-    en: "User Sign In",
-    fr: "Connexion Utilisateur",
-  },
-  resetPasswordActionLabel: {
-    en: "Forgot Password",
-    fr: "Mot de Passe Oublié",
-  },
-  gdprBadge: {
-    en: "GDPR Compliant & SSL/TLS Encryption",
-    fr: "Conforme RGPD & Chiffrement SSL/TLS",
-  },
-  bottomCompliance: {
-    en: "GDPR & Law 18-07 Compliant",
-    fr: "Conforme RGPD & Loi 18-07",
-  },
-  bottomEncryption: {
-    en: "TLS 1.3 / AES-256 Encryption",
-    fr: "Chiffrement TLS 1.3 / AES-256",
-  },
-  bottomStandards: {
-    en: "ASME B31.3 / EN 13480 Standards",
-    fr: "Normes ASME B31.3 / EN 13480",
-  },
-  bottomInfra: "Cloud SQL & Storage Sovereign",
 } as const;
 
 export const SYS_REQ_MODAL_COPY = {
@@ -771,8 +737,8 @@ export const NOTICE_MODAL_COPY: Record<
       fr: "Offre Starter (€19–29 / user / mo)",
     },
     body: {
-      en: "Starter commercial onboarding is not connected yet on this standalone marketing preview. Final pricing and workspace activation will be enabled after commercial validation and SaaS integration.",
-      fr: "La souscription Starter n'est pas encore connectée sur cette vitrine autonome. Les tarifs définitifs et l'activation d'espace seront raccordés après validation commerciale et intégration SaaS.",
+      en: "SaaS authentication handoff is currently disabled by environment configuration (VITE_SAAS_HANDOFF_ENABLED or VITE_SAAS_APP_URL). Enable a validated SaaS URL to connect this action.",
+      fr: "Le raccordement vers l'authentification SaaS est actuellement désactivé par configuration (VITE_SAAS_HANDOFF_ENABLED ou VITE_SAAS_APP_URL). Activez une URL SaaS validée pour activer cet accès.",
     },
     targetSection: "studio-live",
     targetLabel: { en: "Review Studio Capabilities", fr: "Revoir les capacités du Studio" },
@@ -783,8 +749,8 @@ export const NOTICE_MODAL_COPY: Record<
       fr: "Offre Pro (€49–79 / user / mo)",
     },
     body: {
-      en: "Pro plan provisioning is pending commercial approval and SaaS authentication wiring. Explore the ASME B31.3 / B31.8 / B31.12 deterministic verification specifications below in the meantime.",
-      fr: "L'ouverture de l'offre Pro est en attente de validation commerciale et du raccordement d'authentification SaaS. Consultez les spécifications normatives ASME ci-dessous.",
+      en: "SaaS authentication handoff is currently disabled by environment configuration (VITE_SAAS_HANDOFF_ENABLED or VITE_SAAS_APP_URL). Explore the ASME deterministic specifications below in the meantime.",
+      fr: "Le raccordement vers l'authentification SaaS est actuellement désactivé par configuration (VITE_SAAS_HANDOFF_ENABLED ou VITE_SAAS_APP_URL). Consultez les spécifications ASME ci-dessous.",
     },
     targetSection: "compliance",
     targetLabel: { en: "Inspect ASME Compliance", fr: "Consulter la conformité ASME" },
@@ -795,8 +761,8 @@ export const NOTICE_MODAL_COPY: Record<
       fr: "Offre Team (€129–249 / team / mo)",
     },
     body: {
-      en: "No sales contact form or backend submission is active in this standalone marketing build. Multi-user team workspaces and shared BPU workflows will connect to the SaaS platform in the next release lot.",
-      fr: "Aucun formulaire commercial ni API backend n'est actif dans ce lot marketing. Les espaces multi-utilisateurs et bordereaux BPU partagés seront raccordés lors du prochain lot.",
+      en: "SaaS authentication handoff is currently disabled by environment configuration (VITE_SAAS_HANDOFF_ENABLED or VITE_SAAS_APP_URL). No payment or form submission runs on this static site.",
+      fr: "Le raccordement vers l'authentification SaaS est actuellement désactivé par configuration (VITE_SAAS_HANDOFF_ENABLED ou VITE_SAAS_APP_URL). Aucun paiement ni formulaire n'est actif sur ce site statique.",
     },
     targetSection: "suite-overview",
     targetLabel: { en: "Review PD&I Suite", fr: "Découvrir la Suite PD&I" },
@@ -807,71 +773,23 @@ export const NOTICE_MODAL_COPY: Record<
       fr: "Architecture Enterprise (Custom)",
     },
     body: {
-      en: "Scheduling and enterprise inquiry endpoints are intentionally disabled in this standalone marketing module. Dedicated multi-tenant isolation details are governed by our architecture evidence model.",
-      fr: "La prise de rendez-vous et les demandes Enterprise sont volontairement désactivées dans ce module marketing autonome. Les garanties d'isolation sont décrites dans la section conformité.",
+      en: "SaaS authentication handoff is currently disabled by environment configuration (VITE_SAAS_HANDOFF_ENABLED or VITE_SAAS_APP_URL).",
+      fr: "Le raccordement vers l'authentification SaaS est actuellement désactivé par configuration (VITE_SAAS_HANDOFF_ENABLED ou VITE_SAAS_APP_URL).",
     },
     targetSection: "compliance",
     targetLabel: { en: "View Audit Evidence Model", fr: "Voir le modèle de preuve" },
   },
-  legal: {
+  "saas-unconfigured": {
     title: {
-      en: "Legal Notice & Privacy — Preview Status",
-      fr: "Mentions Légales & Confidentialité — État préliminaire",
+      en: "SaaS Portal Unavailable — Configuration Required",
+      fr: "Portail SaaS indisponible — Configuration requise",
     },
     body: {
-      en: "Dedicated legal and privacy pages will be published alongside the public domain rollout. No analytics SDK or third-party tracking script is active on this standalone site.",
-      fr: "Les pages légales et de confidentialité dédiées seront publiées lors du basculement sur domaine public. Aucun SDK analytique ni traceur tiers n'est activé sur ce site autonome.",
+      en: "The SaaS entry link is disabled because VITE_SAAS_APP_URL or VITE_SAAS_HANDOFF_ENABLED is missing, placeholder, or invalid.",
+      fr: "L'accès vers le Studio SaaS est désactivé car VITE_SAAS_APP_URL ou VITE_SAAS_HANDOFF_ENABLED est manquant, invalide ou en mode placeholder.",
     },
-  },
-  payment: {
-    title: {
-      en: "Payment Terms & Security — Preview Status",
-      fr: "Modalités de Paiement & Sécurité — État préliminaire",
-    },
-    body: {
-      en: "No checkout or payment processing is active in this standalone marketing module. All billing flows remain isolated inside the main SaaS platform.",
-      fr: "Aucun tunnel de paiement n'est actif dans ce module marketing autonome. Les flux de facturation restent isolés au sein de la plateforme SaaS principale.",
-    },
-  },
-  gdpr: {
-    title: {
-      en: "Data Protection (GDPR)",
-      fr: "Protection des Données (RGPD)",
-    },
-    body: {
-      en: "This marketing preview stores zero personal data, sets no tracking cookies, and runs without external telemetry or third-party analytics.",
-      fr: "Cette vitrine marketing ne collecte aucune donnée personnelle, ne dépose aucun cookie traceur et fonctionne sans télémétrie ni outil analytique tiers.",
-    },
-  },
-  signup: {
-    title: {
-      en: "30-Day Trial Sign Up — Pending SaaS Link",
-      fr: "Inscription Essai 30 Jours — Raccordement SaaS à venir",
-    },
-    body: {
-      en: "Account registration is not enabled directly on this standalone marketing preview. SaaS authentication handoff will be wired in the integration release.",
-      fr: "La création de compte n'est pas activée directement sur cette vitrine autonome. Le raccordement vers l'authentification SaaS sera effectué dans le lot d'intégration.",
-    },
-  },
-  signin: {
-    title: {
-      en: "User Sign In — Pending SaaS Link",
-      fr: "Connexion Utilisateur — Raccordement SaaS à venir",
-    },
-    body: {
-      en: "Authentication remains strictly isolated inside the main SaaS application and is not exposed in this standalone marketing module.",
-      fr: "L'authentification reste strictement isolée dans l'application SaaS principale et n'est pas exposée dans ce module marketing autonome.",
-    },
-  },
-  "reset-password": {
-    title: {
-      en: "Password Recovery — Pending SaaS Link",
-      fr: "Mot de Passe Oublié — Raccordement SaaS à venir",
-    },
-    body: {
-      en: "Credential recovery workflows are handled exclusively by the authenticated SaaS portal and are not active on this public marketing module.",
-      fr: "La réinitialisation de mot de passe est gérée exclusivement par le portail SaaS authentifié et n'est pas active sur ce module marketing public.",
-    },
+    targetSection: "pricing",
+    targetLabel: { en: "View SaaS Plans", fr: "Voir les offres SaaS" },
   },
 };
 

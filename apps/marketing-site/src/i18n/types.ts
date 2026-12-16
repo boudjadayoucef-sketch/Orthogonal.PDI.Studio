@@ -16,12 +16,7 @@ export type NoticeTopic =
   | "pro"
   | "team"
   | "enterprise"
-  | "legal"
-  | "payment"
-  | "gdpr"
-  | "signup"
-  | "signin"
-  | "reset-password";
+  | "saas-unconfigured";
 
 export interface LocalizedText {
   en: string;

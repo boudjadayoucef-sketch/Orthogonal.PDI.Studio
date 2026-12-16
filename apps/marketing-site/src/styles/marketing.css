@@ -1444,6 +1444,7 @@
   display: block;
   width: 100%;
   text-align: center;
+  text-decoration: none;
   padding: 10px 14px;
   border-radius: 4px;
   font-size: 0.86rem;
@@ -1489,7 +1490,7 @@
 
 .oe-marketing-root .oe-footer-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1.2fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1.2fr);
   gap: 40px;
   padding-bottom: 40px;
   border-bottom: 1px solid #1E242B;
@@ -1526,14 +1527,38 @@
 .oe-marketing-root .oe-footer-brand-desc {
   font-size: 0.85rem;
   color: #94A3B8;
-  max-width: 340px;
-  margin: 10px 0;
+  max-width: 360px;
+  margin: 8px 0 4px;
 }
 
-.oe-marketing-root .oe-footer-copyright {
-  font-size: 0.75rem;
-  color: var(--oe-slate-500);
-  margin-top: 10px;
+.oe-marketing-root .oe-footer-studio-cta-wrap {
+  margin-top: 8px;
+}
+
+.oe-marketing-root .oe-footer-open-studio-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--oe-cyan-dark);
+  color: var(--oe-white);
+  border: 1px solid var(--oe-cyan-dark);
+  border-radius: 4px;
+  padding: 10px 20px;
+  font-size: 0.88rem;
+  font-weight: 700;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 0.2s ease;
+}
+
+.oe-marketing-root .oe-footer-open-studio-btn:hover {
+  background-color: #007A96;
+}
+
+.oe-marketing-root .oe-footer-open-studio-btn.oe-btn-disabled {
+  background-color: #1E293B;
+  border-color: #334155;
+  color: #CBD5E1;
 }
 
 .oe-marketing-root .oe-footer-col h4 {
@@ -1552,48 +1577,22 @@
   margin-bottom: 8px;
 }
 
-.oe-marketing-root .oe-footer-col a,
-.oe-marketing-root .oe-footer-link-btn {
+.oe-marketing-root .oe-footer-col a {
   color: #94A3B8;
   text-decoration: none;
   font-size: 0.88rem;
-  background: transparent;
-  border: none;
-  padding: 0;
-  text-align: left;
-  cursor: pointer;
 }
 
-.oe-marketing-root .oe-footer-col a:hover,
-.oe-marketing-root .oe-footer-link-btn:hover {
+.oe-marketing-root .oe-footer-col a:hover {
   color: var(--oe-cyan);
 }
 
-.oe-marketing-root .oe-footer-link-highlight {
-  color: var(--oe-orange);
-  text-decoration: underline;
-  font-weight: 600;
-}
-
-.oe-marketing-root .oe-footer-link-strong {
-  color: var(--oe-white);
-  font-weight: 600;
-}
-
-.oe-marketing-root .oe-footer-gdpr-wrap {
-  margin-top: 24px;
-}
-
-.oe-marketing-root .oe-footer-gdpr-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  border: 1px solid var(--oe-green);
-  color: #10B981;
-  padding: 6px 12px;
-  border-radius: 4px;
-  font-size: 0.75rem;
-  font-weight: 600;
+.oe-marketing-root .oe-footer-legal-note {
+  margin-top: 12px;
+  font-size: 0.8rem;
+  line-height: 1.55;
+  color: #94A3B8;
+  max-width: 340px;
 }
 
 .oe-marketing-root .oe-footer-bottom {
@@ -1607,36 +1606,14 @@
   color: #94A3B8;
 }
 
-.oe-marketing-root .oe-footer-trust-list {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
+.oe-marketing-root .oe-footer-copyright {
+  font-size: 0.8rem;
+  color: #94A3B8;
 }
 
-.oe-marketing-root .oe-trust-item {
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  letter-spacing: 0.5px;
-}
-
-.oe-marketing-root .oe-trust-green {
-  color: #10B981;
-}
-.oe-marketing-root .oe-trust-blue {
-  color: #3B82F6;
-}
-.oe-marketing-root .oe-trust-amber {
-  color: var(--oe-orange);
-}
-.oe-marketing-root .oe-trust-sep {
-  color: var(--oe-slate-600);
-}
-.oe-marketing-root .oe-footer-version {
-  letter-spacing: 0.5px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+.oe-marketing-root .oe-footer-scope-note {
+  font-size: 0.78rem;
+  color: var(--oe-slate-500);
 }
 
 /* =====================================================================
@@ -1758,7 +1735,8 @@
   }
 
   .oe-marketing-root .oe-footer-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1.2fr);
+    gap: 24px;
   }
 
   .oe-marketing-root .oe-feature-row.oe-reverse .oe-feature-media,

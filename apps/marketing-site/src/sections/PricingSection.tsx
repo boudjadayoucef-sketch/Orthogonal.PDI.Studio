@@ -1,16 +1,25 @@
 import React from "react";
+import {
+  resolveMarketingNavigationContract,
+  type MarketingNavigationEnvInput,
+} from "../contracts/navigationContract";
 import { PRICING_COPY, PRICING_TIERS, pickText } from "../i18n/translations";
 import type { Language, NoticeTopic } from "../i18n/types";
 
 export interface PricingSectionProps {
   language: Language;
+  navigationEnv?: MarketingNavigationEnvInput;
   onOpenNotice: (topic: NoticeTopic) => void;
 }
 
 export function PricingSection({
   language,
+  navigationEnv,
   onOpenNotice,
 }: PricingSectionProps): React.ReactElement {
+  const navContract = resolveMarketingNavigationContract(navigationEnv);
+  const saasAuthHref = navContract.destinations.saasSignIn.href;
+
   return (
     <section id="pricing" className="oe-pricing-white-section">
       <div className="oe-container">
@@ -45,13 +54,24 @@ export function PricingSection({
                 </ul>
               </div>
 
-              <button
-                type="button"
-                className="oe-btn-tier"
-                onClick={() => onOpenNotice(tier.id)}
-              >
-                {pickText(tier.ctaLabel, language)}
-              </button>
+              {saasAuthHref ? (
+                <a
+                  href={saasAuthHref}
+                  className="oe-btn-tier"
+                  data-pricing-cta={tier.id}
+                >
+                  {pickText(tier.ctaLabel, language)}
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  className="oe-btn-tier"
+                  data-pricing-cta={tier.id}
+                  onClick={() => onOpenNotice(tier.id)}
+                >
+                  {pickText(tier.ctaLabel, language)}
+                </button>
+              )}
             </div>
           ))}
         </div>

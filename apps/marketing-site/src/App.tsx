@@ -3,6 +3,7 @@ import { CharcoalRail } from "./components/CharcoalRail";
 import { CommercialNoticeModal } from "./components/CommercialNoticeModal";
 import { SiteHeader } from "./components/SiteHeader";
 import { SystemRequirementsModal } from "./components/SystemRequirementsModal";
+import type { MarketingNavigationEnvInput } from "./contracts/navigationContract";
 import { useMarketingNavigation } from "./hooks/useMarketingNavigation";
 import { DEFAULT_LANGUAGE } from "./i18n/translations";
 import type { CadTabKey, Language, NoticeTopic } from "./i18n/types";
@@ -16,7 +17,7 @@ import { RoadmapSection } from "./sections/RoadmapSection";
 import { StudioLiveSection } from "./sections/StudioLiveSection";
 
 export const MARKETING_MODULE_META = {
-  lot: "LP-03",
+  lot: "LP-07",
   status: "ported",
   studioLiveBackground: "#FFFFFF",
   rootBackground: "#0A0D10",
@@ -29,6 +30,7 @@ export interface AppProps {
   initialRailCollapsed?: boolean;
   initialSysReqOpen?: boolean;
   initialNoticeTopic?: NoticeTopic | null;
+  navigationEnv?: MarketingNavigationEnvInput;
 }
 
 export function App({
@@ -37,6 +39,7 @@ export function App({
   initialRailCollapsed = false,
   initialSysReqOpen = false,
   initialNoticeTopic = null,
+  navigationEnv,
 }: AppProps): React.ReactElement {
   const [language, setLanguage] = useState<Language>(initialLanguage);
   const [activeTab, setActiveTab] = useState<CadTabKey>(initialCadTab);
@@ -106,11 +109,16 @@ export function App({
 
         <RoadmapSection language={language} />
 
-        <PricingSection language={language} onOpenNotice={setNoticeTopic} />
+        <PricingSection
+          language={language}
+          navigationEnv={navigationEnv}
+          onOpenNotice={setNoticeTopic}
+        />
       </main>
 
       <FooterSection
         language={language}
+        navigationEnv={navigationEnv}
         onNavigateSection={scrollToSection}
         onOpenNotice={setNoticeTopic}
       />
@@ -124,6 +132,7 @@ export function App({
       <CommercialNoticeModal
         topic={noticeTopic}
         language={language}
+        navigationEnv={navigationEnv}
         onClose={() => setNoticeTopic(null)}
         onNavigateSection={scrollToSection}
       />
