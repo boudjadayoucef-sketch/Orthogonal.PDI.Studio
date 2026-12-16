@@ -38,13 +38,18 @@ export function createSanityAnnouncementPublicRouter(
 
       const toPublicItem = async (item: (typeof eligible)[number]) => {
         const images = await Promise.all(item.editorialMedia.images.map(async (media) => {
-          const asset = await options.service.resolveMediaAsset(media.assetId);
-          if (!asset || asset.kind !== "image") return null;
-          return {
-            url: asset.url,
-            ...(media.alt ? { alt: media.alt } : {}),
-            ...(media.caption ? { caption: media.caption } : {}),
-          };
+          try {
+            const asset = await options.service.resolveMediaAsset(media.assetId);
+            if (!asset || asset.kind !== "image") return null;
+            return {
+              url: asset.url,
+              ...(media.alt ? { alt: media.alt } : {}),
+              ...(media.caption ? { caption: media.caption } : {}),
+            };
+          } catch {
+            // A missing optional image must not hide the announcement text.
+            return null;
+          }
         }));
         return {
           title: item.title,
