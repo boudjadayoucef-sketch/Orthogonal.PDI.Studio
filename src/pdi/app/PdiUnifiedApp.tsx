@@ -59,6 +59,7 @@ class PdiModuleErrorBoundary extends React.Component<
   }
 }
 import PdiBrandMark from "./PdiBrandMark";
+import { PdiClientNotificationCenter } from "../notifications/PdiClientNotificationCenter";
 import { Folder, FolderOpen, Plus, X, Layers, FileText, Pin, Trash2, LayoutGrid, Search, CheckSquare, Square, Home, Box, HardDrive, PenTool, FileCode, Code2, Printer, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import PdiIsometricEditor from "../isometric/PdiIsometricEditor";
 const SketchToIsoModule = React.lazy(() =>
@@ -758,6 +759,7 @@ export default function PdiUnifiedApp() {
   }, [activeModule]);
 
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [notificationCenterOpen, setNotificationCenterOpen] = useState(false);
   const [authPanelMode, setAuthPanelMode] = useState<"login" | "register" | "activation">("login");
   const [authDraft, setAuthDraft] = useState({ name: "", email: "", company: "", password: "", plan: "demo" });
   const [activationToken, setActivationToken] = useState<string | null>(() => { try { return window.localStorage.getItem(resolveScopedStorageKey("pdi.activation.pendingToken.v1")); } catch { return null; } });
@@ -2158,6 +2160,7 @@ export default function PdiUnifiedApp() {
             ★ Retour Expérience
           </button>
           <span className="pdi-auth-badge">{authMode.toUpperCase()}</span>
+          <button type="button" onClick={() => setNotificationCenterOpen(true)} aria-label="Ouvrir le centre de notifications" title="Notifications" style={{ position: "relative", height: 36, padding: "0 12px", borderRadius: 10, border: "1px solid rgba(103,232,249,0.3)", background: "rgba(8,145,178,0.12)", color: "#A5F3FC", fontSize: 15, cursor: "pointer" }}>♢</button>
           <button className="pdi-account" onClick={() => setAccountMenuOpen(v=>!v)} style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <span style={{ fontSize: 10, fontFamily: 'monospace', fontWeight: 900, color: '#6EE7B7', background: 'rgba(16, 185, 129, 0.15)', border: '1px solid rgba(16, 185, 129, 0.4)', borderRadius: 4, padding: '2px 6px', letterSpacing: '0.02em' }}>
               Patch {PDI_PATCH_VERSION}
@@ -2189,6 +2192,7 @@ export default function PdiUnifiedApp() {
               <button className="pdi-menu-logout" onClick={handleLogoutToHome} style={{ color: "#f87171", borderTop: "1px solid rgba(248,113,113,0.2)", marginTop: "4px", paddingTop: "6px" }}>⎋ Déconnexion</button>
             </div>
           )}
+          {notificationCenterOpen && <PdiClientNotificationCenter onClose={() => setNotificationCenterOpen(false)} />}
         </div>
       </header>
       {/* PATCH 017K : fil d Ariane et retour, a partir du 2e niveau seulement. */}
