@@ -61,6 +61,7 @@ export interface AnnouncementSummary {
   readonly status: AnnouncementStatus;
   readonly author?: string;
   readonly publishedAt?: string;
+  readonly archivedAt?: string;
   readonly updatedAt?: string;
   readonly nativeState: "draft" | "published";
   readonly draftRevision?: string;
@@ -95,6 +96,8 @@ export interface SanityAnnouncementService {
     id: string,
     ifPublishedRevisionId: string
   ): Promise<SanityMutationResultSummary>;
+  archiveAnnouncement(id: string, ifPublishedRevisionId: string): Promise<AnnouncementSummary>;
+  restoreAnnouncement(id: string, ifPublishedRevisionId: string): Promise<AnnouncementSummary>;
   deleteAnnouncement(
     id: string,
     confirmation: AnnouncementDeleteConfirmation
@@ -112,6 +115,7 @@ type SanityAnnouncementDocument = Record<string, unknown> & {
   status?: AnnouncementStatus;
   author?: string;
   publishedAt?: string;
+  archivedAt?: string;
   _updatedAt?: string;
   distribution?: unknown;
   editorialMedia?: unknown;
@@ -194,6 +198,9 @@ function normalizeDocument(
       : {}),
     ...(typeof doc.publishedAt === "string"
       ? { publishedAt: doc.publishedAt }
+      : {}),
+    ...(typeof doc.archivedAt === "string"
+      ? { archivedAt: doc.archivedAt }
       : {}),
     ...(typeof doc._updatedAt === "string"
       ? { updatedAt: doc._updatedAt }
@@ -280,7 +287,7 @@ export function createSanityAnnouncementService(
 
     async listPublishedAnnouncements() {
       const rows = await gateway.queryPublic<SanityAnnouncementDocument[]>(
-        '*[_type == $type && status == "published" && defined(publishedAt)] | order(publishedAt desc)[0...20]',
+        '*[_type == $type && status == "published" && defined(publishedAt) && !defined(archivedAt)] | order(publishedAt desc)[0...20]',
         { type: DOCUMENT_TYPE }
       );
       return rows
@@ -421,6 +428,28 @@ export function createSanityAnnouncementService(
         document,
         ifPublishedRevisionId: ensureRevision(ifPublishedRevisionId),
       });
+    },
+
+    async archiveAnnouncement(id, ifPublishedRevisionId) {
+      const safeId = validateId(id);
+      const revision = ensureRevision(ifPublishedRevisionId);
+      const pair = await readPair(safeId);
+      if (!pair.published) throw new Error("Annonce publiée introuvable.");
+      if (pair.draft) throw new Error("Un brouillon existe déjà ; traitez-le avant l'archivage.");
+      if (typeof pair.published.archivedAt === "string") throw new Error("Annonce déjà archivée.");
+      const updated = await gateway.patchDocument<SanityAnnouncementDocument>(safeId, { set: { archivedAt: new Date().toISOString() } }, { ifRevisionId: revision });
+      return normalizeDocument(updated, "published");
+    },
+
+    async restoreAnnouncement(id, ifPublishedRevisionId) {
+      const safeId = validateId(id);
+      const revision = ensureRevision(ifPublishedRevisionId);
+      const pair = await readPair(safeId);
+      if (!pair.published) throw new Error("Annonce publiée introuvable.");
+      if (pair.draft) throw new Error("Un brouillon existe déjà ; traitez-le avant la restauration.");
+      if (typeof pair.published.archivedAt !== "string") throw new Error("Annonce non archivée.");
+      const updated = await gateway.patchDocument<SanityAnnouncementDocument>(safeId, { unset: ["archivedAt"] }, { ifRevisionId: revision });
+      return normalizeDocument(updated, "published");
     },
 
     async deleteAnnouncement(id, confirmation) {
