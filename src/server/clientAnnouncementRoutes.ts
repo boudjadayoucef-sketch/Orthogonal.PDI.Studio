@@ -23,7 +23,7 @@ function withinSchedule(item: AnnouncementSummary, now: number): boolean {
 
 function eligibleForAccount(item: AnnouncementSummary, accountType: string): boolean {
   if (!item.distribution.channels.includes("client_notification")) return false;
-  if (item.status !== "published" || item.nativeState !== "published") return false;
+  if (item.status !== "published" || item.nativeState !== "published" || item.archivedAt) return false;
   const audience = item.distribution.audience;
   if (audience.type === "all") return true;
   const plan = PLAN_BY_ACCOUNT_TYPE[accountType] ?? null;
