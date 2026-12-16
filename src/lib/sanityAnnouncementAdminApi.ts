@@ -48,6 +48,7 @@ export interface SanityAnnouncement {
   readonly status: "draft" | "published";
   readonly author?: string;
   readonly publishedAt?: string;
+  readonly archivedAt?: string;
   readonly updatedAt?: string;
   readonly nativeState: "draft" | "published";
   readonly draftRevision?: string;
@@ -124,6 +125,18 @@ export function publishSanityAnnouncement(id: string, draftRevision: string, pub
 }
 export function unpublishSanityAnnouncement(id: string, publishedRevision: string, deps: SupabaseAuthDependencies = {}) {
   return callSanityAdmin<{ ok: true; result: MutationResult }>(`/api/admin/sanity/announcements/${encodeURIComponent(id)}/unpublish`, { method: "POST", body: JSON.stringify({ ifPublishedRevisionId: publishedRevision }) }, deps);
+}
+export function archiveSanityAnnouncement(id: string, revision: string, deps: SupabaseAuthDependencies = {}) {
+  return callSanityAdmin<{ ok: true; announcement: SanityAnnouncement }>(
+    `/api/admin/sanity/announcements/${encodeURIComponent(id)}/archive`,
+    { method: "POST", body: JSON.stringify({ ifPublishedRevisionId: revision }) }, deps
+  );
+}
+export function restoreSanityAnnouncement(id: string, revision: string, deps: SupabaseAuthDependencies = {}) {
+  return callSanityAdmin<{ ok: true; announcement: SanityAnnouncement }>(
+    `/api/admin/sanity/announcements/${encodeURIComponent(id)}/restore`,
+    { method: "POST", body: JSON.stringify({ ifPublishedRevisionId: revision }) }, deps
+  );
 }
 export function deleteSanityAnnouncement(id: string, confirmation: { confirmed: true; ifDraftRevisionId?: string; ifPublishedRevisionId?: string }, deps: SupabaseAuthDependencies = {}) {
   return callSanityAdmin<{ ok: true; result: MutationResult }>(`/api/admin/sanity/announcements/${encodeURIComponent(id)}`, { method: "DELETE", body: JSON.stringify(confirmation) }, deps);
