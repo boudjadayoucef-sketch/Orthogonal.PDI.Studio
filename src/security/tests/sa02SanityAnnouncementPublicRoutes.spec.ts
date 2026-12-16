@@ -16,6 +16,8 @@ const published = {
   nativeState: "published" as const,
   draftRevision: "internal-draft-revision",
   publishedRevision: "internal-published-revision",
+  distribution: { channels: ["footer"], audience: { type: "all" }, priority: "normal" },
+  editorialMedia: { images: [], attachments: [] },
 };
 
 const servers: Array<{ close(callback: (error?: Error) => void): void; closeAllConnections(): void }> = [];
