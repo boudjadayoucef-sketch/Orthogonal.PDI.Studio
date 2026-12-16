@@ -312,6 +312,55 @@ describe("S02-B2 — service éditorial des annonces Sanity", () => {
     });
   });
 
+  describe("archivage non destructif", () => {
+    it("archive une annonce publiée en conservant le document et en contrôlant la révision", async () => {
+      const { service, mocks, documents } = createGateway({
+        "announcement-1": doc("announcement-1", "rev-published"),
+      });
+      const archived = await service.archiveAnnouncement("announcement-1", "rev-published");
+      expect(archived).toMatchObject({ id: "announcement-1", nativeState: "published" });
+      expect(archived.archivedAt).toBeTruthy();
+      expect(documents.has("announcement-1")).toBe(true);
+      expect(mocks.patchDocument).toHaveBeenCalledWith(
+        "announcement-1",
+        { set: { archivedAt: expect.any(String) } },
+        { ifRevisionId: "rev-published" }
+      );
+      expect(mocks.deleteDocuments).not.toHaveBeenCalled();
+    });
+
+    it("restaure une annonce archivée sans supprimer son contenu", async () => {
+      const { service, mocks, documents } = createGateway({
+        "announcement-1": doc("announcement-1", "rev-archived", { archivedAt: "2026-12-15T10:00:00.000Z" }),
+      });
+      const restored = await service.restoreAnnouncement("announcement-1", "rev-archived");
+      expect(restored.archivedAt).toBeUndefined();
+      expect(documents.has("announcement-1")).toBe(true);
+      expect(mocks.patchDocument).toHaveBeenCalledWith(
+        "announcement-1",
+        { unset: ["archivedAt"] },
+        { ifRevisionId: "rev-archived" }
+      );
+      expect(mocks.deleteDocuments).not.toHaveBeenCalled();
+    });
+
+    it("refuse archive et restauration en cas de brouillon concurrent ou de révision invalide", async () => {
+      const both = createGateway({
+        "drafts.announcement-1": doc("drafts.announcement-1", "rev-draft"),
+        "announcement-1": doc("announcement-1", "rev-published"),
+      });
+      await expect(both.service.archiveAnnouncement("announcement-1", "rev-published")).rejects.toThrow("Un brouillon existe déjà");
+      await expect(both.service.restoreAnnouncement("announcement-1", "rev-published")).rejects.toThrow("Un brouillon existe déjà");
+      expect(both.mocks.patchDocument).not.toHaveBeenCalled();
+
+      const archived = createGateway({
+        "announcement-1": doc("announcement-1", "rev-archived", { archivedAt: "2026-12-15T10:00:00.000Z" }),
+      });
+      await expect(archived.service.restoreAnnouncement("announcement-1", "")).rejects.toThrow("révision Sanity valide");
+      expect(archived.mocks.patchDocument).not.toHaveBeenCalled();
+    });
+  });
+
   describe("suppression protégée", () => {
     it("exige une confirmation explicite avant lecture ou suppression", async () => {
       const { service, mocks } = createGateway({
