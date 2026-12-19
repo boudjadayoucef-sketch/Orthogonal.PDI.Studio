@@ -68,7 +68,7 @@ jobs:
             sleep 1
           done
           VERSION="$(docker exec "$PG17_CONTAINER" psql -U "$PG17_USER" -d "$PG17_DATABASE" -tAc 'SELECT version();')"
-          printf '%s\\n' "$VERSION" | grep -qE '^PostgreSQL 17\\.'
+          printf '%s\n' "$VERSION" | grep -qE '^PostgreSQL 17\.'
           {
             echo "PostgreSQL 17 native engine: PASS"
             echo "Pinned image: $PG17_IMAGE"
