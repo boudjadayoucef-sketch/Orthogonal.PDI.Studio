@@ -48,7 +48,7 @@ describe.skipIf(!connectionString)("COM-04 — validation native PostgreSQL 17",
     );
     expect(table.rows).toEqual([{ relrowsecurity: true, relforcerowsecurity: true }]);
     const primaryKey = await pool.query(
-      "SELECT array_agg(a.attname ORDER BY k.ordinality) AS columns FROM pg_constraint c CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(attnum, ordinality) JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum WHERE c.conrelid='public.announcement_notification_receipts'::regclass AND c.contype='p' GROUP BY c.oid",
+      "SELECT array_agg(a.attname::text ORDER BY k.ordinality)::text[] AS columns FROM pg_constraint c CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(attnum, ordinality) JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum WHERE c.conrelid='public.announcement_notification_receipts'::regclass AND c.contype='p' GROUP BY c.oid",
     );
     expect(primaryKey.rows[0]?.columns).toEqual(["user_id", "announcement_id"]);
     const index = await pool.query("SELECT to_regclass('public.idx_announcement_notification_receipts_user_created') AS name");
