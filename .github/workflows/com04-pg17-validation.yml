@@ -80,6 +80,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          test -n "$COM04_PG17_TEST_URL"
           npx vitest run src/security/tests/com04Postgres17Native.spec.ts --reporter=verbose 2>&1 | \
             sed -E 's#postgres://[^@[:space:]]+@#postgres://[REDACTED]@#g' | \
             tee -a artifacts/com04-pg17-validation.log
