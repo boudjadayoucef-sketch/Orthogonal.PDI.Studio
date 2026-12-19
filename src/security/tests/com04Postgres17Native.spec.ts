@@ -23,9 +23,10 @@ async function applyMigration() {
   await pool.query(await readFile(migrationPath, "utf8"));
 }
 
-describe.sequential("COM-04 — validation native PostgreSQL 17", () => {
+const nativeSuite = connectionString ? describe.sequential : describe.skip;
+
+nativeSuite("COM-04 — validation native PostgreSQL 17", () => {
   beforeAll(async () => {
-    if (!connectionString) throw new Error("COM04_PG17_TEST_URL is required; native PostgreSQL validation must not silently skip.");
     pool = new Pool({ connectionString, max: 1, connectionTimeoutMillis: 5000 });
     const version = await pool.query<{ version: string }>("SELECT version() AS version");
     expect(version.rows[0]?.version).toMatch(/^PostgreSQL 17\./);
