@@ -23,9 +23,7 @@ async function applyMigration() {
   await pool.query(await readFile(migrationPath, "utf8"));
 }
 
-const nativeSuite = connectionString ? describe.sequential : describe.skip;
-
-nativeSuite("COM-04 — validation native PostgreSQL 17", () => {
+describe.skipIf(!connectionString)("COM-04 — validation native PostgreSQL 17", () => {
   beforeAll(async () => {
     pool = new Pool({ connectionString, max: 1, connectionTimeoutMillis: 5000 });
     const version = await pool.query<{ version: string }>("SELECT version() AS version");
