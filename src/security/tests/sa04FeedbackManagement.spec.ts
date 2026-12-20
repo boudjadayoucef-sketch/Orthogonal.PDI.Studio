@@ -52,6 +52,10 @@ import {
 } from "../../pdi/superadmin/supabaseSuperAdminFoundation.ts";
 import type { SupabaseServerAuthGateway } from "../../server/supabaseAuth.ts";
 import { createSupabaseBusinessActionsService } from "../../server/supabaseRepositories.ts";
+import {
+  createSupabaseSuperAdminFeedbackService,
+  SupabaseAdminFeedbackError,
+} from "../../server/supabaseSuperAdminFeedbackService.ts";
 
 const ROOT = process.cwd();
 const TEST_SUPABASE_URL = "https://sa04-feedback-test.supabase.co";
@@ -198,12 +202,25 @@ function createFeedbackTestEnv() {
   ]);
 
   let failAuditInsert = false;
+  let onAuditInsertHook:
+    | ((payload: Record<string, unknown>) => void | Promise<void>)
+    | null = null;
+  let onBeforeFeedbackUpdateHook:
+    | ((ctx: {
+        callIndex: number;
+        patch: Record<string, unknown>;
+      }) => { message: string; code?: string } | null | void)
+    | null = null;
+  let feedbackUpdateCallCount = 0;
   let seqCounter = 0;
 
   const reset = () => {
     feedbackRows.length = 0;
     auditLogs.length = 0;
     failAuditInsert = false;
+    onAuditInsertHook = null;
+    onBeforeFeedbackUpdateHook = null;
+    feedbackUpdateCallCount = 0;
     seqCounter = 0;
   };
 
@@ -357,6 +374,16 @@ function createFeedbackTestEnv() {
 
             const executeUpdate = () => {
               const matched = feedbackRows.filter((r) => filters.every((fn) => fn(r)));
+              feedbackUpdateCallCount += 1;
+              if (onBeforeFeedbackUpdateHook) {
+                const injectedErr = onBeforeFeedbackUpdateHook({
+                  callIndex: feedbackUpdateCallCount,
+                  patch,
+                });
+                if (injectedErr) {
+                  return { data: null, error: injectedErr };
+                }
+              }
               if (matched.length === 0) {
                 return { data: returnRows ? [] : null, error: null };
               }
@@ -406,6 +433,13 @@ function createFeedbackTestEnv() {
                 filters.push((r) => (r as unknown as Record<string, unknown>)[col] === val);
                 return builder;
               },
+              is: (col: string, val: unknown) => {
+                filters.push((r) => {
+                  const actual = (r as unknown as Record<string, unknown>)[col];
+                  return val === null ? actual === null || actual === undefined : actual === val;
+                });
+                return builder;
+              },
               select: () => {
                 returnRows = true;
                 return builder;
@@ -423,6 +457,9 @@ function createFeedbackTestEnv() {
           insert: (payload: Record<string, unknown>) => ({
             select: () => ({
               single: async () => {
+                if (onAuditInsertHook) {
+                  await onAuditInsertHook(payload);
+                }
                 if (failAuditInsert) {
                   return {
                     data: null,
@@ -509,6 +546,21 @@ function createFeedbackTestEnv() {
     reset,
     setFailAuditInsert: (val: boolean) => {
       failAuditInsert = val;
+    },
+    setOnAuditInsert: (
+      hook: ((payload: Record<string, unknown>) => void | Promise<void>) | null
+    ) => {
+      onAuditInsertHook = hook;
+    },
+    setOnBeforeFeedbackUpdate: (
+      hook:
+        | ((ctx: {
+            callIndex: number;
+            patch: Record<string, unknown>;
+          }) => { message: string; code?: string } | null | void)
+        | null
+    ) => {
+      onBeforeFeedbackUpdateHook = hook;
     },
   };
 }
@@ -1355,5 +1407,434 @@ describe("SA-04 Lot 03 — Feedback Management (HTTP, Sécurité, Audit, PGlite 
       expect(src).not.toContain("src/server/");
       expect(src).not.toContain("@vercel");
     }
+  });
+
+  // =========================================================================
+  // SA-04 LOT 03 FIX-01 : SÉCURISATION DU ROLLBACK CONTRE LA CONCURRENCE
+  // =========================================================================
+  it("FIX-01 Test A — rollback normal (avec admin_notes renseigné puis null) restaure l'état exact sans concurrence", async () => {
+    // Sous-cas A1 : mutation avec admin_notes non null -> rollback exact
+    const fb1 = env.seedFeedback({
+      status: "new",
+      admin_notes: null,
+      updated_at: "2026-12-01T10:00:00.000Z",
+    });
+
+    env.setFailAuditInsert(true);
+    const res1 = await fetch(`${baseUrl}/api/admin/supabase/feedback/${fb1.id}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${superAdminJwt}`,
+        Connection: "close",
+      },
+      body: JSON.stringify({
+        status: "reviewed",
+        adminNotes: "Triage temporaire devant être annulé",
+      }),
+    });
+    expect(res1.status).toBe(503);
+    const body1 = (await res1.json()) as { error: string; code: string };
+    expect(body1.code).toBe("admin/audit-write-failed");
+
+    const row1 = env.feedbackRows.find((r) => r.id === fb1.id)!;
+    expect(row1.status).toBe("new");
+    expect(row1.admin_notes).toBeNull();
+    expect(row1.updated_at).toBe("2026-12-01T10:00:00.000Z");
+
+    // Sous-cas A2 : mutation écrivant admin_notes = null (exerce la condition SQL IS NULL) -> rollback exact
+    const fb2 = env.seedFeedback({
+      status: "reviewed",
+      admin_notes: "Note antérieure à préserver",
+      updated_at: "2026-12-01T11:00:00.000Z",
+    });
+
+    const res2 = await fetch(`${baseUrl}/api/admin/supabase/feedback/${fb2.id}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${superAdminJwt}`,
+        Connection: "close",
+      },
+      body: JSON.stringify({
+        status: "in_progress",
+        adminNotes: null,
+      }),
+    });
+    expect(res2.status).toBe(503);
+    const body2 = (await res2.json()) as { error: string; code: string };
+    expect(body2.code).toBe("admin/audit-write-failed");
+
+    const row2 = env.feedbackRows.find((r) => r.id === fb2.id)!;
+    expect(row2.status).toBe("reviewed");
+    expect(row2.admin_notes).toBe("Note antérieure à préserver");
+  });
+
+  it("FIX-01 Test B — concurrence pendant l'échec d'audit : n'écrase jamais la mutation concurrente et classe le conflit sans fuite sensible", async () => {
+    const sensitiveUserMessage =
+      "CONFIDENTIAL-PIPE-PRESSURE-8842-NEVER-LOG-OR-ECHO";
+    const fb = env.seedFeedback({
+      status: "new",
+      admin_notes: null,
+      message: sensitiveUserMessage,
+      updated_at: "2026-12-01T10:00:00.000Z",
+    });
+
+    const concurrentUpdatedAt = "2026-12-20T12:34:56.789Z";
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      env.setFailAuditInsert(true);
+      env.setOnAuditInsert(() => {
+        // Simule une mutation concurrente B intervenue après l'écriture A
+        // mais avant la compensation rollback suite à l'échec d'audit de A.
+        const target = env.feedbackRows.find((r) => r.id === fb.id)!;
+        target.status = "in_progress";
+        target.admin_notes = "Concurrent triage B — must survive";
+        target.updated_at = concurrentUpdatedAt;
+      });
+
+      const res = await fetch(`${baseUrl}/api/admin/supabase/feedback/${fb.id}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${superAdminJwt}`,
+          Connection: "close",
+        },
+        body: JSON.stringify({
+          status: "reviewed",
+          adminNotes: "Triage A — audit will fail",
+        }),
+      });
+
+      expect(res.status).toBe(503);
+      const body = (await res.json()) as { error: string; code: string };
+      expect(body.code).toBe("admin/rollback-conflict");
+      expect(body.code).not.toBe("admin/audit-write-failed");
+
+      // La mutation concurrente B est strictement intacte
+      const currentRow = env.feedbackRows.find((r) => r.id === fb.id)!;
+      expect(currentRow.status).toBe("in_progress");
+      expect(currentRow.admin_notes).toBe("Concurrent triage B — must survive");
+      expect(currentRow.updated_at).toBe(concurrentUpdatedAt);
+
+      // Aucune fuite de contenu sensible dans la réponse HTTP ni dans les diagnostics serveur
+      const serializedBody = JSON.stringify(body);
+      expect(serializedBody).not.toContain(sensitiveUserMessage);
+      expect(serializedBody).not.toContain("Concurrent triage B");
+      expect(serializedBody).not.toContain("Triage A");
+      expect(serializedBody).not.toContain("sb_secret_");
+
+      expect(errorSpy).toHaveBeenCalled();
+      const serializedLogs = JSON.stringify(errorSpy.mock.calls);
+      expect(serializedLogs).toContain("rollback_conflict");
+      expect(serializedLogs).toContain("concurrent_mutation");
+      expect(serializedLogs).not.toContain(sensitiveUserMessage);
+      expect(serializedLogs).not.toContain("Concurrent triage B");
+      expect(serializedLogs).not.toContain("Triage A");
+      expect(serializedLogs).not.toContain("sb_secret_");
+
+      // Sous-cas B2 : concurrence modifiant uniquement admin_notes (même status)
+      const fbNotesOnly = env.seedFeedback({
+        status: "new",
+        admin_notes: "Initial note",
+        updated_at: "2026-12-01T12:00:00.000Z",
+      });
+      env.setOnAuditInsert(() => {
+        const target = env.feedbackRows.find((r) => r.id === fbNotesOnly.id)!;
+        // Statut identique ("reviewed") mais admin_notes modifié concurremment
+        target.admin_notes = "Concurrent note override";
+      });
+
+      const resNotesOnly = await fetch(
+        `${baseUrl}/api/admin/supabase/feedback/${fbNotesOnly.id}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${superAdminJwt}`,
+            Connection: "close",
+          },
+          body: JSON.stringify({
+            status: "reviewed",
+            adminNotes: "Note A before audit failure",
+          }),
+        }
+      );
+      expect(resNotesOnly.status).toBe(503);
+      const bodyNotesOnly = (await resNotesOnly.json()) as {
+        error: string;
+        code: string;
+      };
+      expect(bodyNotesOnly.code).toBe("admin/rollback-conflict");
+      const currentNotesRow = env.feedbackRows.find(
+        (r) => r.id === fbNotesOnly.id
+      )!;
+      expect(currentNotesRow.status).toBe("reviewed");
+      expect(currentNotesRow.admin_notes).toBe("Concurrent note override");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("FIX-01 Test C — rollback sans ligne correspondante (ligne absente) et erreur DB rollback ne déclarent jamais un rollback réussi", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      // Sous-cas C1 : 0 ligne correspondante car la ligne a disparu avant le rollback
+      const fbDeleted = env.seedFeedback({
+        status: "new",
+        admin_notes: null,
+        updated_at: "2026-12-01T13:00:00.000Z",
+      });
+
+      env.setFailAuditInsert(true);
+      env.setOnAuditInsert(() => {
+        const idx = env.feedbackRows.findIndex((r) => r.id === fbDeleted.id);
+        if (idx >= 0) {
+          env.feedbackRows.splice(idx, 1);
+        }
+      });
+
+      const service = createSupabaseSuperAdminFeedbackService(env.adminClient);
+      const actorSession = {
+        provider: "supabase" as const,
+        userId: SUPER_ADMIN_UUID,
+        email: SUPER_ADMIN_EMAIL,
+        emailConfirmed: true,
+        emailConfirmedAt: "2026-11-20T08:00:00.000Z",
+        role: "super_admin" as const,
+        status: "active" as const,
+        isSuperAdmin: true,
+        tokenExp: Math.floor(Date.now() / 1000) + 3600,
+        tokenIat: Math.floor(Date.now() / 1000),
+        profile: {
+          id: SUPER_ADMIN_UUID,
+          email: SUPER_ADMIN_EMAIL,
+          name: "Orthogonal Super Admin",
+          displayName: "Super Admin",
+          role: "super_admin" as const,
+          status: "active" as const,
+          accountType: "enterprise" as const,
+          subscriptionPlan: "lifetime" as const,
+          company: "Orthogonal Engineering",
+          country: "Algeria",
+          countryCode: "DZ",
+          city: null,
+          createdAt: "2026-11-20T08:00:00.000Z",
+          updatedAt: "2026-11-20T08:00:00.000Z",
+        },
+      };
+
+      let caughtMissing: unknown = null;
+      try {
+        await service.updateFeedback({
+          actorSession,
+          feedbackId: fbDeleted.id,
+          body: {
+            status: "reviewed",
+            adminNotes: "Will vanish before rollback",
+          },
+        });
+      } catch (err) {
+        caughtMissing = err;
+      }
+
+      expect(caughtMissing).toBeInstanceOf(SupabaseAdminFeedbackError);
+      const missingErr = caughtMissing as SupabaseAdminFeedbackError;
+      expect(missingErr.code).toBe("admin/rollback-conflict");
+      expect(missingErr.code).not.toBe("admin/audit-write-failed");
+      expect(missingErr.statusCode).toBe(503);
+      expect(missingErr.diagnostic?.outcome).toBe("rollback_conflict");
+      expect(missingErr.diagnostic?.conflictCause).toBe("row_not_found");
+      expect(missingErr.diagnostic?.feedbackId).toBe(fbDeleted.id);
+      expect(env.feedbackRows.find((r) => r.id === fbDeleted.id)).toBeUndefined();
+
+      // Sous-cas C2 : erreur technique base de données lors de la requête de rollback -> admin/rollback-failed
+      env.setOnAuditInsert(null);
+      const fbDbErr = env.seedFeedback({
+        status: "new",
+        admin_notes: null,
+        updated_at: "2026-12-01T14:00:00.000Z",
+      });
+      let updateCounter = 0;
+      env.setOnBeforeFeedbackUpdate(() => {
+        updateCounter += 1;
+        // 1er UPDATE = mutation initiale réussie ; 2e UPDATE = rollback échoue côté DB
+        if (updateCounter === 2) {
+          return { message: "connection reset during rollback", code: "08006" };
+        }
+        return null;
+      });
+
+      let caughtDbErr: unknown = null;
+      try {
+        await service.updateFeedback({
+          actorSession,
+          feedbackId: fbDbErr.id,
+          body: {
+            status: "reviewed",
+            adminNotes: "Rollback DB failure test",
+          },
+        });
+      } catch (err) {
+        caughtDbErr = err;
+      }
+
+      expect(caughtDbErr).toBeInstanceOf(SupabaseAdminFeedbackError);
+      const dbErr = caughtDbErr as SupabaseAdminFeedbackError;
+      expect(dbErr.code).toBe("admin/rollback-failed");
+      expect(dbErr.statusCode).toBe(503);
+      expect(dbErr.diagnostic?.outcome).toBe("rollback_db_error");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("FIX-01 Test D — vérification PostgreSQL/PGlite du rollback conditionnel atomique sous trigger trg_feedback_set_updated_at", async () => {
+    const db = new PGlite();
+    await db.exec(`
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN NOINHERIT; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN NOINHERIT; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN CREATE ROLE authenticator NOLOGIN NOINHERIT; END IF;
+      END $$;
+      CREATE SCHEMA IF NOT EXISTS auth;
+      GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role, authenticator;
+      GRANT USAGE ON SCHEMA auth TO authenticated, service_role;
+      CREATE TABLE IF NOT EXISTS auth.users (
+        id uuid PRIMARY KEY,
+        email text UNIQUE NOT NULL,
+        email_confirmed_at timestamptz,
+        raw_user_meta_data jsonb NOT NULL DEFAULT '{}'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE OR REPLACE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS $$
+        SELECT COALESCE(NULLIF(current_setting('request.jwt.claims', true), ''), '{}')::jsonb;
+      $$;
+      CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+        SELECT NULLIF(auth.jwt() ->> 'sub', '')::uuid;
+      $$;
+      CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$
+        SELECT COALESCE(NULLIF(auth.jwt() ->> 'role', ''), current_user::text);
+      $$;
+      GRANT EXECUTE ON FUNCTION auth.jwt() TO anon, authenticated, service_role, authenticator;
+      GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role, authenticator;
+      GRANT EXECUTE ON FUNCTION auth.role() TO anon, authenticated, service_role, authenticator;
+    `);
+
+    const mig02Core = fs.readFileSync(
+      path.join(ROOT, MIG06_MIGRATION_FILES[0]),
+      "utf8"
+    );
+    const mig02Rls = fs.readFileSync(
+      path.join(ROOT, MIG06_MIGRATION_FILES[1]),
+      "utf8"
+    );
+    await db.exec(mig02Core);
+    await db.exec(mig02Rls);
+
+    await db.exec(`
+      INSERT INTO auth.users (id, email, email_confirmed_at)
+      VALUES ('${CLIENT_UUID}', 'engineer@client.dz', now());
+      INSERT INTO public.profiles (id, email, name, role, status)
+      VALUES ('${CLIENT_UUID}', 'engineer@client.dz', 'Amina Benali', 'client', 'active');
+    `);
+
+    const inserted = await db.query<{
+      id: string;
+      status: string;
+      admin_notes: string | null;
+      updated_at: string;
+    }>(
+      `INSERT INTO public.feedback (user_id, user_email, user_name, category, rating, title, message, status)
+       VALUES ($1, 'engineer@client.dz', 'Amina Benali', 'bug_report', 4, 'Atomic rollback guard test', 'Detail', 'new')
+       RETURNING id, status, admin_notes, updated_at::text AS updated_at`,
+      [CLIENT_UUID]
+    );
+    const initial = inserted.rows[0];
+
+    // 1. Mutation A réussit ; trigger trg_feedback_set_updated_at calcule updated_at autoritatif
+    const mutA = await db.query<{
+      id: string;
+      status: string;
+      admin_notes: string | null;
+      updated_at: string;
+    }>(
+      `UPDATE public.feedback
+       SET status = 'reviewed', admin_notes = 'Write A'
+       WHERE id = $1 AND status = $2
+       RETURNING id, status, admin_notes, updated_at::text AS updated_at`,
+      [initial.id, initial.status]
+    );
+    expect(mutA.rows).toHaveLength(1);
+    const writtenA = mutA.rows[0];
+
+    // 2. Mutation concurrente B intervient avant le rollback de A
+    const mutB = await db.query<{
+      id: string;
+      status: string;
+      admin_notes: string | null;
+      updated_at: string;
+    }>(
+      `UPDATE public.feedback
+       SET status = 'in_progress', admin_notes = 'Concurrent B'
+       WHERE id = $1
+       RETURNING id, status, admin_notes, updated_at::text AS updated_at`,
+      [initial.id]
+    );
+    expect(mutB.rows).toHaveLength(1);
+
+    // 3. Rollback conditionnel de A avec version exacte écrite par A -> 0 ligne modifiée, B intact
+    const rbConflict = await db.query(
+      `UPDATE public.feedback
+       SET status = $1, admin_notes = $2
+       WHERE id = $3 AND status = $4 AND admin_notes = $5 AND updated_at = $6::timestamptz
+       RETURNING id, status, admin_notes, updated_at::text AS updated_at`,
+      [
+        initial.status,
+        initial.admin_notes,
+        initial.id,
+        writtenA.status,
+        writtenA.admin_notes,
+        writtenA.updated_at,
+      ]
+    );
+    expect(rbConflict.rows).toHaveLength(0);
+
+    const afterConflict = await db.query<{
+      status: string;
+      admin_notes: string | null;
+    }>(`SELECT status, admin_notes FROM public.feedback WHERE id = $1`, [
+      initial.id,
+    ]);
+    expect(afterConflict.rows[0].status).toBe("in_progress");
+    expect(afterConflict.rows[0].admin_notes).toBe("Concurrent B");
+
+    // 4. Rollback conditionnel sans concurrence (sur version exacte de B) -> 1 ligne restaurée
+    const rbSuccess = await db.query<{
+      id: string;
+      status: string;
+      admin_notes: string | null;
+    }>(
+      `UPDATE public.feedback
+       SET status = $1, admin_notes = $2
+       WHERE id = $3 AND status = $4 AND admin_notes = $5 AND updated_at = $6::timestamptz
+       RETURNING id, status, admin_notes`,
+      [
+        writtenA.status,
+        writtenA.admin_notes,
+        initial.id,
+        mutB.rows[0].status,
+        mutB.rows[0].admin_notes,
+        mutB.rows[0].updated_at,
+      ]
+    );
+    expect(rbSuccess.rows).toHaveLength(1);
+    expect(rbSuccess.rows[0].status).toBe("reviewed");
+    expect(rbSuccess.rows[0].admin_notes).toBe("Write A");
+
+    await db.close();
   });
 });

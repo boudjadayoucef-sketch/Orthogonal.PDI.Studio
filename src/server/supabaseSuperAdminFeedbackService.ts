@@ -52,6 +52,7 @@ export type Sa04FeedbackErrorCode =
   | "admin/forbidden-client-actor-override"
   | "admin/unverified-actor-session"
   | "admin/audit-write-failed"
+  | "admin/rollback-conflict"
   | "admin/rollback-failed"
   | "feedback/invalid-query"
   | "feedback/invalid-id"
@@ -67,19 +68,41 @@ export type Sa04FeedbackErrorCode =
   | "feedback/update-failed"
   | "server/supabase-database-unavailable";
 
+export interface Sa04FeedbackRollbackDiagnostic {
+  readonly feedbackId: string;
+  readonly action: string;
+  readonly outcome:
+    | "rollback_conflict"
+    | "rollback_db_error"
+    | "rollback_verification_failed"
+    | "missing_written_version";
+  readonly conflictCause?:
+    | "concurrent_mutation"
+    | "row_not_found"
+    | "unverified_zero_rows";
+  readonly expectedStatus: string;
+  readonly expectedUpdatedAt: string | null;
+  readonly observedStatus?: string | null;
+  readonly observedUpdatedAt?: string | null;
+  readonly dbError?: string;
+}
+
 export class SupabaseAdminFeedbackError extends Error {
   public readonly code: Sa04FeedbackErrorCode;
   public readonly statusCode: 400 | 403 | 404 | 409 | 503;
+  public readonly diagnostic?: Sa04FeedbackRollbackDiagnostic;
 
   constructor(
     code: Sa04FeedbackErrorCode,
     statusCode: 400 | 403 | 404 | 409 | 503,
-    message: string
+    message: string,
+    diagnostic?: Sa04FeedbackRollbackDiagnostic
   ) {
     super(message);
     this.name = "SupabaseAdminFeedbackError";
     this.code = code;
     this.statusCode = statusCode;
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -840,6 +863,14 @@ export function createSupabaseSuperAdminFeedbackService(
         );
       }
 
+      const writtenStatus: string = nextStatus;
+      const writtenAdminNotes: string | null = nextAdminNotes;
+      const writtenUpdatedAt =
+        typeof savedRecord.updated_at === "string" &&
+        savedRecord.updated_at.trim().length > 0
+          ? savedRecord.updated_at
+          : null;
+
       const actionName =
         statusChanged && notesChanged
           ? "feedback_triaged"
@@ -881,37 +912,164 @@ export function createSupabaseSuperAdminFeedbackService(
           previousStatus: prevStatus,
         };
       } catch (auditErr) {
-        // Compensation rollback stricte si l'audit échoue
-        const { error: rbErr } = await adminClient
+        // Compensation rollback conditionnelle (optimistic concurrency guard) :
+        // ne restaure l'état précédent que si la ligne contient encore exactement
+        // la version écrite par cette mutation (id + status + admin_notes + updated_at).
+        if (!writtenUpdatedAt) {
+          const diagnostic: Sa04FeedbackRollbackDiagnostic = {
+            feedbackId: cleanedId,
+            action: actionName,
+            outcome: "missing_written_version",
+            expectedStatus: writtenStatus,
+            expectedUpdatedAt: null,
+          };
+          console.error(
+            "[sa04-feedback] Rollback aborted: written updated_at version is missing.",
+            diagnostic
+          );
+          throw new SupabaseAdminFeedbackError(
+            "admin/rollback-failed",
+            503,
+            "Échec critique : la compensation après erreur d'audit est impossible sans horodatage de version vérifié.",
+            diagnostic
+          );
+        }
+
+        let rollbackQuery: any = adminClient
           .from("feedback")
           .update({
             status: prevStatus,
             admin_notes: prevNotes,
             updated_at: prevUpdatedAt ?? nowIso,
           })
-          .eq("id", cleanedId);
-
-        const { data: rbRow, error: rbReadErr } = await adminClient
-          .from("feedback")
-          .select("id, status, admin_notes")
           .eq("id", cleanedId)
-          .maybeSingle();
+          .eq("status", writtenStatus)
+          .eq("updated_at", writtenUpdatedAt);
 
-        const rbRec = (rbRow ?? null) as Record<string, unknown> | null;
-        const restored =
-          !rbErr &&
-          !rbReadErr &&
-          Boolean(rbRec) &&
-          String(rbRec!.status ?? "") === prevStatus &&
-          (typeof rbRec!.admin_notes === "string"
-            ? rbRec!.admin_notes
-            : null) === prevNotes;
+        if (writtenAdminNotes === null) {
+          rollbackQuery =
+            typeof rollbackQuery.is === "function"
+              ? rollbackQuery.is("admin_notes", null)
+              : rollbackQuery.eq("admin_notes", null);
+        } else {
+          rollbackQuery = rollbackQuery.eq("admin_notes", writtenAdminNotes);
+        }
 
-        if (!restored) {
+        if (typeof rollbackQuery.select === "function") {
+          rollbackQuery = rollbackQuery.select("id, status, admin_notes, updated_at");
+        }
+
+        const { data: rbData, error: rbErr } = await rollbackQuery;
+
+        if (rbErr) {
+          const diagnostic: Sa04FeedbackRollbackDiagnostic = {
+            feedbackId: cleanedId,
+            action: actionName,
+            outcome: "rollback_db_error",
+            expectedStatus: writtenStatus,
+            expectedUpdatedAt: writtenUpdatedAt,
+            dbError: sanitizeSupabaseAdminError(rbErr),
+          };
+          console.error(
+            "[sa04-feedback] Conditional rollback failed due to database error.",
+            diagnostic
+          );
           throw new SupabaseAdminFeedbackError(
             "admin/rollback-failed",
             503,
-            "Échec critique : la compensation après erreur d'audit n'a pas pu restaurer le retour utilisateur."
+            "Échec critique : la compensation après erreur d'audit n'a pas pu restaurer le retour utilisateur.",
+            diagnostic
+          );
+        }
+
+        const rbRows = Array.isArray(rbData)
+          ? (rbData as Array<Record<string, unknown>>)
+          : rbData
+            ? [rbData as Record<string, unknown>]
+            : [];
+
+        if (rbRows.length === 0) {
+          let conflictCause: Sa04FeedbackRollbackDiagnostic["conflictCause"] =
+            "unverified_zero_rows";
+          let observedStatus: string | null = null;
+          let observedUpdatedAt: string | null = null;
+
+          try {
+            const { data: probeRow, error: probeErr } = await adminClient
+              .from("feedback")
+              .select("id, status, updated_at")
+              .eq("id", cleanedId)
+              .maybeSingle();
+
+            if (!probeErr) {
+              const probeRec = (probeRow ?? null) as Record<string, unknown> | null;
+              if (!probeRec) {
+                conflictCause = "row_not_found";
+              } else {
+                conflictCause = "concurrent_mutation";
+                observedStatus =
+                  typeof probeRec.status === "string" ? probeRec.status : null;
+                observedUpdatedAt =
+                  typeof probeRec.updated_at === "string"
+                    ? probeRec.updated_at
+                    : null;
+              }
+            }
+          } catch {
+            // Diagnostic secondaire non bloquant : le conflit reste classifié fail-closed.
+          }
+
+          const diagnostic: Sa04FeedbackRollbackDiagnostic = {
+            feedbackId: cleanedId,
+            action: actionName,
+            outcome: "rollback_conflict",
+            conflictCause,
+            expectedStatus: writtenStatus,
+            expectedUpdatedAt: writtenUpdatedAt,
+            observedStatus,
+            observedUpdatedAt,
+          };
+          console.error(
+            "[sa04-feedback] Conditional rollback skipped due to concurrent mutation or missing row.",
+            diagnostic
+          );
+          throw new SupabaseAdminFeedbackError(
+            "admin/rollback-conflict",
+            503,
+            "Conflit de concurrence lors de la compensation après échec d'audit : la version actuelle du retour a été préservée sans écrasement.",
+            diagnostic
+          );
+        }
+
+        const rbRec = rbRows[0];
+        const restored =
+          rbRows.length === 1 &&
+          String(rbRec.id ?? "") === cleanedId &&
+          String(rbRec.status ?? "") === prevStatus &&
+          (typeof rbRec.admin_notes === "string" ? rbRec.admin_notes : null) ===
+            prevNotes;
+
+        if (!restored) {
+          const diagnostic: Sa04FeedbackRollbackDiagnostic = {
+            feedbackId: cleanedId,
+            action: actionName,
+            outcome: "rollback_verification_failed",
+            expectedStatus: writtenStatus,
+            expectedUpdatedAt: writtenUpdatedAt,
+            observedStatus:
+              typeof rbRec.status === "string" ? rbRec.status : null,
+            observedUpdatedAt:
+              typeof rbRec.updated_at === "string" ? rbRec.updated_at : null,
+          };
+          console.error(
+            "[sa04-feedback] Conditional rollback returned an unexpected post-compensation state.",
+            diagnostic
+          );
+          throw new SupabaseAdminFeedbackError(
+            "admin/rollback-failed",
+            503,
+            "Échec critique : la compensation après erreur d'audit n'a pas pu restaurer le retour utilisateur.",
+            diagnostic
           );
         }
 
