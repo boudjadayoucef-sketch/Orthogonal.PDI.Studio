@@ -1,0 +1,109 @@
+name: COM-04 — PostgreSQL 17 Native Migration Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'supabase/migrations/20261216000100_com04_announcement_notification_receipts.sql'
+      - 'src/security/tests/com04Postgres17Native.spec.ts'
+      - '.github/workflows/com04-pg17-validation.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'supabase/migrations/20261216000100_com04_announcement_notification_receipts.sql'
+      - 'src/security/tests/com04Postgres17Native.spec.ts'
+      - '.github/workflows/com04-pg17-validation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  com04-pg17-native:
+    name: COM-04 Native PostgreSQL 17 — migration security and integrity
+    runs-on: ubuntu-latest
+    env:
+      PG17_IMAGE: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+      PG17_CONTAINER: com04-pg17-isolated
+      PG17_DATABASE: com04_pg17_isolated
+      PG17_USER: postgres
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Start isolated PostgreSQL 17 with ephemeral credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          PG_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$PG_PASSWORD"
+          PG_URL="postgres://$PG17_USER:$PG_PASSWORD@127.0.0.1:5432/$PG17_DATABASE"
+          echo "::add-mask::$PG_URL"
+          echo "COM04_PG17_TEST_URL=$PG_URL" >> "$GITHUB_ENV"
+          docker pull "$PG17_IMAGE"
+          IMAGE_ID="$(docker image inspect --format='{{.Id}}' "$PG17_IMAGE")"
+          test -n "$IMAGE_ID"
+          docker rm -f "$PG17_CONTAINER" >/dev/null 2>&1 || true
+          docker run -d --name "$PG17_CONTAINER" -p 127.0.0.1:5432:5432 \
+            -e "POSTGRES_USER=$PG17_USER" -e "POSTGRES_DB=$PG17_DATABASE" \
+            -e "POSTGRES_PASSWORD=$PG_PASSWORD" "$PG17_IMAGE" >/dev/null
+          DEADLINE=$((SECONDS + 60))
+          until docker exec "$PG17_CONTAINER" pg_isready -U "$PG17_USER" -d "$PG17_DATABASE" >/dev/null 2>&1; do
+            if (( SECONDS >= DEADLINE )); then
+              docker logs "$PG17_CONTAINER"
+              echo "::error::PostgreSQL 17 readiness timeout."
+              exit 1
+            fi
+            sleep 1
+          done
+          VERSION="$(docker exec "$PG17_CONTAINER" psql -U "$PG17_USER" -d "$PG17_DATABASE" -tAc 'SELECT version();')"
+          printf '%s\n' "$VERSION" | grep -qE '^PostgreSQL 17\.'
+          {
+            echo "PostgreSQL 17 native engine: PASS"
+            echo "Pinned image: $PG17_IMAGE"
+            echo "Image ID: $IMAGE_ID"
+            echo "Version: $VERSION"
+          } | tee artifacts/com04-pg17-validation.log
+
+      - name: Run COM-04 native migration tests (strict mode)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$COM04_PG17_TEST_URL"
+          npx vitest run src/security/tests/com04Postgres17Native.spec.ts --reporter=verbose 2>&1 | \
+            sed -E 's#postgres://[^@[:space:]]+@#postgres://[REDACTED]@#g' | \
+            tee -a artifacts/com04-pg17-validation.log
+
+      - name: Cleanup isolated PostgreSQL container
+        if: always()
+        run: docker rm -f "$PG17_CONTAINER" >/dev/null 2>&1 || true
+
+      - name: Verify report contains no connection credentials
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f artifacts/com04-pg17-validation.log ] && grep -Eqi 'postgres://[^[:space:]]+:[^@[:space:]]+@' artifacts/com04-pg17-validation.log; then
+            echo "::error::Credential-like PostgreSQL URL found in report."
+            exit 1
+          fi
+
+      - name: Upload redacted validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: com04-postgresql-17-validation-report
+          path: artifacts/com04-pg17-validation.log
+          if-no-files-found: warn
+          retention-days: 14
