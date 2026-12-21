@@ -1,0 +1,142 @@
+name: SA-04 Lot 03 — Native PostgreSQL 17 Feedback Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'supabase/migrations/20261123000100_mig02_supabase_core_schema.sql'
+      - 'supabase/migrations/20261123000200_mig02_supabase_rls_and_security.sql'
+      - 'supabase/migrations/20261123000300_mig02_fix01_security_definer_service_role_guard.sql'
+      - 'src/security/tests/sa04FeedbackPostgres17Native.spec.ts'
+      - '.github/workflows/sa04-feedback-pg17-validation.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'supabase/migrations/20261123000100_mig02_supabase_core_schema.sql'
+      - 'supabase/migrations/20261123000200_mig02_supabase_rls_and_security.sql'
+      - 'supabase/migrations/20261123000300_mig02_fix01_security_definer_service_role_guard.sql'
+      - 'src/security/tests/sa04FeedbackPostgres17Native.spec.ts'
+      - '.github/workflows/sa04-feedback-pg17-validation.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  sa04-feedback-pg17-native:
+    name: SA-04 Lot 03 Native PostgreSQL 17 — Feedback invariants & FIX-01 rollback
+    runs-on: ubuntu-latest
+    env:
+      # Image officielle postgres:17-alpine épinglée par digest SHA-256 (identique à COM-04)
+      PG17_IMAGE: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+      PG17_CONTAINER: sa04-feedback-pg17-isolated
+      PG17_DATABASE: sa04_feedback_pg17_isolated
+      PG17_USER: postgres
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Start isolated PostgreSQL 17 with ephemeral credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          PG_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$PG_PASSWORD"
+          PG_URL="postgres://$PG17_USER:$PG_PASSWORD@127.0.0.1:5432/$PG17_DATABASE"
+          echo "::add-mask::$PG_URL"
+          echo "SA04_PG17_EPHEMERAL_PW=$PG_PASSWORD" >> "$GITHUB_ENV"
+          echo "SA04_PG17_TEST_URL=$PG_URL" >> "$GITHUB_ENV"
+
+          docker pull "$PG17_IMAGE"
+          IMAGE_ID="$(docker image inspect --format='{{.Id}}' "$PG17_IMAGE")"
+          test -n "$IMAGE_ID"
+          docker rm -f "$PG17_CONTAINER" >/dev/null 2>&1 || true
+          docker run -d --name "$PG17_CONTAINER" -p 127.0.0.1:5432:5432 \
+            -e "POSTGRES_USER=$PG17_USER" -e "POSTGRES_DB=$PG17_DATABASE" \
+            -e "POSTGRES_PASSWORD=$PG_PASSWORD" "$PG17_IMAGE" >/dev/null
+
+          DEADLINE=$((SECONDS + 60))
+          until docker exec "$PG17_CONTAINER" pg_isready -U "$PG17_USER" -d "$PG17_DATABASE" >/dev/null 2>&1 \
+            && [ "$(docker exec "$PG17_CONTAINER" psql -U "$PG17_USER" -d "$PG17_DATABASE" -tAc 'SELECT 1;' 2>/dev/null || true)" = "1" ]; do
+            if (( SECONDS >= DEADLINE )); then
+              docker logs "$PG17_CONTAINER"
+              echo "::error::PostgreSQL 17 readiness timeout."
+              exit 1
+            fi
+            sleep 1
+          done
+
+          VERSION="$(docker exec "$PG17_CONTAINER" psql -U "$PG17_USER" -d "$PG17_DATABASE" -tAc 'SELECT version();')"
+          if ! printf '%s\n' "$VERSION" | grep -qE '^PostgreSQL 17\.'; then
+            echo "::error::Expected PostgreSQL 17 engine, got: $VERSION"
+            exit 1
+          fi
+
+          {
+            echo "PostgreSQL 17 native engine: PASS"
+            echo "Container: $PG17_CONTAINER"
+            echo "Database: $PG17_DATABASE"
+            echo "Pinned image: $PG17_IMAGE"
+            echo "Image ID: $IMAGE_ID"
+            echo "Version: $VERSION"
+          } | tee artifacts/sa04-feedback-pg17-validation.log
+
+      - name: Run SA-04 Feedback native PostgreSQL 17 tests (strict mode)
+        shell: bash
+        env:
+          SA04_PG17_STRICT: "1"
+        run: |
+          set -euo pipefail
+          if [ -z "${SA04_PG17_TEST_URL:-}" ]; then
+            echo "::error::SA04_PG17_TEST_URL is required in strict mode."
+            exit 1
+          fi
+
+          npx vitest run src/security/tests/sa04FeedbackPostgres17Native.spec.ts --reporter=verbose 2>&1 | \
+            sed -E 's#postgres://[^@[:space:]]+@#postgres://[REDACTED]@#g' | \
+            tee -a artifacts/sa04-feedback-pg17-validation.log
+
+          if grep -Eq '[0-9]+ skipped' artifacts/sa04-feedback-pg17-validation.log; then
+            echo "::error::Skipped tests detected in strict native PostgreSQL 17 validation."
+            exit 1
+          fi
+
+      - name: Cleanup isolated PostgreSQL container
+        if: always()
+        run: docker rm -f "$PG17_CONTAINER" >/dev/null 2>&1 || true
+
+      - name: Verify report contains no connection credentials
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f artifacts/sa04-feedback-pg17-validation.log ]; then
+            if grep -Eqi 'postgres://[^[:space:]]+:[^@[:space:]]+@' artifacts/sa04-feedback-pg17-validation.log; then
+              echo "::error::Credential-like PostgreSQL URL found in report."
+              exit 1
+            fi
+            if [ -n "${SA04_PG17_EPHEMERAL_PW:-}" ] && grep -Fq "$SA04_PG17_EPHEMERAL_PW" artifacts/sa04-feedback-pg17-validation.log; then
+              echo "::error::Ephemeral PostgreSQL password found in report."
+              exit 1
+            fi
+          fi
+
+      - name: Upload redacted validation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sa04-feedback-postgresql-17-validation-report
+          path: artifacts/sa04-feedback-pg17-validation.log
+          if-no-files-found: warn
+          retention-days: 14
