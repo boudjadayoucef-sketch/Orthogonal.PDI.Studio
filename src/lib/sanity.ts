@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * ORTHOGONAL PD&I STUDIO — SA-04 LOT 04-B1 (R1)
+ * ORTHOGONAL PD&I STUDIO — SA-04 LOT 04 (FIX-02)
  * Client public lecture seule des annonces Sanity CMS via proxy API serveur.
  *
  * Garanties strictes :
@@ -8,10 +8,7 @@
  *   `*.api.sanity.io` ou `*.apicdn.sanity.io`.
  * - Zéro donnée factice, zéro référence héritée externe, zéro fallback simulé.
  * - Zéro token privé, zéro mutation, zéro journalisation sensible.
- * - Raccordement serveur cible (Lot 04-B2) : `GET /api/public/announcements`.
- *   Avant implémentation du Lot 04-B2, l'appel par défaut retourne un état
- *   explicite `unavailable` (`sanity/proxy-not-implemented`) sans simuler de
- *   réponse serveur.
+ * - Raccordé au proxy serveur canonique `GET /api/public/announcements`.
  * ============================================================================
  */
 
@@ -24,11 +21,13 @@ import {
 } from "../pdi/superadmin/sa04SanityFoundation";
 
 export type {
+  SanityAnnouncementPriority,
   SanityAnnouncementStatus,
   SanityAnnouncementTag,
   SanityClassifiedError,
   SanityErrorCode,
   SanityPublicAnnouncement,
+  SanityPublicAnnouncementImage,
   SanityPublicAnnouncementsApiResponse,
   SanityPublicAnnouncementsReadResult,
   SanityPublicReadStatus,
@@ -38,56 +37,72 @@ export const SANITY_PUBLIC_ANNOUNCEMENTS_PROXY_PATH =
   SA04_SANITY_PUBLIC_PROXY_PATH;
 
 /**
- * Drapeau statique Lot 04-B1 : le proxy serveur `GET /api/public/announcements`
- * n'est pas encore implémenté (prévu en Lot 04-B2).
+ * Drapeau de disponibilité du proxy public `GET /api/public/announcements`.
+ * Activé après réconciliation complète du contrat serveur/client (SA-04 Lot 04 FIX-02),
+ * validation du montage serveur dans `server.ts`, et couverture contractuelle stricte.
  */
-export const SANITY_PUBLIC_PROXY_READY_FOR_B2 = false as const;
+export const SANITY_PUBLIC_PROXY_READY_FOR_B2 = true as const;
 
 export interface GetSanityAnnouncementsOptions {
   /**
    * Implémentation fetch injectable pour les tests unitaires/contrats.
-   * Si absente en Lot 04-B1, aucun appel réseau vers une route inexistante
-   * n'est déclenché et un état `unavailable` explicite est retourné.
    */
   readonly fetchImpl?: typeof fetch;
   /**
-   * Permet aux tests ou au raccordement B2 d'activer explicitement l'appel HTTP
-   * vers `GET /api/public/announcements`.
+   * Permet de désactiver explicitement l'appel proxy (`false`) pour forcer un
+   * fallback contrôlé `unavailable` sans requête réseau ni données factices.
    */
   readonly proxyEnabled?: boolean;
   readonly endpoint?: string;
 }
 
+function sanitizePublicAnnouncementList(
+  items: readonly unknown[]
+): SanityPublicAnnouncement[] {
+  const sanitized: SanityPublicAnnouncement[] = [];
+  for (const item of items) {
+    const normalized = normalizePublicSanityAnnouncement(item);
+    if (normalized) {
+      sanitized.push(normalized);
+    }
+  }
+  return sanitized;
+}
+
 /**
- * Lit les annonces publiques publiées via le futur proxy serveur
+ * Lit les annonces publiques publiées via le proxy serveur canonique
  * `GET /api/public/announcements`.
  *
  * Distingue strictement :
- * - `unavailable` : proxy B2 non encore raccordé ;
+ * - `unavailable` : proxy explicitement désactivé (`proxyEnabled: false`) ;
  * - `unconfigured` : proxy actif mais Sanity non configuré côté serveur ;
- * - `empty` : Sanity configuré, 0 annonce publiée ;
- * - `available` : >= 1 annonce publiée valide ;
+ * - `empty` : Sanity configuré, 0 annonce publiée valide ;
+ * - `available` : >= 1 annonce publiée valide dans `featured`, `footer` ou `announcements` ;
  * - `error` : erreur réseau, HTTP 401/403/429/5xx ou réponse invalide (non masquée).
  */
 export async function getSanityAnnouncements(
   options: GetSanityAnnouncementsOptions = {}
 ): Promise<SanityPublicAnnouncementsReadResult> {
-  const hasInjectedFetch = typeof options.fetchImpl === "function";
   const shouldAttemptFetch =
-    options.proxyEnabled === true ||
-    (options.proxyEnabled !== false && hasInjectedFetch);
+    options.proxyEnabled === false
+      ? false
+      : options.proxyEnabled === true ||
+        SANITY_PUBLIC_PROXY_READY_FOR_B2 ||
+        typeof options.fetchImpl === "function";
 
-  if (!shouldAttemptFetch && !SANITY_PUBLIC_PROXY_READY_FOR_B2) {
+  if (!shouldAttemptFetch) {
     return {
       status: "unavailable",
       isConfigured: false,
+      featured: [],
+      footer: [],
       announcements: [],
       error: {
         code: "sanity/proxy-not-implemented",
         httpStatus: null,
         retryable: false,
         message:
-          "Public Sanity announcements proxy GET /api/public/announcements is not yet available (pending Lot 04-B2).",
+          "Public Sanity announcements proxy GET /api/public/announcements is disabled by client options.",
       },
     };
   }
@@ -97,6 +112,8 @@ export async function getSanityAnnouncements(
     return {
       status: "error",
       isConfigured: false,
+      featured: [],
+      footer: [],
       announcements: [],
       error: {
         code: "sanity/network-error",
@@ -122,6 +139,8 @@ export async function getSanityAnnouncements(
     return {
       status: "error",
       isConfigured: true,
+      featured: [],
+      footer: [],
       announcements: [],
       error: {
         code: "sanity/network-error",
@@ -148,6 +167,8 @@ export async function getSanityAnnouncements(
     return {
       status: "error",
       isConfigured: response.status !== 503,
+      featured: [],
+      footer: [],
       announcements: [],
       error: classifySanityHttpError(response.status, serverMsg),
     };
@@ -157,6 +178,8 @@ export async function getSanityAnnouncements(
     return {
       status: "error",
       isConfigured: false,
+      featured: [],
+      footer: [],
       announcements: [],
       error: {
         code: "sanity/invalid-response",
@@ -171,37 +194,58 @@ export async function getSanityAnnouncements(
     return {
       status: "unconfigured",
       isConfigured: false,
+      featured: [],
+      footer: [],
       announcements: [],
       error: null,
     };
   }
 
-  if (!Array.isArray(body.announcements)) {
+  const hasFeatured = body.featured !== undefined;
+  const hasFooter = body.footer !== undefined;
+  const hasAnnouncements = body.announcements !== undefined;
+
+  if (
+    (hasFeatured && !Array.isArray(body.featured)) ||
+    (hasFooter && !Array.isArray(body.footer)) ||
+    (hasAnnouncements && !Array.isArray(body.announcements)) ||
+    (!hasFeatured && !hasFooter && !hasAnnouncements)
+  ) {
     return {
       status: "error",
       isConfigured: true,
+      featured: [],
+      footer: [],
       announcements: [],
       error: {
         code: "sanity/invalid-response",
         httpStatus: response.status,
         retryable: false,
-        message: "Public announcements payload is missing an announcements array.",
+        message: "Public announcements payload has invalid or missing channel arrays.",
       },
     };
   }
 
-  const sanitizedAnnouncements: SanityPublicAnnouncement[] = [];
-  for (const item of body.announcements) {
-    const normalized = normalizePublicSanityAnnouncement(item);
-    if (normalized) {
-      sanitizedAnnouncements.push(normalized);
-    }
-  }
+  const rawFeatured = Array.isArray(body.featured) ? body.featured : [];
+  const rawFooter = Array.isArray(body.footer)
+    ? body.footer
+    : Array.isArray(body.announcements)
+      ? body.announcements
+      : [];
+  const rawAnnouncements = Array.isArray(body.announcements)
+    ? body.announcements
+    : rawFooter;
 
-  if (sanitizedAnnouncements.length === 0) {
+  const featured = sanitizePublicAnnouncementList(rawFeatured);
+  const footer = sanitizePublicAnnouncementList(rawFooter);
+  const announcements = sanitizePublicAnnouncementList(rawAnnouncements);
+
+  if (featured.length === 0 && footer.length === 0 && announcements.length === 0) {
     return {
       status: "empty",
       isConfigured: true,
+      featured: [],
+      footer: [],
       announcements: [],
       error: null,
     };
@@ -210,7 +254,9 @@ export async function getSanityAnnouncements(
   return {
     status: "available",
     isConfigured: true,
-    announcements: sanitizedAnnouncements,
+    featured,
+    footer,
+    announcements,
     error: null,
   };
 }

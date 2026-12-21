@@ -27,6 +27,21 @@ export const SA04_SANITY_ANNOUNCEMENT_TAGS = [
 export type SanityAnnouncementTag =
   (typeof SA04_SANITY_ANNOUNCEMENT_TAGS)[number];
 
+export const SA04_SANITY_ANNOUNCEMENT_PRIORITIES = [
+  "normal",
+  "important",
+  "urgent",
+] as const;
+
+export type SanityAnnouncementPriority =
+  (typeof SA04_SANITY_ANNOUNCEMENT_PRIORITIES)[number];
+
+export interface SanityPublicAnnouncementImage {
+  readonly url: string;
+  readonly alt?: string;
+  readonly caption?: string;
+}
+
 export type SanityPublicReadStatus =
   | "unconfigured"
   | "unavailable"
@@ -57,8 +72,6 @@ export interface SanityClassifiedError {
 
 /**
  * Contrat applicatif cible d'une annonce Sanity (lecture complète ou admin).
- * Les champs effectivement présents dans le dataset Sanity distant seront
- * mappés côté serveur lors du Lot 04-B2.
  */
 export interface SanityAnnouncementRecord {
   readonly id: string;
@@ -74,17 +87,21 @@ export interface SanityAnnouncementRecord {
 }
 
 /**
- * Projection publique stricte (contenus publiés uniquement, aucun brouillon).
+ * Projection publique canonique (contenus publiés uniquement, aucun brouillon,
+ * aucun identifiant Sanity interne ni métadonnée d'administration).
+ * `slug` constitue l'identifiant public canonique.
  */
 export interface SanityPublicAnnouncement {
-  readonly id: string;
   readonly title: string;
   readonly slug: string;
   readonly tag: SanityAnnouncementTag;
   readonly status: "published";
   readonly content: string;
-  readonly author: string | null;
-  readonly publishedAt: string | null;
+  readonly priority: SanityAnnouncementPriority;
+  readonly images: readonly SanityPublicAnnouncementImage[];
+  readonly videoUrl?: string;
+  readonly author?: string | null;
+  readonly publishedAt?: string | null;
 }
 
 export interface SanityAnnouncementCreatePayload {
@@ -108,26 +125,31 @@ export interface SanityAnnouncementUpdatePayload {
 export interface SanityPublicAnnouncementsReadResult {
   readonly status: SanityPublicReadStatus;
   readonly isConfigured: boolean;
+  readonly featured: readonly SanityPublicAnnouncement[];
+  readonly footer: readonly SanityPublicAnnouncement[];
   readonly announcements: readonly SanityPublicAnnouncement[];
   readonly error: SanityClassifiedError | null;
 }
 
 /**
- * Contrat de réponse attendu du futur proxy serveur `GET /api/public/announcements`
- * (implémentation prévue dans le Lot 04-B2).
+ * Contrat de réponse canonique du proxy serveur `GET /api/public/announcements`
+ * (réconcilié entre le serveur B2, le client public B1 et la vitrine marketing).
+ * `announcements` est préservé comme alias de compatibilité de `footer`.
  */
 export type SanityPublicAnnouncementsApiResponse =
   | {
       readonly ok: true;
       readonly status: "unconfigured" | "empty" | "available";
       readonly isConfigured: boolean;
+      readonly featured: readonly SanityPublicAnnouncement[];
+      readonly footer: readonly SanityPublicAnnouncement[];
       readonly announcements: readonly SanityPublicAnnouncement[];
       readonly generatedAt?: string;
     }
   | {
       readonly ok: false;
       readonly status?: "unavailable" | "error";
-      readonly code: SanityErrorCode;
+      readonly code: SanityErrorCode | "public/announcements-unavailable";
       readonly error: string;
     };
 
@@ -732,9 +754,86 @@ export function classifySanityHttpError(
   };
 }
 
+export function isValidSanityAnnouncementPriority(
+  value: unknown
+): value is SanityAnnouncementPriority {
+  return (
+    typeof value === "string" &&
+    (SA04_SANITY_ANNOUNCEMENT_PRIORITIES as readonly string[]).includes(value)
+  );
+}
+
+function isSafePublicHttpsUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 2048 ||
+    CONTROL_CHARS_REGEX.test(trimmed) ||
+    containsSensitiveSecretPattern(trimmed)
+  ) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function normalizeOptionalPublicText(
+  value: unknown,
+  maxLength: number
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > maxLength ||
+    CONTROL_CHARS_REGEX.test(trimmed) ||
+    TITLE_DISALLOWED_HTML_REGEX.test(trimmed) ||
+    containsSensitiveSecretPattern(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function normalizePublicAnnouncementImages(
+  rawImages: unknown
+): readonly SanityPublicAnnouncementImage[] | null {
+  if (rawImages === undefined) {
+    return [];
+  }
+  if (!Array.isArray(rawImages)) {
+    return null;
+  }
+  const normalized: SanityPublicAnnouncementImage[] = [];
+  for (const entry of rawImages) {
+    if (!isPlainRecord(entry) || !isSafePublicHttpsUrl(entry.url)) {
+      continue;
+    }
+    const alt = normalizeOptionalPublicText(entry.alt, 200);
+    const caption = normalizeOptionalPublicText(entry.caption, 300);
+    normalized.push({
+      url: entry.url.trim(),
+      ...(alt ? { alt } : {}),
+      ...(caption ? { caption } : {}),
+    });
+  }
+  return normalized;
+}
+
 /**
  * Valide et normalise une annonce publique reçue du proxy `/api/public/announcements`.
- * Rejette tout brouillon (`drafts.*`, `status !== "published"`) ou champ invalide.
+ *
+ * Garanties strictes :
+ * - Requiert explicitement `status === "published"` (ne fabrique jamais ce statut).
+ * - Rejette tout brouillon (`drafts.*`, `status !== "published"`, `nativeState !== "published"`,
+ *   annonce archivée) ou champ invalide.
+ * - N'exige ni n'expose aucun identifiant interne (`id`, `_id`, révisions, `distribution`) :
+ *   `slug` est l'identifiant public canonique.
  */
 export function normalizePublicSanityAnnouncement(
   raw: unknown
@@ -743,13 +842,28 @@ export function normalizePublicSanityAnnouncement(
     return null;
   }
 
-  const rawId = typeof raw.id === "string" ? raw.id : raw._id;
-  const idCheck = validateSanityDocumentId(rawId);
-  if (!idCheck.ok) {
+  // Défense en profondeur : rejeter toute fuite potentielle de brouillon ou d'archive
+  for (const candidateId of [raw.id, raw._id]) {
+    if (
+      typeof candidateId === "string" &&
+      candidateId.trim().toLowerCase().startsWith("drafts.")
+    ) {
+      return null;
+    }
+  }
+  if (raw.nativeState !== undefined && raw.nativeState !== "published") {
+    return null;
+  }
+  if (
+    raw.archivedAt !== undefined &&
+    raw.archivedAt !== null &&
+    raw.archivedAt !== ""
+  ) {
     return null;
   }
 
-  if (raw.status !== undefined && raw.status !== "published") {
+  // Statut de publication strictement vérifié (jamais inventé si absent ou inconnu)
+  if (raw.status !== "published") {
     return null;
   }
 
@@ -763,30 +877,56 @@ export function normalizePublicSanityAnnouncement(
     return null;
   }
 
-  const rawSlug =
-    typeof raw.slug === "string" && raw.slug.trim().length > 0
-      ? raw.slug
-      : idCheck.data.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  const slugCheck = validateSanityAnnouncementSlug(rawSlug);
+  const slugCheck = validateSanityAnnouncementSlug(raw.slug);
   if (!slugCheck.ok) {
     return null;
   }
 
-  const tag: SanityAnnouncementTag = isValidSanityAnnouncementTag(raw.tag)
-    ? raw.tag
-    : "info";
+  if (!isValidSanityAnnouncementTag(raw.tag)) {
+    return null;
+  }
+
+  let priority: SanityAnnouncementPriority = "normal";
+  if (raw.priority !== undefined) {
+    if (!isValidSanityAnnouncementPriority(raw.priority)) {
+      return null;
+    }
+    priority = raw.priority;
+  }
+
+  const images = normalizePublicAnnouncementImages(raw.images);
+  if (images === null) {
+    return null;
+  }
+
+  let videoUrl: string | undefined;
+  if (raw.videoUrl !== undefined && raw.videoUrl !== null && raw.videoUrl !== "") {
+    if (!isSafePublicHttpsUrl(raw.videoUrl)) {
+      return null;
+    }
+    videoUrl = raw.videoUrl.trim();
+  }
 
   const authorCheck = validateSanityAnnouncementAuthor(raw.author);
+  if (!authorCheck.ok) {
+    return null;
+  }
+
   const dateCheck = validateSanityIsoDate(raw.publishedAt, "publishedAt");
+  if (!dateCheck.ok) {
+    return null;
+  }
 
   return {
-    id: idCheck.data,
     title: titleCheck.data,
     slug: slugCheck.data,
-    tag,
+    tag: raw.tag,
     status: "published",
     content: contentCheck.data,
-    author: authorCheck.ok ? authorCheck.data : null,
-    publishedAt: dateCheck.ok ? dateCheck.data : null,
+    priority,
+    images,
+    ...(videoUrl ? { videoUrl } : {}),
+    author: authorCheck.data,
+    publishedAt: dateCheck.data,
   };
 }

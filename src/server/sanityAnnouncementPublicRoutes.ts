@@ -1,14 +1,41 @@
 import express from "express";
-import type { SanityAnnouncementService } from "./sanityAnnouncementService.js";
+import type {
+  SanityPublicAnnouncement,
+  SanityPublicAnnouncementsApiResponse,
+} from "../pdi/superadmin/sa04SanityFoundation.js";
+import type {
+  AnnouncementSummary,
+  SanityAnnouncementService,
+} from "./sanityAnnouncementService.js";
+import { SanityServerError } from "./sanityClient.js";
 
 export interface SanityAnnouncementPublicRouterOptions {
   readonly service: Pick<SanityAnnouncementService, "listPublishedAnnouncements" | "resolveMediaAsset">;
 }
 
+type VerifiedPublishedAnnouncement = AnnouncementSummary & {
+  readonly status: "published";
+  readonly nativeState: "published";
+};
+
 function isWithinSchedule(startsAt?: string, endsAt?: string, now = Date.now()): boolean {
   if (startsAt && Date.parse(startsAt) > now) return false;
   if (endsAt && Date.parse(endsAt) <= now) return false;
   return true;
+}
+
+function isEligiblePublicAnnouncement(
+  item: AnnouncementSummary,
+  now: number
+): item is VerifiedPublishedAnnouncement {
+  return (
+    item.status === "published" &&
+    item.nativeState === "published" &&
+    !item.id.trim().toLowerCase().startsWith("drafts.") &&
+    !item.archivedAt &&
+    item.distribution.audience.type === "all" &&
+    isWithinSchedule(item.distribution.startsAt, item.distribution.endsAt, now)
+  );
 }
 
 function priorityRank(priority: string): number {
@@ -29,15 +56,13 @@ export function createSanityAnnouncementPublicRouter(
     try {
       const rows = await options.service.listPublishedAnnouncements();
       const now = Date.now();
-      const eligible = rows.filter((item) =>
-        item.status === "published" &&
-        item.nativeState === "published" &&
-        !item.archivedAt &&
-        item.distribution.audience.type === "all" &&
-        isWithinSchedule(item.distribution.startsAt, item.distribution.endsAt, now)
+      const eligible = rows.filter((item): item is VerifiedPublishedAnnouncement =>
+        isEligiblePublicAnnouncement(item, now)
       );
 
-      const toPublicItem = async (item: (typeof eligible)[number]) => {
+      const toPublicItem = async (
+        item: VerifiedPublishedAnnouncement
+      ): Promise<SanityPublicAnnouncement> => {
         const images = await Promise.all(item.editorialMedia.images.map(async (media) => {
           try {
             const asset = await options.service.resolveMediaAsset(media.assetId);
@@ -52,10 +77,12 @@ export function createSanityAnnouncementPublicRouter(
             return null;
           }
         }));
+        const verifiedStatus: "published" = item.status;
         return {
           title: item.title,
           slug: item.slug,
           tag: item.tag,
+          status: verifiedStatus,
           content: item.content,
           priority: item.distribution.priority,
           images: images.filter((image): image is NonNullable<typeof image> => image !== null),
@@ -65,7 +92,9 @@ export function createSanityAnnouncementPublicRouter(
         };
       };
 
-      const selectChannel = async (channel: "featured" | "footer") => {
+      const selectChannel = async (
+        channel: "featured" | "footer"
+      ): Promise<SanityPublicAnnouncement[]> => {
         const selected = eligible.filter((item) => item.distribution.channels.includes(channel));
         selected.sort((a, b) =>
           priorityRank(b.distribution.priority) - priorityRank(a.distribution.priority) ||
@@ -78,14 +107,35 @@ export function createSanityAnnouncementPublicRouter(
         selectChannel("featured"),
         selectChannel("footer"),
       ]);
-      // Preserve the original announcements field as a footer compatibility alias.
-      return res.json({ ok: true, featured, footer, announcements: footer });
-    } catch {
-      return res.status(503).json({
+      const payload: SanityPublicAnnouncementsApiResponse = {
+        ok: true,
+        status: featured.length > 0 || footer.length > 0 ? "available" : "empty",
+        isConfigured: true,
+        featured,
+        footer,
+        // Preserve the original announcements field as a footer compatibility alias.
+        announcements: footer,
+      };
+      return res.json(payload);
+    } catch (error) {
+      res.setHeader("Cache-Control", "no-store");
+      if (error instanceof SanityServerError && error.code === "sanity/unconfigured") {
+        const unconfiguredPayload: SanityPublicAnnouncementsApiResponse = {
+          ok: true,
+          status: "unconfigured",
+          isConfigured: false,
+          featured: [],
+          footer: [],
+          announcements: [],
+        };
+        return res.json(unconfiguredPayload);
+      }
+      const errorPayload: SanityPublicAnnouncementsApiResponse = {
         ok: false,
         code: "public/announcements-unavailable",
         error: "Announcements are temporarily unavailable.",
-      });
+      };
+      return res.status(503).json(errorPayload);
     }
   });
 

@@ -11,14 +11,18 @@
  * ============================================================================
  */
 
+import express from "express";
 import fs from "node:fs";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getSanityAnnouncements,
   SANITY_PUBLIC_ANNOUNCEMENTS_PROXY_PATH,
   SANITY_PUBLIC_PROXY_READY_FOR_B2,
 } from "../../lib/sanity";
+import { createSanityAnnouncementPublicRouter } from "../../server/sanityAnnouncementPublicRoutes";
+import { createSanityAnnouncementService } from "../../server/sanityAnnouncementService";
+import { SanityServerError, type SanityGateway } from "../../server/sanityClient";
 import {
   classifySanityHttpError,
   isValidSanityAnnouncementStatus,
@@ -44,6 +48,31 @@ import {
 import { verifyProductionConfig } from "../sec01SecurityService";
 
 const ROOT = process.cwd();
+const testServers: Array<{
+  close(callback: (error?: Error) => void): void;
+  closeAllConnections(): void;
+}> = [];
+
+afterEach(() => {
+  for (const server of testServers.splice(0)) {
+    server.closeAllConnections();
+    server.close(() => undefined);
+  }
+});
+
+async function startPublicRouterServer(app: express.Express): Promise<string> {
+  const server = app.listen(0);
+  testServers.push(server);
+  await new Promise<void>((resolve, reject) => {
+    server.once("listening", resolve);
+    server.once("error", reject);
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("Test server did not bind a TCP port.");
+  }
+  return `http://127.0.0.1:${address.port}`;
+}
 
 function makeJsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -229,18 +258,33 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
   });
 
   // =========================================================================
-  // 2. CLIENT PUBLIC LECTURE SEULE (src/lib/sanity.ts)
+  // 2. CLIENT PUBLIC LECTURE SEULE & RÉCONCILIATION B1/B2 (src/lib/sanity.ts)
   // =========================================================================
-  describe("2. Client public proxy-only (sans fallback fictif, sans masquage d'erreur)", () => {
-    it("retourne un état explicite 'unavailable' avant le raccordement B2 sans appel externe ni données démo", async () => {
+  describe("2. Client public proxy-only (contrat B1/B2 réconcilié, sans fallback fictif, sans masquage d'erreur)", () => {
+    it("active SANITY_PUBLIC_PROXY_READY_FOR_B2 et préserve le fallback contrôlé 'unavailable' si proxyEnabled=false", async () => {
       expect(SANITY_PUBLIC_ANNOUNCEMENTS_PROXY_PATH).toBe("/api/public/announcements");
-      expect(SANITY_PUBLIC_PROXY_READY_FOR_B2).toBe(false);
+      expect(SANITY_PUBLIC_PROXY_READY_FOR_B2).toBe(true);
 
-      const res = await getSanityAnnouncements();
-      expect(res.status).toBe("unavailable");
-      expect(res.isConfigured).toBe(false);
-      expect(res.announcements).toEqual([]);
-      expect(res.error?.code).toBe("sanity/proxy-not-implemented");
+      const fetchSpy = vi.fn();
+      const res = await getSanityAnnouncements({
+        proxyEnabled: false,
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(res).toEqual({
+        status: "unavailable",
+        isConfigured: false,
+        featured: [],
+        footer: [],
+        announcements: [],
+        error: {
+          code: "sanity/proxy-not-implemented",
+          httpStatus: null,
+          retryable: false,
+          message:
+            "Public Sanity announcements proxy GET /api/public/announcements is disabled by client options.",
+        },
+      });
     });
 
     it("distingue 'unconfigured' et 'empty' sans retourner aucune annonce fictive", async () => {
@@ -249,6 +293,8 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
           ok: true,
           status: "unconfigured",
           isConfigured: false,
+          featured: [],
+          footer: [],
           announcements: [],
         })
       );
@@ -263,6 +309,8 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
       expect(resUnconf).toEqual({
         status: "unconfigured",
         isConfigured: false,
+        featured: [],
+        footer: [],
         announcements: [],
         error: null,
       });
@@ -272,6 +320,8 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
           ok: true,
           status: "empty",
           isConfigured: true,
+          featured: [],
+          footer: [],
           announcements: [],
         })
       );
@@ -282,25 +332,46 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
       expect(resEmpty).toEqual({
         status: "empty",
         isConfigured: true,
+        featured: [],
+        footer: [],
         announcements: [],
         error: null,
       });
     });
 
-    it("retourne les annonces publiées valides et filtre strictement tout brouillon", async () => {
+    it("retourne featured/footer/announcements publiés valides, rejette brouillons et n'invente jamais status='published'", async () => {
       const fetchAvailable = vi.fn(async () =>
         makeJsonResponse(200, {
           ok: true,
           status: "available",
           isConfigured: true,
-          announcements: [
+          featured: [
             {
-              id: "ann-1",
               title: "Sortie moteur PD&I v4.8d",
               slug: "sortie-moteur-v4-8d",
               tag: "feature",
               status: "published",
               content: "Améliorations majeures du moteur isométrique et exports DXF.",
+              priority: "urgent",
+              images: [
+                {
+                  url: "https://cdn.sanity.io/images/proj/production/hero.png",
+                  alt: "Aperçu moteur",
+                },
+              ],
+              author: "Équipe PD&I",
+              publishedAt: "2026-12-08T08:00:00.000Z",
+            },
+          ],
+          footer: [
+            {
+              title: "Annonce pied de page valide",
+              slug: "annonce-pied-de-page-valide",
+              tag: "info",
+              status: "published",
+              content: "Information vérifiée et publiée pour la vitrine marketing.",
+              priority: "normal",
+              images: [],
               author: "Équipe PD&I",
               publishedAt: "2026-12-08T08:00:00.000Z",
             },
@@ -313,12 +384,23 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
               content: "Contenu brouillon qui ne doit jamais apparaître publiquement.",
             },
             {
-              id: "ann-draft-status",
-              title: "Autre brouillon",
-              slug: "autre-brouillon",
+              title: "Statut inconnu absent",
+              slug: "statut-inconnu-absent",
               tag: "info",
-              status: "draft",
-              content: "Contenu brouillon marqué draft qui doit être filtré.",
+              content: "Annonce sans champ status explicite qui ne doit jamais être promue published.",
+            },
+          ],
+          announcements: [
+            {
+              title: "Annonce pied de page valide",
+              slug: "annonce-pied-de-page-valide",
+              tag: "info",
+              status: "published",
+              content: "Information vérifiée et publiée pour la vitrine marketing.",
+              priority: "normal",
+              images: [],
+              author: "Équipe PD&I",
+              publishedAt: "2026-12-08T08:00:00.000Z",
             },
           ],
         })
@@ -330,22 +412,199 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
       expect(res.status).toBe("available");
       expect(res.isConfigured).toBe(true);
       expect(res.error).toBeNull();
-      expect(res.announcements).toHaveLength(1);
-      expect(res.announcements[0].id).toBe("ann-1");
-      expect(res.announcements[0].status).toBe("published");
+      expect(res.featured).toHaveLength(1);
+      expect(res.featured[0]).toEqual({
+        title: "Sortie moteur PD&I v4.8d",
+        slug: "sortie-moteur-v4-8d",
+        tag: "feature",
+        status: "published",
+        content: "Améliorations majeures du moteur isométrique et exports DXF.",
+        priority: "urgent",
+        images: [
+          {
+            url: "https://cdn.sanity.io/images/proj/production/hero.png",
+            alt: "Aperçu moteur",
+          },
+        ],
+        author: "Équipe PD&I",
+        publishedAt: "2026-12-08T08:00:00.000Z",
+      });
+      expect(res.featured[0]).not.toHaveProperty("id");
+      expect(res.footer).toHaveLength(1);
+      expect(res.footer[0].slug).toBe("annonce-pied-de-page-valide");
+      expect(res.footer[0].status).toBe("published");
+      expect(res.announcements).toEqual(res.footer);
 
+      // Rejet strict des brouillons et statuts absents/inconnus dans normalizePublicSanityAnnouncement
       expect(
         normalizePublicSanityAnnouncement({
           id: "drafts.x",
           title: "Brouillon",
           slug: "brouillon",
+          tag: "info",
           status: "published",
           content: "Texte suffisamment long pour le test.",
         })
       ).toBeNull();
+
+      expect(
+        normalizePublicSanityAnnouncement({
+          title: "Sans statut explicite",
+          slug: "sans-statut-explicite",
+          tag: "info",
+          content: "Texte suffisamment long mais sans statut de publication vérifié.",
+        })
+      ).toBeNull();
+
+      expect(
+        normalizePublicSanityAnnouncement({
+          title: "Native state draft",
+          slug: "native-state-draft",
+          tag: "info",
+          status: "published",
+          nativeState: "draft",
+          content: "Texte suffisamment long mais état natif brouillon.",
+        })
+      ).toBeNull();
     });
 
-    it("ne masque jamais les erreurs réseau ni HTTP 401, 403, 429 et 5xx", async () => {
+    it("valide la compatibilité réelle de bout en bout entre sanityAnnouncementService, /api/public/announcements et getSanityAnnouncements()", async () => {
+      const gateway: Pick<SanityGateway, "queryPublic" | "queryAdmin"> = {
+        queryPublic: vi.fn(async () => [
+          {
+            _id: "ann-featured-1",
+            _type: "announcement",
+            _rev: "rev-pub-1",
+            title: "Nouvelle vue isométrique 3D",
+            slug: { _type: "slug", current: "nouvelle-vue-isometrique-3d" },
+            tag: "feature",
+            status: "published",
+            content: "La vue isométrique haute précision est disponible pour tous les utilisateurs.",
+            author: "Équipe PD&I",
+            publishedAt: "2026-12-16T09:00:00.000Z",
+            distribution: {
+              channels: ["featured"],
+              audience: { type: "all" },
+              priority: "urgent",
+            },
+            editorialMedia: { images: [], attachments: [] },
+          },
+          {
+            _id: "ann-footer-1",
+            _type: "announcement",
+            _rev: "rev-pub-2",
+            title: "Maintenance préventive terminée",
+            slug: { _type: "slug", current: "maintenance-preventive-terminee" },
+            tag: "maintenance",
+            status: "published",
+            content: "Toutes les opérations planifiées sur le serveur sont terminées sans incident.",
+            author: "Infrastructure",
+            publishedAt: "2026-12-15T09:00:00.000Z",
+            distribution: {
+              channels: ["footer"],
+              audience: { type: "all" },
+              priority: "normal",
+            },
+            editorialMedia: { images: [], attachments: [] },
+          },
+          {
+            _id: "drafts.ann-secret-draft",
+            _type: "announcement",
+            _rev: "rev-draft-9",
+            title: "Brouillon confidentiel interne",
+            slug: { _type: "slug", current: "brouillon-confidentiel-interne" },
+            tag: "info",
+            status: "published",
+            content: "Ne doit jamais être exposé sur le flux public même si status vaut published.",
+            distribution: {
+              channels: ["featured", "footer"],
+              audience: { type: "all" },
+              priority: "urgent",
+            },
+            editorialMedia: { images: [], attachments: [] },
+          },
+        ]) as SanityGateway["queryPublic"],
+        queryAdmin: vi.fn(async () => null) as SanityGateway["queryAdmin"],
+      };
+
+      const service = createSanityAnnouncementService(gateway as unknown as SanityGateway);
+      const app = express();
+      app.use("/api/public/announcements", createSanityAnnouncementPublicRouter({ service }));
+      const baseUrl = await startPublicRouterServer(app);
+
+      const res = await getSanityAnnouncements({
+        endpoint: `${baseUrl}/api/public/announcements`,
+      });
+
+      expect(res.status).toBe("available");
+      expect(res.isConfigured).toBe(true);
+      expect(res.error).toBeNull();
+      expect(res.featured.map((item) => item.slug)).toEqual(["nouvelle-vue-isometrique-3d"]);
+      expect(res.footer.map((item) => item.slug)).toEqual(["maintenance-preventive-terminee"]);
+      expect(res.announcements).toEqual(res.footer);
+      expect(JSON.stringify(res)).not.toContain("drafts.ann-secret-draft");
+      expect(JSON.stringify(res)).not.toContain("rev-pub-1");
+
+      // Vérifie également le scénario réel unconfigured (SanityServerError sanity/unconfigured)
+      const unconfGateway: Pick<SanityGateway, "queryPublic" | "queryAdmin"> = {
+        queryPublic: vi.fn(async () => {
+          throw new SanityServerError({
+            code: "sanity/unconfigured",
+            httpStatus: 503,
+            retryable: false,
+            message: "Sanity CMS is not configured on the server.",
+          });
+        }) as SanityGateway["queryPublic"],
+        queryAdmin: vi.fn(async () => null) as SanityGateway["queryAdmin"],
+      };
+      const unconfApp = express();
+      unconfApp.use(
+        "/api/public/announcements",
+        createSanityAnnouncementPublicRouter({
+          service: createSanityAnnouncementService(unconfGateway as unknown as SanityGateway),
+        })
+      );
+      const unconfBaseUrl = await startPublicRouterServer(unconfApp);
+      const unconfRes = await getSanityAnnouncements({
+        endpoint: `${unconfBaseUrl}/api/public/announcements`,
+      });
+      expect(unconfRes).toEqual({
+        status: "unconfigured",
+        isConfigured: false,
+        featured: [],
+        footer: [],
+        announcements: [],
+        error: null,
+      });
+
+      // Vérifie le scénario réel 503 (indisponibilité Sanity sans fuite de secret)
+      const failGateway: Pick<SanityGateway, "queryPublic" | "queryAdmin"> = {
+        queryPublic: vi.fn(async () => {
+          throw new Error("Bearer secret_sanity_token_must_never_leak");
+        }) as SanityGateway["queryPublic"],
+        queryAdmin: vi.fn(async () => null) as SanityGateway["queryAdmin"],
+      };
+      const failApp = express();
+      failApp.use(
+        "/api/public/announcements",
+        createSanityAnnouncementPublicRouter({
+          service: createSanityAnnouncementService(failGateway as unknown as SanityGateway),
+        })
+      );
+      const failBaseUrl = await startPublicRouterServer(failApp);
+      const failRes = await getSanityAnnouncements({
+        endpoint: `${failBaseUrl}/api/public/announcements`,
+      });
+      expect(failRes.status).toBe("error");
+      expect(failRes.isConfigured).toBe(false);
+      expect(failRes.featured).toEqual([]);
+      expect(failRes.footer).toEqual([]);
+      expect(failRes.announcements).toEqual([]);
+      expect(failRes.error?.httpStatus).toBe(503);
+      expect(failRes.error?.message).not.toContain("secret_sanity_token");
+    });
+
+    it("ne masque jamais les erreurs réseau, réponses invalides ni HTTP 401, 403, 429 et 5xx", async () => {
       const fetchNetworkFail = vi.fn(async () => {
         throw new TypeError("Failed to fetch");
       });
@@ -353,9 +612,20 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
         fetchImpl: fetchNetworkFail as unknown as typeof fetch,
       });
       expect(netRes.status).toBe("error");
+      expect(netRes.featured).toEqual([]);
+      expect(netRes.footer).toEqual([]);
       expect(netRes.announcements).toEqual([]);
       expect(netRes.error?.code).toBe("sanity/network-error");
       expect(netRes.error?.retryable).toBe(true);
+
+      const fetchMalformed = vi.fn(async () =>
+        makeJsonResponse(200, { ok: true, status: "available", isConfigured: true })
+      );
+      const malformedRes = await getSanityAnnouncements({
+        fetchImpl: fetchMalformed as unknown as typeof fetch,
+      });
+      expect(malformedRes.status).toBe("error");
+      expect(malformedRes.error?.code).toBe("sanity/invalid-response");
 
       const httpCases: Array<{
         httpStatus: number;
@@ -381,6 +651,8 @@ describe("SA-04 Lot 04-B1 — Sanity CMS Fondations, Client Public & Durcissemen
           fetchImpl: fetchMock as unknown as typeof fetch,
         });
         expect(res.status).toBe("error");
+        expect(res.featured).toEqual([]);
+        expect(res.footer).toEqual([]);
         expect(res.announcements).toEqual([]);
         expect(res.error?.code).toBe(tc.expectedCode);
         expect(res.error?.httpStatus).toBe(tc.httpStatus);
