@@ -195,8 +195,9 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       const bundleContent = fs.readFileSync(vercelBundlePath, "utf8");
       const stats = fs.statSync(vercelBundlePath);
 
-      // Le bundle reconstruit 100 % Supabase (avec @supabase/supabase-js embarqué) pèse ~1.2 Mo (contre 4.15 Mo avec l'ancien SDK Firebase/Firestore)
-      expect(stats.size).toBeLessThan(1_600_000);
+      // Plafond mesuré à 2 400 000 octets (mesure réelle après intégration Supabase + Sanity CMS + SA-02/03/04 : 2 257 867 octets,
+      // soit une marge contrôlée de ~142 Ko / ~6,3 % tout en restant très inférieur à l'ancien bundle Firebase/Firestore de 4,15 Mo).
+      expect(stats.size).toBeLessThan(2_400_000);
 
       // Zéro référence exécutable à firebase-admin ou @google-cloud/firestore
       expect(bundleContent).not.toContain('require("firebase-admin")');
@@ -216,6 +217,17 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
       expect(bundleContent).toContain("storage/forbidden-project-access");
       expect(bundleContent).toContain("storage/forbidden-owner-override");
       expect(bundleContent).toContain("diagram/project-required-for-share");
+
+      // Présence effective du contrat public Sanity réconcilié (SA-04 Lot 04 FIX-02)
+      expect(bundleContent).toContain("/api/public/announcements");
+      expect(bundleContent).toContain('?"available":"empty",isConfigured:!0');
+      expect(bundleContent).toContain(
+        'status:"unconfigured",isConfigured:!1,featured:[],footer:[],announcements:[]'
+      );
+      expect(bundleContent).toContain('code:"public/announcements-unavailable"');
+      expect(bundleContent).toContain('setHeader("Cache-Control","no-store")');
+      expect(bundleContent).toContain('.startsWith("drafts.")');
+      expect(bundleContent).not.toContain("ok:!0,featured:");
     });
   });
 
