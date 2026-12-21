@@ -687,11 +687,12 @@ export default function PdiAuthPage({
 
         .pdi-auth-container {
           min-height: 100vh;
-          width: 100vw;
-          background-color: #070B12;
+          min-height: 100dvh;
+          width: 100%;
+          background-color: #0B0D11;
           background-image: url("/assets/pdi/auth-background.jpeg");
-          background-size: cover;
-          background-position: center center;
+          background-size: auto 100%;
+          background-position: right center;
           background-repeat: no-repeat;
           background-attachment: fixed;
           color: #E5EDF8;
@@ -700,8 +701,9 @@ export default function PdiAuthPage({
           flex-direction: column;
           align-items: flex-start;
           justify-content: center;
-          padding: 96px clamp(24px, 5vw, 76px) 28px;
+          padding: clamp(64px, 8vh, 92px) clamp(20px, 4.5vw, 72px) clamp(16px, 3vh, 28px);
           position: relative;
+          overflow-x: hidden;
           overflow-y: auto;
         }
 
@@ -713,21 +715,30 @@ export default function PdiAuthPage({
           z-index: 1;
           background: linear-gradient(
             90deg,
-            rgba(7, 11, 18, 0.56) 0%,
-            rgba(7, 11, 18, 0.36) 44%,
-            rgba(7, 11, 18, 0.06) 64%,
-            rgba(7, 11, 18, 0.14) 100%
+            rgba(11, 13, 17, 0.92) 0%,
+            rgba(11, 13, 17, 0.72) 28%,
+            rgba(11, 13, 17, 0.24) 48%,
+            rgba(11, 13, 17, 0.04) 68%,
+            rgba(11, 13, 17, 0.12) 100%
           );
+        }
+
+        @media (min-width: 961px) and (max-aspect-ratio: 4/3) {
+          .pdi-auth-container {
+            background-size: cover;
+            background-position: right center;
+          }
         }
 
         .pdi-auth-topbar {
           position: absolute;
-          top: 16px;
-          left: 24px;
-          right: 24px;
+          top: clamp(10px, 1.8vh, 18px);
+          left: clamp(14px, 2.2vw, 28px);
+          right: clamp(14px, 2.2vw, 28px);
           display: flex;
           align-items: center;
           justify-content: space-between;
+          gap: 12px;
           z-index: 20;
         }
 
@@ -738,12 +749,13 @@ export default function PdiAuthPage({
           padding: 7px 14px;
           border-radius: 10px;
           border: 1px solid rgba(148, 163, 184, 0.32);
-          background: rgba(7, 11, 18, 0.8);
+          background: rgba(7, 11, 18, 0.82);
           backdrop-filter: blur(8px);
           -webkit-backdrop-filter: blur(8px);
           color: #CBD5E1;
           font-size: 11.5px;
           font-weight: 800;
+          white-space: nowrap;
           cursor: pointer;
           transition: all 0.2s;
         }
@@ -754,32 +766,86 @@ export default function PdiAuthPage({
         }
 
         .pdi-auth-card {
-          width: 100%;
-          max-width: 520px;
+          width: min(100%, clamp(340px, 34vw, 490px));
           border-radius: 20px;
           border: 1px solid rgba(103, 232, 249, 0.24);
           background: linear-gradient(180deg, rgba(11, 17, 29, 0.90), rgba(7, 11, 18, 0.96));
           backdrop-filter: blur(14px);
           -webkit-backdrop-filter: blur(14px);
           box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(103, 232, 249, 0.08);
-          padding: 22px 26px;
-          margin: 18px 0 6px;
+          padding: clamp(16px, 2.4vh, 24px) clamp(18px, 2.2vw, 26px);
+          margin: clamp(6px, 1.4vh, 16px) 0 6px;
           position: relative;
           z-index: 10;
+        }
+
+        @media (max-width: 1280px) and (min-width: 961px) {
+          .pdi-auth-card {
+            width: min(100%, clamp(340px, 40vw, 460px));
+          }
         }
 
         @media (max-width: 960px) {
           .pdi-auth-container {
             align-items: center;
-            padding: 76px 16px 24px;
+            padding: 72px 16px 24px;
+            background-size: cover;
             background-position: right center;
+            background-attachment: scroll;
           }
           .pdi-auth-container::before {
-            background: rgba(7, 11, 18, 0.72);
+            background: rgba(7, 11, 18, 0.74);
           }
           .pdi-auth-card {
-            max-width: 540px;
-            margin: 12px auto 6px;
+            width: 100%;
+            max-width: 500px;
+            margin: 8px auto 6px;
+          }
+        }
+
+        @media (max-width: 480px) {
+          .pdi-auth-container {
+            padding: 64px 12px 20px;
+          }
+          .pdi-auth-card {
+            border-radius: 16px;
+            padding: 16px 14px;
+          }
+          .pdi-auth-back-btn {
+            padding: 6px 10px;
+            font-size: 10.5px;
+          }
+          .pdi-auth-tab-btn {
+            font-size: 10px;
+            padding: 6px 2px;
+          }
+        }
+
+        @media (max-height: 780px) and (min-width: 961px) {
+          .pdi-auth-container {
+            padding-top: 62px;
+            padding-bottom: 14px;
+          }
+          .pdi-auth-card {
+            padding: 16px 22px;
+            margin-top: 6px;
+          }
+          .pdi-auth-tabs {
+            margin: 10px 0 12px;
+          }
+          .pdi-form-group {
+            margin-bottom: 8px;
+          }
+          .pdi-form-group input,
+          .pdi-form-group select {
+            height: 35px;
+          }
+          .pdi-btn-submit,
+          .pdi-btn-google {
+            height: 36px;
+          }
+          .pdi-divider {
+            margin: 8px 0;
           }
         }
 
