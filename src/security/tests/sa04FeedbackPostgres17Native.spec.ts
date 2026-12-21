@@ -301,6 +301,23 @@ describe.skipIf(!PG17_URL)(
           await client.query(migration.sql);
         }
 
+        const syntheticIdentityParams = [
+          SYNTHETIC_SUPER_ADMIN_ID,
+          SYNTHETIC_SUPER_ADMIN_EMAIL,
+          SYNTHETIC_STAFF_ADMIN_ID,
+          SYNTHETIC_STAFF_ADMIN_EMAIL,
+          SYNTHETIC_CLIENT_A_ID,
+          SYNTHETIC_CLIENT_A_EMAIL,
+          SYNTHETIC_CLIENT_B_ID,
+          SYNTHETIC_CLIENT_B_EMAIL,
+          SYNTHETIC_UNCONFIRMED_SA_ID,
+          SYNTHETIC_UNCONFIRMED_SA_EMAIL,
+          SYNTHETIC_SUSPENDED_SA_ID,
+          SYNTHETIC_SUSPENDED_SA_EMAIL,
+          SYNTHETIC_CASCADE_USER_ID,
+          SYNTHETIC_CASCADE_USER_EMAIL,
+        ];
+
         await client.query(
           `
             INSERT INTO auth.users (id, email, email_confirmed_at) VALUES
@@ -310,8 +327,13 @@ describe.skipIf(!PG17_URL)(
               ($7, $8, now()),
               ($9, $10, NULL),
               ($11, $12, now()),
-              ($13, $14, now());
+              ($13, $14, now())
+          `,
+          syntheticIdentityParams
+        );
 
+        await client.query(
+          `
             INSERT INTO public.profiles (id, email, name, role, status) VALUES
               ($1, $2, 'Synthetic Super Admin', 'super_admin', 'active'),
               ($3, $4, 'Synthetic Staff Admin', 'admin', 'active'),
@@ -319,24 +341,9 @@ describe.skipIf(!PG17_URL)(
               ($7, $8, 'Synthetic Client B', 'client', 'active'),
               ($9, $10, 'Synthetic Unconfirmed SA', 'super_admin', 'active'),
               ($11, $12, 'Synthetic Suspended SA', 'super_admin', 'suspended'),
-              ($13, $14, 'Synthetic Cascade User', 'client', 'active');
+              ($13, $14, 'Synthetic Cascade User', 'client', 'active')
           `,
-          [
-            SYNTHETIC_SUPER_ADMIN_ID,
-            SYNTHETIC_SUPER_ADMIN_EMAIL,
-            SYNTHETIC_STAFF_ADMIN_ID,
-            SYNTHETIC_STAFF_ADMIN_EMAIL,
-            SYNTHETIC_CLIENT_A_ID,
-            SYNTHETIC_CLIENT_A_EMAIL,
-            SYNTHETIC_CLIENT_B_ID,
-            SYNTHETIC_CLIENT_B_EMAIL,
-            SYNTHETIC_UNCONFIRMED_SA_ID,
-            SYNTHETIC_UNCONFIRMED_SA_EMAIL,
-            SYNTHETIC_SUSPENDED_SA_ID,
-            SYNTHETIC_SUSPENDED_SA_EMAIL,
-            SYNTHETIC_CASCADE_USER_ID,
-            SYNTHETIC_CASCADE_USER_EMAIL,
-          ]
+          syntheticIdentityParams
         );
       } finally {
         await resetSessionContext(client).catch(() => undefined);
