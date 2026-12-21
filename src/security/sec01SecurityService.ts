@@ -998,13 +998,17 @@ export interface ContentSecurityPolicyResolution {
 }
 
 /**
- * STAGING-00-B4-FIX-ENV-03 (FIX-02) :
+ * STAGING-00-B4-FIX-ENV-03 (FIX-02) & SA-04 LOT04 FIX-01 :
  * Construit de manière centralisée et testable l'en-tête `Content-Security-Policy` durci :
  * - Conserve toutes les directives strictes existantes + ajoute `base-uri 'self'` et `form-action 'self'`.
  * - Inclut `'wasm-unsafe-eval'` pour OpenCV.js / Tesseract.js WebAssembly.
  * - Maintient `'unsafe-eval'` uniquement en raison de la contrainte technique avérée d'Emscripten Embind
  *   dans `@techstark/opencv-js@5.0.0-release.1` (`new Function()` inconditionnel sans fallback).
  * - Conserve `'unsafe-inline'` pour le script d'injection runtime minimal sans secret (`#pdi-runtime-config`).
+ * - Autorise explicitement sans wildcard les deux origines officielles requises pour le chargement
+ *   du script Microsoft Clarity (`https://www.clarity.ms` pour le chargeur `@microsoft/clarity` `/tag/<id>`
+ *   et `https://scripts.clarity.ms` pour le bundle runtime versionné `clarity.js`) ; `connect-src` et
+ *   `img-src` autorisent déjà `https:` sans wildcard et restent inchangés.
  * - Applique `resolveCspFrameAncestors(env)` (sans `*` ni `localhost` en mode strict).
  */
 export function buildContentSecurityPolicy(
@@ -1012,7 +1016,7 @@ export function buildContentSecurityPolicy(
 ): ContentSecurityPolicyResolution {
   const frameAncestors = resolveCspFrameAncestors(env);
   const scriptSrc =
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' https://apis.google.com";
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' https://apis.google.com https://www.clarity.ms https://scripts.clarity.ms";
 
   const directives = [
     "default-src 'self'",

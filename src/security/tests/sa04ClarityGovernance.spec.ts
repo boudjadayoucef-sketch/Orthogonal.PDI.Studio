@@ -606,7 +606,7 @@ describe("SA-04 Lot 04-A — Clarity Privacy & Tracking Governance Baseline", ()
   // =========================================================================
   // 11. CONSERVATION INTEGRALE DES PROTECTIONS CSP & NON-RÉGRESSION SEC-01
   // =========================================================================
-  it("11. conserve strictement la politique CSP SEC-01 sans élargissement ni domaine Clarity ajouté par défaut", () => {
+  it("11. conserve strictement la politique CSP SEC-01 avec uniquement les origines Clarity explicites sans wildcard", () => {
     const prodCsp = buildContentSecurityPolicy({
       NODE_ENV: "production",
       PDI_ENV: "production",
@@ -618,7 +618,10 @@ describe("SA-04 Lot 04-A — Clarity Privacy & Tracking Governance Baseline", ()
 
     expect(prodCsp.frameAncestors.isValid).toBe(true);
     expect(prodCsp.scriptSrc).not.toContain("*");
-    expect(prodCsp.scriptSrc).not.toContain("clarity.ms");
+    expect(prodCsp.headerValue).not.toContain("*");
+    expect(prodCsp.scriptSrc).toContain("https://www.clarity.ms");
+    expect(prodCsp.scriptSrc).toContain("https://scripts.clarity.ms");
+    expect(prodCsp.headerValue).toContain("default-src 'self'");
     expect(prodCsp.headerValue).toContain("base-uri 'self'");
     expect(prodCsp.headerValue).toContain("form-action 'self'");
     expect(prodCsp.headerValue).toContain("object-src 'none'");
@@ -2167,4 +2170,528 @@ describe("SA-04 / CLARITY 04-C.2 — Super Admin Analytics Module", () => {
     }
   });
 });
+
+// ============================================================================
+// SA-04 / LOT04 FIX-01 — RACCORDEMENT CLARITY CONSENT UI + CSP NON-WILDCARD
+// ============================================================================
+
+describe("SA-04 / LOT04 FIX-01 — Raccordement ClarityConsentBanner dans PdiUnifiedApp & CSP stricte", () => {
+  beforeEach(() => {
+    resetClarityGovernanceForTesting();
+    setStagingSandboxTestOverride(null);
+  });
+
+  it("FIX01-1. affiche la bannière quand le consentement est requis et raccorde réellement ClarityConsentBanner via shouldRenderClarityConsentUi dans PdiUnifiedApp.tsx", () => {
+    const appSource = fs.readFileSync(
+      path.join(ROOT, "src/pdi/app/PdiUnifiedApp.tsx"),
+      "utf8"
+    );
+
+    // Vérifie le raccordement effectif (non mort) dans PdiUnifiedApp.tsx
+    expect(appSource).toContain(
+      'import { ClarityConsentBanner } from "../../components/ClarityConsentBanner";'
+    );
+    expect(appSource).toContain(
+      "const showClarityConsentUi = shouldRenderClarityConsentUi(clarityContextInput);"
+    );
+    expect(appSource).toContain("<ClarityConsentBanner");
+    expect(appSource).toContain("consentState={clarityConsentState}");
+    expect(appSource).toContain("sessionRevoked={getClarityGovernanceState().revoked}");
+    expect(appSource).toContain("onAccept={handleAcceptClarityConsent}");
+    expect(appSource).toContain("onReject={handleRejectClarityConsent}");
+    expect(appSource).toContain("onRevoke={handleRevokeClarityConsent}");
+    expect(appSource).toContain("{clarityConsentBannerNode}");
+
+    // Vérifie l'absence de double appel syncClarityLifecycle dans handleAcceptClarityConsent
+    const acceptHandlerMatch = appSource.match(
+      /const handleAcceptClarityConsent = React\.useCallback\(([\s\S]*?)\}, \[\]\);/
+    );
+    expect(acceptHandlerMatch).not.toBeNull();
+    expect(acceptHandlerMatch?.[1]).toContain('saveClarityConsentDecision("granted")');
+    expect(acceptHandlerMatch?.[1]).not.toContain("syncClarityLifecycle");
+
+    // Vérifie l'affichage effectif de la bannière en contexte landing publique non authentifiée
+    const storage = createMemoryStorage();
+    const unsetState = readClarityConsentState({ storage, env: PROD_ENV });
+    expect(unsetState.status).toBe("unavailable");
+    expect(unsetState.mechanismAvailable).toBe(true);
+    expect(unsetState.explicitOptIn).toBe(false);
+
+    expect(
+      shouldRenderClarityConsentUi({
+        authReady: true,
+        stage: "landing",
+        activeModule: "home",
+        authMode: "guest",
+        hasVerifiedSession: false,
+        hasAuthUser: false,
+        sandboxActive: false,
+        pathname: "/",
+        search: "",
+        hash: "#landing",
+        env: PROD_ENV,
+      })
+    ).toBe(true);
+
+    const html = renderToStaticMarkup(
+      React.createElement(ClarityConsentBanner, {
+        consentState: unsetState,
+        sessionRevoked: false,
+        onAccept: () => {},
+        onReject: () => {},
+        onRevoke: () => {},
+      })
+    );
+    expect(html).toContain('data-testid="clarity-consent-banner"');
+    expect(html).toContain('data-testid="clarity-accept-button"');
+    expect(html).toContain('data-testid="clarity-reject-button"');
+    expect(html).toContain('data-testid="clarity-manage-preferences-button"');
+  });
+
+  it("FIX01-2. n'affiche jamais la bannière dans les contextes exclus (Super Admin, Sandbox, Ingénierie, Auth, Authentifié, routes sensibles)", () => {
+    const excludedContexts = [
+      // Auth non prête
+      {
+        authReady: false,
+        stage: "landing" as const,
+        activeModule: "home",
+        authMode: "guest",
+        hasVerifiedSession: false,
+        hasAuthUser: false,
+        sandboxActive: false,
+      },
+      // Stage Auth
+      {
+        authReady: true,
+        stage: "auth" as const,
+        activeModule: "home",
+        authMode: "guest",
+        hasVerifiedSession: false,
+        hasAuthUser: false,
+        sandboxActive: false,
+      },
+      // Mode Sandbox
+      {
+        authReady: true,
+        stage: "landing" as const,
+        activeModule: "home",
+        authMode: "guest",
+        hasVerifiedSession: false,
+        hasAuthUser: false,
+        sandboxActive: true,
+      },
+      // Super Admin
+      {
+        authReady: true,
+        stage: "app" as const,
+        activeModule: "super_admin_console",
+        authMode: "super_admin",
+        hasVerifiedSession: true,
+        hasAuthUser: true,
+        sandboxActive: false,
+      },
+      // Super Admin sur stage landing
+      {
+        authReady: true,
+        stage: "landing" as const,
+        activeModule: "home",
+        authMode: "super_admin",
+        hasVerifiedSession: true,
+        hasAuthUser: true,
+        sandboxActive: false,
+      },
+      // Session client authentifiée
+      {
+        authReady: true,
+        stage: "landing" as const,
+        activeModule: "home",
+        authMode: "client",
+        hasVerifiedSession: true,
+        hasAuthUser: true,
+        sandboxActive: false,
+      },
+      // Espaces d'ingénierie (ISO, P&ID, CAD, Projects, Profile)
+      ...["isometric", "vision", "sketch", "cad", "json", "pdf", "projects", "profile", "subscription", "license_keys"].map(
+        (mod) => ({
+          authReady: true,
+          stage: "app" as const,
+          activeModule: mod,
+          authMode: "client",
+          hasVerifiedSession: true,
+          hasAuthUser: true,
+          sandboxActive: false,
+        })
+      ),
+      // URLs sensibles sur landing
+      ...["/admin", "/super-admin", "/reset-password", "/checkout", "/billing"].map(
+        (pathname) => ({
+          authReady: true,
+          stage: "landing" as const,
+          activeModule: "home",
+          authMode: "guest",
+          hasVerifiedSession: false,
+          hasAuthUser: false,
+          sandboxActive: false,
+          pathname,
+        })
+      ),
+    ];
+
+    for (const ctx of excludedContexts) {
+      expect(shouldRenderClarityConsentUi({ ...ctx, env: PROD_ENV })).toBe(false);
+    }
+
+    // Garde structurelle dans PdiUnifiedApp.tsx : clarityConsentBannerNode ne doit apparaître qu'une seule fois
+    // (dans la branche non-authentifiée hors stage="auth", jamais dans isometric ni dans pdi-unified-root)
+    const appSource = fs.readFileSync(
+      path.join(ROOT, "src/pdi/app/PdiUnifiedApp.tsx"),
+      "utf8"
+    );
+    const jsxMountCount = (appSource.match(/\{clarityConsentBannerNode\}/g) ?? []).length;
+    expect(jsxMountCount).toBe(1);
+
+    const workspaceIdx = appSource.indexOf('className={`pdi-unified-root');
+    const mountIdx = appSource.indexOf("{clarityConsentBannerNode}");
+    const isometricIdx = appSource.indexOf('if (activeModule === "isometric")');
+    expect(mountIdx).toBeGreaterThan(-1);
+    expect(mountIdx).toBeLessThan(isometricIdx);
+    expect(mountIdx).toBeLessThan(workspaceIdx);
+  });
+
+  it("FIX01-3 & FIX01-7. aucune initialisation automatique sans consentement, puis initialisation unique sans double init après acceptation explicite", () => {
+    const storage = createMemoryStorage();
+    const { sdk } = createInstrumentedSdk();
+    const { doc, win } = createFakeDomAndWindow();
+
+    // 1. Montage initial sans consentement (unset) -> aucune initialisation
+    const initialConsent = readClarityConsentState({ storage, env: PROD_ENV });
+    const mountRes = syncClarityLifecycle({
+      authReady: true,
+      stage: "landing",
+      activeModule: "home",
+      authMode: "guest",
+      hasVerifiedSession: false,
+      hasAuthUser: false,
+      sandboxActive: false,
+      pathname: "/",
+      search: "",
+      hash: "#landing",
+      env: PROD_ENV,
+      consent: initialConsent,
+      projectId: TEST_PROJECT_ID,
+      sdk,
+      doc,
+      win,
+    });
+    expect(mountRes.action).toBe("blocked_consent_not_granted");
+    expect(mountRes.initialized).toBe(false);
+    expect(mountRes.consentUiVisible).toBe(true);
+    expect(sdk.init).not.toHaveBeenCalled();
+
+    // 2. Acceptation explicite -> sauvegarde + initialisation unique
+    const saved = saveClarityConsentDecision("granted", {
+      storage,
+      env: PROD_ENV,
+      now: () => new Date("2026-12-21T10:00:00.000Z"),
+    });
+    expect(saved.ok).toBe(true);
+    expect(saved.state.status).toBe("granted");
+
+    const acceptedRes = syncClarityLifecycle({
+      authReady: true,
+      stage: "landing",
+      activeModule: "home",
+      authMode: "guest",
+      hasVerifiedSession: false,
+      hasAuthUser: false,
+      sandboxActive: false,
+      pathname: "/",
+      search: "",
+      hash: "#landing",
+      env: PROD_ENV,
+      consent: saved.state,
+      projectId: TEST_PROJECT_ID,
+      sdk,
+      doc,
+      win,
+    });
+    expect(acceptedRes.action).toBe("initialized");
+    expect(acceptedRes.initialized).toBe(true);
+    expect(sdk.init).toHaveBeenCalledTimes(1);
+    expect(sdk.init).toHaveBeenCalledWith(TEST_PROJECT_ID);
+
+    // 3. Re-synchronisation répétée -> aucune double initialisation
+    const secondSync = syncClarityLifecycle({
+      authReady: true,
+      stage: "landing",
+      activeModule: "home",
+      authMode: "guest",
+      hasVerifiedSession: false,
+      hasAuthUser: false,
+      sandboxActive: false,
+      pathname: "/",
+      search: "",
+      hash: "#landing",
+      env: PROD_ENV,
+      consent: saved.state,
+      projectId: TEST_PROJECT_ID,
+      sdk,
+      doc,
+      win,
+    });
+    expect(secondSync.initialized).toBe(true);
+    expect(sdk.init).toHaveBeenCalledTimes(1);
+  });
+
+  it("FIX01-4 & FIX01-5. refuse le consentement sans activer Clarity et persiste chaque choix via clarityConsentStorage.ts", () => {
+    const storage = createMemoryStorage();
+    const { sdk } = createInstrumentedSdk();
+    const { doc, win } = createFakeDomAndWindow();
+
+    // Refus explicite
+    const rejected = saveClarityConsentDecision("denied", {
+      storage,
+      env: PROD_ENV,
+      now: () => new Date("2026-12-21T10:05:00.000Z"),
+    });
+    expect(rejected.ok).toBe(true);
+    expect(rejected.state.status).toBe("denied");
+    expect(rejected.state.explicitOptIn).toBe(false);
+
+    // Vérifie la persistance sur la clé versionnée existante et la relecture après rechargement
+    const rawStored = storage.getItem(CLARITY_CONSENT_STORAGE_KEY);
+    expect(rawStored).not.toBeNull();
+    const parsedResult = parseStoredClarityConsentRecord(rawStored);
+    expect(parsedResult.valid).toBe(true);
+    expect(parsedResult.record?.policyVersion).toBe(CLARITY_CONSENT_POLICY_VERSION);
+    expect(parsedResult.record?.mechanismVersion).toBe(CLARITY_CONSENT_MECHANISM_VERSION);
+    const reloadedDenied = readClarityConsentState({ storage, env: PROD_ENV });
+    expect(reloadedDenied.status).toBe("denied");
+
+    // Synchronisation après refus -> Clarity jamais activé
+    const syncDenied = syncClarityLifecycle({
+      authReady: true,
+      stage: "landing",
+      activeModule: "home",
+      authMode: "guest",
+      hasVerifiedSession: false,
+      hasAuthUser: false,
+      sandboxActive: false,
+      pathname: "/",
+      search: "",
+      hash: "#landing",
+      env: PROD_ENV,
+      consent: reloadedDenied,
+      projectId: TEST_PROJECT_ID,
+      sdk,
+      doc,
+      win,
+    });
+    expect(syncDenied.initialized).toBe(false);
+    expect(syncDenied.action).toBe("blocked_consent_not_granted");
+    expect(sdk.init).not.toHaveBeenCalled();
+
+    // Bannière initiale masquée mais bouton permanent de gestion des préférences conservé
+    const deniedHtml = renderToStaticMarkup(
+      React.createElement(ClarityConsentBanner, {
+        consentState: reloadedDenied,
+        sessionRevoked: false,
+        onAccept: () => {},
+        onReject: () => {},
+        onRevoke: () => {},
+      })
+    );
+    expect(deniedHtml).not.toContain('data-testid="clarity-consent-banner"');
+    expect(deniedHtml).toContain('data-testid="clarity-manage-preferences-button"');
+
+    // Persistance du choix "granted" puis "revoked"
+    saveClarityConsentDecision("granted", { storage, env: PROD_ENV });
+    expect(readClarityConsentState({ storage, env: PROD_ENV }).status).toBe("granted");
+
+    saveClarityConsentDecision("revoked", { storage, env: PROD_ENV });
+    expect(readClarityConsentState({ storage, env: PROD_ENV }).status).toBe("revoked");
+  });
+
+  it("FIX01-6 & FIX01-8. révoque le consentement, neutralise Clarity (DOM + window.clarity + SDK) et bloque toute ré-initialisation dans la session", () => {
+    const storage = createMemoryStorage();
+    const { sdk } = createInstrumentedSdk();
+    const { doc, win, removeScript, isScriptPresent } = createFakeDomAndWindow();
+
+    // 1. Acceptation et activation initiale sur landing publique
+    const granted = saveClarityConsentDecision("granted", { storage, env: PROD_ENV }).state;
+    const initRes = syncClarityLifecycle({
+      authReady: true,
+      stage: "landing",
+      activeModule: "home",
+      authMode: "guest",
+      hasVerifiedSession: false,
+      hasAuthUser: false,
+      sandboxActive: false,
+      pathname: "/",
+      search: "",
+      hash: "#landing",
+      env: PROD_ENV,
+      consent: granted,
+      projectId: TEST_PROJECT_ID,
+      sdk,
+      doc,
+      win,
+    });
+    expect(initRes.initialized).toBe(true);
+    expect(sdk.init).toHaveBeenCalledTimes(1);
+    expect(isScriptPresent()).toBe(true);
+
+    // 2. Révocation (comme handleRevokeClarityConsent dans PdiUnifiedApp)
+    revokeClarityConsent({ sdk, doc, win });
+    const revokedSaved = saveClarityConsentDecision("revoked", {
+      storage,
+      env: PROD_ENV,
+      now: () => new Date("2026-12-21T10:10:00.000Z"),
+    });
+    expect(revokedSaved.ok).toBe(true);
+    expect(revokedSaved.state.status).toBe("revoked");
+
+    // Vérifie la neutralisation complète
+    expect(removeScript).toHaveBeenCalledTimes(1);
+    expect(isScriptPresent()).toBe(false);
+    expect(sdk.consent).toHaveBeenCalledWith(false);
+    expect(sdk.consentV2).toHaveBeenCalledWith({
+      ad_Storage: "denied",
+      analytics_Storage: "denied",
+    });
+    expect(getClarityGovernanceState(TEST_PROJECT_ID).initialized).toBe(false);
+    expect(getClarityGovernanceState(TEST_PROJECT_ID).revoked).toBe(true);
+    expect(typeof win.clarity).toBe("function");
+    expect((win.clarity as (...args: unknown[]) => unknown)("event", "should_noop")).toBeUndefined();
+
+    // 3. Synchronisation avec état révoqué -> reste neutralisé
+    const afterRevokeSync = syncClarityLifecycle({
+      authReady: true,
+      stage: "landing",
+      activeModule: "home",
+      authMode: "guest",
+      hasVerifiedSession: false,
+      hasAuthUser: false,
+      sandboxActive: false,
+      pathname: "/",
+      search: "",
+      hash: "#landing",
+      env: PROD_ENV,
+      consent: revokedSaved.state,
+      projectId: TEST_PROJECT_ID,
+      sdk,
+      doc,
+      win,
+    });
+    expect(afterRevokeSync.initialized).toBe(false);
+    expect(afterRevokeSync.blockReason).toBe("consent_revoked");
+
+    // 4. Même en ré-acceptant dans la même session, aucune ré-init avant rechargement
+    const reGranted = saveClarityConsentDecision("granted", { storage, env: PROD_ENV }).state;
+    const reInitAttempt = syncClarityLifecycle({
+      authReady: true,
+      stage: "landing",
+      activeModule: "home",
+      authMode: "guest",
+      hasVerifiedSession: false,
+      hasAuthUser: false,
+      sandboxActive: false,
+      pathname: "/",
+      search: "",
+      hash: "#landing",
+      env: PROD_ENV,
+      consent: reGranted,
+      projectId: TEST_PROJECT_ID,
+      sdk,
+      doc,
+      win,
+    });
+    expect(reInitAttempt.initialized).toBe(false);
+    expect(reInitAttempt.blockReason).toBe("consent_revoked");
+    expect(sdk.init).toHaveBeenCalledTimes(1);
+  });
+
+  it("FIX01-9. garantit la non-régression complète des exclusions clarityGovernance.ts même avec consentement accordé", () => {
+    const grantedConsent: ClarityConsentDecision = {
+      mechanismAvailable: true,
+      status: "granted",
+      explicitOptIn: true,
+    };
+
+    const blockedScenarios = [
+      { label: "Super Admin console", context: { isBrowser: true, stage: "app" as const, activeModule: "super_admin_console", authMode: "super_admin", isAuthenticated: true, env: PROD_ENV } },
+      { label: "Sandbox staging", context: { isBrowser: true, stage: "landing" as const, activeModule: "home", isAuthenticated: false, env: { NODE_ENV: "development", PDI_ENV: "sandbox", VITE_PDI_ENV: "sandbox" } } },
+      { label: "Engineering ISO", context: { isBrowser: true, stage: "app" as const, activeModule: "isometric", isAuthenticated: true, env: PROD_ENV } },
+      { label: "Engineering P&ID / Vision", context: { isBrowser: true, stage: "app" as const, activeModule: "vision", isAuthenticated: true, env: PROD_ENV } },
+      { label: "Auth stage", context: { isBrowser: true, stage: "auth" as const, activeModule: "home", isAuthenticated: false, env: PROD_ENV } },
+      { label: "Authenticated on landing", context: { isBrowser: true, stage: "landing" as const, activeModule: "home", isAuthenticated: true, authMode: "client", env: PROD_ENV } },
+      { label: "Reset password URL", context: { isBrowser: true, stage: "landing" as const, activeModule: "home", isAuthenticated: false, pathname: "/auth/reset-password", env: PROD_ENV } },
+      { label: "Billing / License URL", context: { isBrowser: true, stage: "landing" as const, activeModule: "home", isAuthenticated: false, pathname: "/billing/checkout", env: PROD_ENV } },
+    ];
+
+    for (const scenario of blockedScenarios) {
+      const decision = evaluateClarityGovernancePolicy({
+        projectId: TEST_PROJECT_ID,
+        consent: grantedConsent,
+        context: scenario.context,
+      });
+      expect(decision.allowed, scenario.label).toBe(false);
+    }
+  });
+
+  it("FIX01-10. valide les origines CSP Clarity explicites, l'absence absolue de wildcards et la préservation intégrale SEC-01", async () => {
+    const prodEnv = {
+      NODE_ENV: "production",
+      PDI_ENV: "production",
+      VITE_PDI_ENV: "production",
+      APP_URL: "https://orthogonal-pdi-studio.vercel.app",
+      ALLOWED_ORIGINS: "https://orthogonal-pdi-studio.vercel.app",
+      CSP_FRAME_ANCESTORS: "'self' https://orthogonal-pdi-studio.vercel.app",
+    };
+
+    const csp = buildContentSecurityPolicy(prodEnv);
+
+    // Origines Clarity strictement explicites dans script-src
+    expect(csp.scriptSrc).toBe(
+      "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' https://apis.google.com https://www.clarity.ms https://scripts.clarity.ms"
+    );
+
+    // Zéro wildcard dans script-src et dans l'intégralité de l'en-tête CSP
+    expect(csp.scriptSrc).not.toContain("*");
+    expect(csp.headerValue).not.toContain("*");
+    expect(csp.headerValue).not.toContain("*.clarity.ms");
+
+    // Aucun ajout supplémentaire de unsafe-inline ou unsafe-eval
+    expect(csp.scriptSrc.match(/'unsafe-inline'/g)?.length).toBe(1);
+    expect(csp.scriptSrc.match(/'unsafe-eval'/g)?.length).toBe(1);
+
+    // Préservation stricte de toutes les autres directives SEC-01
+    expect(csp.headerValue).toContain("default-src 'self'");
+    expect(csp.headerValue).toContain("base-uri 'self'");
+    expect(csp.headerValue).toContain("form-action 'self'");
+    expect(csp.headerValue).toContain("style-src 'self' 'unsafe-inline' https://fonts.googleapis.com");
+    expect(csp.headerValue).toContain("font-src 'self' https://fonts.gstatic.com data:");
+    expect(csp.headerValue).toContain("img-src 'self' data: https: blob:");
+    expect(csp.headerValue).toContain("connect-src 'self' https: wss:");
+    expect(csp.headerValue).toContain("object-src 'none'");
+    expect(csp.frameAncestors.isValid).toBe(true);
+    expect(csp.headerValue).toContain(csp.frameAncestors.directive);
+    expect(csp.frameAncestors.directive).toContain("https://orthogonal-pdi-studio.vercel.app");
+    expect(csp.frameAncestors.directive).not.toContain("*");
+
+    // Vérifie que le service Super Admin Clarity détecte automatiquement cspScriptSrcReady = true
+    const env = createClarityAuditTestEnv();
+    const claritySvc = createSupabaseSuperAdminClarityService({
+      adminClient: env.adminClient,
+      env: {
+        ...prodEnv,
+        VITE_CLARITY_PROJECT_ID: TEST_PROJECT_ID,
+      },
+    });
+    const status = await claritySvc.getStatus();
+    expect(status.config.cspScriptSrcReady).toBe(true);
+    expect(status.config.integrationActive).toBe(true);
+  });
+});
+
 

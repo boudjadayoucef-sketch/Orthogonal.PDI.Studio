@@ -127,7 +127,6 @@ import {
   revokeClarityConsent,
 } from "../../lib/clarity";
 import {
-  isAuthenticatedClarityContext,
   neutralizeClarityOnLogoutOrExit,
   shouldRenderClarityConsentUi,
   syncClarityLifecycle,
@@ -1061,13 +1060,7 @@ export default function PdiUnifiedApp() {
   const handleAcceptClarityConsent = React.useCallback(() => {
     const saved = saveClarityConsentDecision("granted");
     setClarityConsentState(saved.state);
-    if (saved.ok) {
-      syncClarityLifecycle({
-        ...clarityContextInput,
-        consent: saved.state,
-      });
-    }
-  }, [clarityContextInput]);
+  }, []);
 
   const handleRejectClarityConsent = React.useCallback(() => {
     if (getClarityGovernanceState().initialized) {
@@ -1600,6 +1593,20 @@ export default function PdiUnifiedApp() {
     <StagingSandboxBanner onResetSandboxTestData={handleResetSandboxTestData} />
   ) : null;
 
+  // SA-04 / CLARITY LOT04 FIX-01 : Raccordement strict de l'UI de consentement
+  // exclusivement lorsque shouldRenderClarityConsentUi(clarityContextInput) l'autorise
+  // (landing publique non authentifiée, hors Sandbox, hors Auth, hors Super Admin et zones sensibles).
+  const showClarityConsentUi = shouldRenderClarityConsentUi(clarityContextInput);
+  const clarityConsentBannerNode = showClarityConsentUi ? (
+    <ClarityConsentBanner
+      consentState={clarityConsentState}
+      sessionRevoked={getClarityGovernanceState().revoked}
+      onAccept={handleAcceptClarityConsent}
+      onReject={handleRejectClarityConsent}
+      onRevoke={handleRevokeClarityConsent}
+    />
+  ) : null;
+
 
 
   const handleExitPasswordRecovery = () => {
@@ -1673,6 +1680,7 @@ export default function PdiUnifiedApp() {
     return (
       <>
         {sandboxBannerNode}
+        {clarityConsentBannerNode}
         <React.Suspense
           fallback={
             <div className="min-h-screen bg-[#070B12] flex items-center justify-center text-cyan-400 font-bold text-xs">
