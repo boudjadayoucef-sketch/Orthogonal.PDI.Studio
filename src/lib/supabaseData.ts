@@ -18,7 +18,7 @@
  */
 
 import { getSupabaseBrowserClient, isSupabaseBrowserConfigured } from "./supabase.ts";
-import { pdiApiFetch } from "./pdiApiClient.ts";
+import { ApiError, pdiApiFetch } from "./pdiApiClient.ts";
 import { PDI_DEFAULT_COUNTRIES, type PdiCountryConfig } from "../pdi/data/pdiGeoData.ts";
 import type { PdiUserFeedback, PdiUserProfile } from "../types/pdiAuthTypes.ts";
 
@@ -684,10 +684,139 @@ export const supabaseStorageFilesApi = {
     );
   },
 
-  remove: async (fileId: string) => {
-    return pdiApiFetch<{ success: boolean }>(
-      `/api/files/${encodeURIComponent(fileId)}`,
+  remove: async (
+    fileId: string,
+    projectId?: string
+  ): Promise<DeleteProjectFileHttpResponse> => {
+    const query =
+      typeof projectId === "string" && projectId.trim().length > 0
+        ? `?projectId=${encodeURIComponent(projectId.trim())}`
+        : "";
+    const res = await pdiApiFetch<unknown>(
+      `/api/files/${encodeURIComponent(fileId)}${query}`,
       { method: "DELETE" }
     );
+    return assertValidDeleteProjectFileHttpResponse(res);
   },
 };
+
+export type DeleteProjectFileStorageOutcome =
+  | "deleted"
+  | "already_absent"
+  | "no_storage_object";
+
+export type DeleteProjectFileHttpResponse =
+  | {
+      readonly ok: true;
+      readonly found: true;
+      readonly deleted: true;
+      readonly state: "deleted";
+      readonly alreadyDeleted: false;
+      readonly physicalDeletionPerformed: boolean;
+      readonly storageOutcome: DeleteProjectFileStorageOutcome;
+      readonly attempts: number;
+    }
+  | {
+      readonly ok: true;
+      readonly found: true;
+      readonly deleted: true;
+      readonly state: "deleted";
+      readonly alreadyDeleted: true;
+      readonly physicalDeletionPerformed: false;
+      readonly storageOutcome: "already_absent" | "no_storage_object";
+      readonly attempts: number;
+    };
+
+export type DeleteProjectFileErrorCode =
+  | "storage/not-found"
+  | "storage/forbidden-file-access"
+  | "storage/invalid-storage-path"
+  | "storage/deletion-pending-reconciliation"
+  | "storage/deletion-lease-conflict"
+  | "storage/deletion-reconciliation-error"
+  | "storage/deletion-lease-rpc-unavailable"
+  | "storage/delete-failed"
+  | "storage/invalid-delete-response"
+  | "server/supabase-database-unavailable"
+  | "server/supabase-unconfigured";
+
+export function assertValidDeleteProjectFileHttpResponse(
+  candidate: unknown
+): DeleteProjectFileHttpResponse {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new ApiError(
+      "Réponse de suppression de fichier invalide.",
+      502,
+      "storage/invalid-delete-response"
+    );
+  }
+  const obj = candidate as Record<string, unknown>;
+  if (
+    obj.ok !== true ||
+    obj.found !== true ||
+    obj.deleted !== true ||
+    obj.state !== "deleted" ||
+    typeof obj.alreadyDeleted !== "boolean" ||
+    typeof obj.physicalDeletionPerformed !== "boolean" ||
+    typeof obj.attempts !== "number" ||
+    !Number.isInteger(obj.attempts) ||
+    obj.attempts < 0
+  ) {
+    throw new ApiError(
+      "Le serveur n'a pas confirmé une suppression complète du fichier.",
+      502,
+      "storage/invalid-delete-response",
+      {
+        state: typeof obj.state === "string" ? obj.state : undefined,
+        deletionState:
+          typeof obj.deletionState === "string" ? obj.deletionState : undefined,
+        retryable: typeof obj.retryable === "boolean" ? obj.retryable : undefined,
+      }
+    );
+  }
+  const storageOutcome = obj.storageOutcome;
+  if (
+    storageOutcome !== "deleted" &&
+    storageOutcome !== "already_absent" &&
+    storageOutcome !== "no_storage_object"
+  ) {
+    throw new ApiError(
+      "Résultat Storage manquant ou invalide dans la réponse de suppression.",
+      502,
+      "storage/invalid-delete-response"
+    );
+  }
+  if (
+    obj.alreadyDeleted &&
+    (obj.physicalDeletionPerformed !== false || storageOutcome === "deleted")
+  ) {
+    throw new ApiError(
+      "Incohérence de contrat DELETE : un fichier déjà supprimé ne peut pas déclarer une suppression physique.",
+      502,
+      "storage/invalid-delete-response"
+    );
+  }
+  if (obj.alreadyDeleted) {
+    return {
+      ok: true,
+      found: true,
+      deleted: true,
+      state: "deleted",
+      alreadyDeleted: true,
+      physicalDeletionPerformed: false,
+      storageOutcome:
+        storageOutcome === "no_storage_object" ? "no_storage_object" : "already_absent",
+      attempts: obj.attempts,
+    };
+  }
+  return {
+    ok: true,
+    found: true,
+    deleted: true,
+    state: "deleted",
+    alreadyDeleted: false,
+    physicalDeletionPerformed: obj.physicalDeletionPerformed,
+    storageOutcome,
+    attempts: obj.attempts,
+  };
+}

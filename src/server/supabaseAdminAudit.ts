@@ -359,10 +359,93 @@ export async function recordSupabaseAdminAuditEvent(
   };
 }
 
+export interface RecordSupabaseAdminDeniedAccessInput {
+  /** Session serveur vérifiée (même non-super_admin) : source unique de `actor_user_id`. */
+  readonly actorSession: SupabaseVerifiedSession;
+  readonly eventType: string;
+  readonly resourceType: string;
+  readonly resourceId?: string | null;
+  readonly capability?: SupabaseAdminCapability | null;
+  readonly reason: string;
+  readonly context?: Record<string, unknown> | null;
+}
+
+/**
+ * Enregistre en best-effort (sans jamais masquer la réponse HTTP 403) un refus d'accès
+ * ou une tentative de falsification d'acteur sur une route d'administration protégée.
+ * Utilise EXCLUSIVEMENT l'identité de session serveur vérifiée et l'assainissement récursif.
+ */
+export async function recordSupabaseAdminDeniedAccessBestEffort(
+  adminClient: SupabaseClient | null | undefined,
+  input: RecordSupabaseAdminDeniedAccessInput
+): Promise<{ recorded: boolean }> {
+  if (!adminClient || typeof adminClient.from !== "function") {
+    return { recorded: false };
+  }
+  const actorUserId =
+    typeof input.actorSession?.userId === "string"
+      ? input.actorSession.userId.trim()
+      : "";
+  if (!UUID_REGEX.test(actorUserId)) {
+    return { recorded: false };
+  }
+
+  const eventType = sanitizeAuditStringValue((input.eventType ?? "").trim()).slice(0, 128);
+  const resourceType = sanitizeAuditStringValue((input.resourceType ?? "").trim()).slice(
+    0,
+    64
+  );
+  if (!eventType || !resourceType) {
+    return { recorded: false };
+  }
+
+  const rawResourceId =
+    typeof input.resourceId === "string" && input.resourceId.trim().length > 0
+      ? sanitizeAuditStringValue(input.resourceId.trim()).slice(0, 128)
+      : null;
+
+  const nowIso = new Date().toISOString();
+  const safeContext = sanitizeAdminAuditMetadata(input.context ?? {});
+  const insertPayload = {
+    actor_user_id: actorUserId,
+    target_user_id: null,
+    event_type: eventType,
+    resource_type: resourceType,
+    resource_id: rawResourceId,
+    severity: "warning" as const,
+    metadata: {
+      outcome: "denied" as const,
+      capability: input.capability ?? null,
+      actorRole: input.actorSession.role,
+      reason: sanitizeAuditStringValue(input.reason).slice(0, 200),
+      recordedAt: nowIso,
+      ...safeContext,
+    },
+  };
+
+  try {
+    const res = (await adminClient.from("audit_logs").insert(insertPayload)) as {
+      error?: unknown;
+    } | null;
+    const ok =
+      res !== null &&
+      res !== undefined &&
+      typeof res === "object" &&
+      !Array.isArray(res) &&
+      "error" in res &&
+      (res.error === null || res.error === undefined);
+    return { recorded: ok };
+  } catch {
+    return { recorded: false };
+  }
+}
+
 export function createSupabaseAdminAuditService(adminClient: SupabaseClient) {
   return {
     recordEvent: (input: RecordSupabaseAdminAuditEventInput) =>
       recordSupabaseAdminAuditEvent(adminClient, input),
+    recordDeniedAccessBestEffort: (input: RecordSupabaseAdminDeniedAccessInput) =>
+      recordSupabaseAdminDeniedAccessBestEffort(adminClient, input),
     sanitizeMetadata: sanitizeAdminAuditMetadata,
   };
 }

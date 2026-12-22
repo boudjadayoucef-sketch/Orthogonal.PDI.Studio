@@ -224,6 +224,9 @@ function createReadOnlyInstrumentedSupabaseMock(initialState: {
     upsert: vi.fn(),
     rpc: vi.fn(),
     storageFrom: vi.fn(),
+    storageList: vi.fn(),
+    storageMutator: vi.fn(),
+    auditInserts: [] as Array<Record<string, unknown>>,
     lastRange: null as [number, number] | null,
     lastOrFilter: null as string | null,
     lastOrder: null as { col: string; ascending: boolean } | null,
@@ -259,9 +262,47 @@ function createReadOnlyInstrumentedSupabaseMock(initialState: {
       throw new Error("FORBIDDEN_MUTATION_OR_RPC_IN_READ_ONLY_STORAGE");
     },
     storage: {
-      from: (...args: unknown[]) => {
-        spies.storageFrom(...args);
-        throw new Error("FORBIDDEN_STORAGE_API_CALL_IN_READ_ONLY_VIEW");
+      from: (bucket: string) => {
+        spies.storageFrom(bucket);
+        return {
+          list: async (...args: unknown[]) => {
+            spies.storageList(bucket, ...args);
+            return {
+              data: null,
+              error: {
+                message: "Bucket listing unavailable in metadata-only test harness",
+              },
+            };
+          },
+          remove: (...args: unknown[]) => {
+            spies.storageMutator("remove", bucket, ...args);
+            throw new Error("FORBIDDEN_STORAGE_MUTATION_IN_READ_ONLY_VIEW");
+          },
+          upload: (...args: unknown[]) => {
+            spies.storageMutator("upload", bucket, ...args);
+            throw new Error("FORBIDDEN_STORAGE_MUTATION_IN_READ_ONLY_VIEW");
+          },
+          move: (...args: unknown[]) => {
+            spies.storageMutator("move", bucket, ...args);
+            throw new Error("FORBIDDEN_STORAGE_MUTATION_IN_READ_ONLY_VIEW");
+          },
+          copy: (...args: unknown[]) => {
+            spies.storageMutator("copy", bucket, ...args);
+            throw new Error("FORBIDDEN_STORAGE_MUTATION_IN_READ_ONLY_VIEW");
+          },
+          update: (...args: unknown[]) => {
+            spies.storageMutator("update", bucket, ...args);
+            throw new Error("FORBIDDEN_STORAGE_MUTATION_IN_READ_ONLY_VIEW");
+          },
+          createSignedUrl: (...args: unknown[]) => {
+            spies.storageMutator("createSignedUrl", bucket, ...args);
+            throw new Error("FORBIDDEN_STORAGE_MUTATION_IN_READ_ONLY_VIEW");
+          },
+          download: (...args: unknown[]) => {
+            spies.storageMutator("download", bucket, ...args);
+            throw new Error("FORBIDDEN_STORAGE_MUTATION_IN_READ_ONLY_VIEW");
+          },
+        };
       },
     },
     from: (table: string) => {
@@ -284,11 +325,24 @@ function createReadOnlyInstrumentedSupabaseMock(initialState: {
         },
       };
 
+      if (table === "audit_logs") {
+        return {
+          ...forbiddenMutators,
+          insert: async (payload: Record<string, unknown>) => {
+            spies.auditInserts.push(payload);
+            return {
+              data: { id: `audit-${spies.auditInserts.length}`, created_at: new Date().toISOString() },
+              error: null,
+            };
+          },
+        };
+      }
+
       if (table === "project_files") {
         return {
           ...forbiddenMutators,
           select: (cols: string, opts?: { count?: string }) => {
-            const isInventoryQuery = cols.includes("project_id");
+            const isInventoryQuery = cols.includes("mime_type");
             let working = [...state.rows];
             let orderedBy: { col: string; ascending: boolean } | null = null;
 
@@ -996,12 +1050,12 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
     expect(res.status).toBe(200);
     const body = (await res.json()) as Sa04StorageReadOnlyPayload & { ok: true };
 
-    // Aucun appel d'écriture ou d'API Storage bucket
+    // Aucun appel d'écriture ou de mutation Storage bucket
     expect(mockDb.spies.insert).not.toHaveBeenCalled();
     expect(mockDb.spies.update).not.toHaveBeenCalled();
     expect(mockDb.spies.delete).not.toHaveBeenCalled();
     expect(mockDb.spies.upsert).not.toHaveBeenCalled();
-    expect(mockDb.spies.storageFrom).not.toHaveBeenCalled();
+    expect(mockDb.spies.storageMutator).not.toHaveBeenCalled();
 
     // Aucun verbe de mutation monté sur /api/admin/supabase/storage
     for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
@@ -1332,7 +1386,7 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
     expect(mockDb.spies.delete).not.toHaveBeenCalled();
     expect(mockDb.spies.upsert).not.toHaveBeenCalled();
     expect(mockDb.spies.rpc).not.toHaveBeenCalled();
-    expect(mockDb.spies.storageFrom).not.toHaveBeenCalled();
+    expect(mockDb.spies.storageMutator).not.toHaveBeenCalled();
   });
 
   it("14. R1 — agrège exhaustivement un dataset supérieur à 1 000 lignes (2 350 lignes sur 3 pages PostgREST 1000 et 5 pages PostgREST 500) avec compteurs, sommes, baux et checksums exacts", async () => {
@@ -1428,7 +1482,7 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
     expect(mockDb.spies.delete).not.toHaveBeenCalled();
     expect(mockDb.spies.upsert).not.toHaveBeenCalled();
     expect(mockDb.spies.rpc).not.toHaveBeenCalled();
-    expect(mockDb.spies.storageFrom).not.toHaveBeenCalled();
+    expect(mockDb.spies.storageMutator).not.toHaveBeenCalled();
   });
 
   it("15. R1 — échoue explicitement (HTTP 503 fail-closed) si une page intermédiaire échoue, sans agrégation partielle ni diagnostic PASS", async () => {
@@ -1460,7 +1514,7 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
     expect(mockDb.spies.update).not.toHaveBeenCalled();
     expect(mockDb.spies.delete).not.toHaveBeenCalled();
     expect(mockDb.spies.rpc).not.toHaveBeenCalled();
-    expect(mockDb.spies.storageFrom).not.toHaveBeenCalled();
+    expect(mockDb.spies.storageMutator).not.toHaveBeenCalled();
   });
 
   it("16. R1 — refuse fail-closed toute agrégation incomplète (count absent, page vide prématurée, dérive de count, doublon d'ID ou dépassement de borne maxPages)", async () => {
@@ -1524,6 +1578,6 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
     expect(mockDb.spies.delete).not.toHaveBeenCalled();
     expect(mockDb.spies.upsert).not.toHaveBeenCalled();
     expect(mockDb.spies.rpc).not.toHaveBeenCalled();
-    expect(mockDb.spies.storageFrom).not.toHaveBeenCalled();
+    expect(mockDb.spies.storageMutator).not.toHaveBeenCalled();
   });
 });

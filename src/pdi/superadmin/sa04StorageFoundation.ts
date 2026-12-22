@@ -90,6 +90,46 @@ export interface Sa04StorageRuntimeSummary {
   readonly runtimeConfigError: string | null;
 }
 
+export interface Sa04StoragePhysicalAuditLimits {
+  readonly pageSize: number;
+  readonly maxObjects: number;
+  readonly maxDepth: number;
+  readonly maxFolders: number;
+  readonly maxListCalls: number;
+}
+
+export type Sa04StoragePhysicalAuditAnomalyKind =
+  | "orphan_physical_object"
+  | "missing_physical_object"
+  | "pending_deletion_object_present"
+  | "non_canonical_path"
+  | "unverifiable_entry";
+
+export interface Sa04StoragePhysicalAuditAnomalySample {
+  readonly kind: Sa04StoragePhysicalAuditAnomalyKind;
+  readonly path: string | null;
+  readonly fileId: string | null;
+  readonly deletionState: string | null;
+  readonly reason: string;
+}
+
+export interface Sa04StoragePhysicalBucketAuditReport {
+  readonly verdict: Sa04StorageDiagnosticVerdict;
+  readonly bucketName: string;
+  readonly physicalObjectsInspected: number;
+  readonly physicalBucketBytes: number | null;
+  readonly metadataRecordsInspected: number;
+  readonly confirmedOrphanObjectsCount: number;
+  readonly missingPhysicalObjectsCount: number;
+  readonly pendingDeletionWithPhysicalObjectCount: number;
+  readonly nonCanonicalOrInconsistentPathsCount: number;
+  readonly unverifiableCasesCount: number;
+  readonly truncated: boolean;
+  readonly truncationReason: string | null;
+  readonly limits: Sa04StoragePhysicalAuditLimits;
+  readonly anomaliesSample: readonly Sa04StoragePhysicalAuditAnomalySample[];
+}
+
 export interface Sa04StorageConsumptionSummary {
   readonly totalMetadataRecords: number;
   readonly storageFilesCount: number;
@@ -105,9 +145,9 @@ export interface Sa04StorageConsumptionSummary {
   readonly recordsMissingSizeBytesCount: number;
   readonly recordsWithChecksumCount: number;
   readonly profilesReportedStorageUsedKb: number | null;
-  readonly physicalBucketBytes: null;
-  readonly physicalBucketObjectCount: null;
-  readonly physicalBucketVerificationStatus: "NOT_VERIFIABLE";
+  readonly physicalBucketBytes: number | null;
+  readonly physicalBucketObjectCount: number | null;
+  readonly physicalBucketVerificationStatus: Sa04StorageDiagnosticVerdict;
 }
 
 export interface Sa04StorageFileRecordItem {
@@ -165,10 +205,11 @@ export interface Sa04StorageReadOnlyPayload {
     readonly metadataTable: "public.project_files";
     readonly projectsTable: "public.projects";
     readonly profilesTable: "public.profiles";
-    readonly physicalBucket: "NOT_VERIFIABLE";
+    readonly physicalBucket: "pdi-project-files" | "NOT_VERIFIABLE";
   };
   readonly runtime: Sa04StorageRuntimeSummary;
   readonly summary: Sa04StorageConsumptionSummary;
+  readonly physicalBucketAudit?: Sa04StoragePhysicalBucketAuditReport;
   readonly diagnostics: readonly Sa04StorageDiagnosticCheck[];
   readonly items: readonly Sa04StorageFileRecordItem[];
   readonly pagination: Sa04StoragePagination;
@@ -242,7 +283,7 @@ export function validateSa04StorageReadOnlyPayload(
     typeof summary.deletionPendingCount !== "number" ||
     typeof summary.deletedFilesCount !== "number" ||
     typeof summary.recordedActiveBytes !== "number" ||
-    summary.physicalBucketVerificationStatus !== "NOT_VERIFIABLE"
+    !isValidSa04StorageDiagnosticVerdict(summary.physicalBucketVerificationStatus)
   ) {
     return null;
   }
@@ -268,9 +309,30 @@ export function validateSa04StorageReadOnlyPayload(
     !dataSources ||
     typeof dataSources !== "object" ||
     dataSources.metadataTable !== "public.project_files" ||
-    dataSources.physicalBucket !== "NOT_VERIFIABLE"
+    (dataSources.physicalBucket !== "NOT_VERIFIABLE" &&
+      dataSources.physicalBucket !== "pdi-project-files")
   ) {
     return null;
+  }
+  if (obj.physicalBucketAudit !== undefined) {
+    const audit = obj.physicalBucketAudit as Record<string, unknown> | null;
+    if (
+      !audit ||
+      typeof audit !== "object" ||
+      Array.isArray(audit) ||
+      !isValidSa04StorageDiagnosticVerdict(audit.verdict) ||
+      typeof audit.physicalObjectsInspected !== "number" ||
+      typeof audit.metadataRecordsInspected !== "number" ||
+      typeof audit.confirmedOrphanObjectsCount !== "number" ||
+      typeof audit.missingPhysicalObjectsCount !== "number" ||
+      typeof audit.pendingDeletionWithPhysicalObjectCount !== "number" ||
+      typeof audit.nonCanonicalOrInconsistentPathsCount !== "number" ||
+      typeof audit.unverifiableCasesCount !== "number" ||
+      typeof audit.truncated !== "boolean" ||
+      (audit.truncated === true && audit.verdict === "PASS")
+    ) {
+      return null;
+    }
   }
   if (!Array.isArray(obj.items) || !Array.isArray(obj.diagnostics)) {
     return null;

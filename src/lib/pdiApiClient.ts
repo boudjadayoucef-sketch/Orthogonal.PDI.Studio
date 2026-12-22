@@ -6,14 +6,35 @@
 
 import { getSupabaseAccessToken } from './supabaseAuth.ts';
 
+export interface ApiErrorDetails {
+  readonly fileId?: string;
+  readonly deletionState?: string;
+  readonly state?: string;
+  readonly retryable?: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  fileId?: string;
+  deletionState?: string;
+  state?: string;
+  retryable?: boolean;
+
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    details?: ApiErrorDetails
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    if (details?.fileId !== undefined) this.fileId = details.fileId;
+    if (details?.deletionState !== undefined) this.deletionState = details.deletionState;
+    if (details?.state !== undefined) this.state = details.state;
+    if (details?.retryable !== undefined) this.retryable = details.retryable;
   }
 }
 
@@ -71,7 +92,17 @@ export async function pdiApiFetch<T = any>(
     throw new ApiError(
       errorData.error || `Erreur serveur (${res.status})`,
       res.status,
-      errorData.code
+      typeof errorData.code === 'string' ? errorData.code : undefined,
+      {
+        fileId: typeof errorData.fileId === 'string' ? errorData.fileId : undefined,
+        deletionState:
+          typeof errorData.deletionState === 'string'
+            ? errorData.deletionState
+            : undefined,
+        state: typeof errorData.state === 'string' ? errorData.state : undefined,
+        retryable:
+          typeof errorData.retryable === 'boolean' ? errorData.retryable : undefined,
+      }
     );
   }
 

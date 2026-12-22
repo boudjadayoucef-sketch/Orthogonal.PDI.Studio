@@ -100,12 +100,24 @@ export function redactSupabaseSecret(rawValue: unknown): string {
     return "[non-string]";
   }
   let sanitized = rawValue;
-  // Masque toute clé secrète Supabase ou token JWT potentiellement présent dans un message d'erreur
+  // Masque toute clé secrète Supabase, jeton JWT, Bearer, URL signée ou credential potentiellement présent
   sanitized = sanitized.replace(/sb_secret_[0-9a-zA-Z_-]+/g, "[REDACTED_SUPABASE_SECRET]");
   sanitized = sanitized.replace(/sbp_[0-9a-zA-Z_-]+/g, "[REDACTED_SUPABASE_PAT]");
   sanitized = sanitized.replace(
+    /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+    "Bearer [REDACTED_TOKEN]"
+  );
+  sanitized = sanitized.replace(
     /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g,
     "[REDACTED_JWT]"
+  );
+  sanitized = sanitized.replace(
+    /([?&](?:token|access_token|refresh_token|apikey|api_key|sig|signature|X-Amz-Signature|X-Amz-Security-Token)=)[^&\s"'<>]+/gi,
+    "$1[REDACTED_SECRET]"
+  );
+  sanitized = sanitized.replace(
+    /((?:access_token|refresh_token|provider_token|token_hash|api_key|apikey|service_role_key|service_role|deletion_lease_token|lease_token|password|passwd|secret)\s*[=:]\s*)[^\s&;,"']+/gi,
+    "$1[REDACTED_SECRET]"
   );
   return sanitized;
 }

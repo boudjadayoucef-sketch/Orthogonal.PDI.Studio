@@ -48,6 +48,7 @@ import {
 } from "./src/server/supabaseAdmin.js";
 import {
   createRequireSupabaseAuth,
+  detectForbiddenClientAdminOverride,
   requireSupabaseAdminCapability,
   requireSupabaseSuperAdmin,
   resolveSupabaseServerAuthGateway,
@@ -55,6 +56,16 @@ import {
   type SupabaseAuthRequest,
   type SupabaseServerAuthGateway,
 } from "./src/server/supabaseAuth.js";
+import {
+  recordSupabaseAdminAuditEvent,
+  recordSupabaseAdminDeniedAccessBestEffort,
+  SupabaseAdminAuditError,
+} from "./src/server/supabaseAdminAudit.js";
+import {
+  hasSupabaseAdminCapability,
+  isValidSupabaseAdminCapability,
+  type SupabaseAdminCapability,
+} from "./src/pdi/superadmin/supabaseSuperAdminFoundation.js";
 import {
   classifyServerDatabaseError,
   createSupabaseBusinessActionsService,
@@ -197,6 +208,9 @@ function sendClassifiedServerError(
   }
   if (err instanceof StorageDeletionPendingError) {
     return res.status(err.statusCode).json({
+      ok: false,
+      deleted: false,
+      state: err.deletionState,
       error: err.message,
       code: err.code,
       fileId: err.fileId,
@@ -210,6 +224,13 @@ function sendClassifiedServerError(
       code: err.code,
     });
   }
+  if (err instanceof SupabaseAdminAuditError) {
+    return res.status(err.httpStatus).json({
+      ok: false,
+      error: err.message,
+      code: err.code,
+    });
+  }
   if (err instanceof SupabaseAdminSa02Error) {
     return res.status(err.statusCode).json({
       error: err.message,
@@ -217,12 +238,6 @@ function sendClassifiedServerError(
     });
   }
   if (err instanceof SupabaseAdminSa03Error) {
-    return res.status(err.statusCode).json({
-      error: err.message,
-      code: err.code,
-    });
-  }
-  if (err instanceof SupabaseAdminSa04Error) {
     return res.status(err.statusCode).json({
       error: err.message,
       code: err.code,
@@ -257,6 +272,41 @@ function sendClassifiedServerError(
     error: fallbackMessage,
     code: fallbackCode,
   });
+}
+
+function detectStorageAdminForbiddenClientOverride(req: express.Request): string | null {
+  const baseOverride = detectForbiddenClientAdminOverride(req);
+  if (baseOverride) {
+    return baseOverride;
+  }
+
+  const headers = req.headers ?? {};
+  for (const h of ["x-actor-id", "x-actor-user-id"] as const) {
+    const val = headers[h];
+    if (val !== undefined && String(val).trim().length > 0) {
+      return `header:${h}`;
+    }
+  }
+
+  const query =
+    req.query && typeof req.query === "object" ? (req.query as Record<string, unknown>) : {};
+  for (const qk of ["actor_id", "actorId"] as const) {
+    if (query[qk] !== undefined && String(query[qk]).trim().length > 0) {
+      return `query:${qk}`;
+    }
+  }
+
+  const body =
+    req.body && typeof req.body === "object" && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+  for (const bk of ["actor_id", "actorId"] as const) {
+    if (body[bk] !== undefined && body[bk] !== null && String(body[bk]).trim().length > 0) {
+      return `body:${bk}`;
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -1138,15 +1188,124 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     }
   );
 
-  // SA-04 LOT 05 FIX-01 : Consultation strictement READ-ONLY du Storage Supabase
+  const getSafeAuditAdminClient = (): SupabaseClient | null => {
+    try {
+      return getSupabaseAdminClient();
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * SA-04 LOT 05 FIX-02.4 : Garde d'autorisation + journalisation des refus (`outcome: "denied"`)
+   * dédiée aux opérations administrateur Storage. L'identité de l'acteur provient EXCLUSIVEMENT
+   * de `req.supabaseSession` (vérifiée côté serveur).
+   */
+  const createAuditedStorageAdminGuard = (options: {
+    eventType: string;
+    resourceType: string;
+    resourceId: string;
+    capability: SupabaseAdminCapability;
+  }): express.RequestHandler => {
+    return async (req: SupabaseAuthRequest, res, next) => {
+      const session = req.supabaseSession;
+      if (!session) {
+        return res.status(401).json({
+          error: "Unauthorized: Verified Supabase session required.",
+          code: "auth/missing-token",
+        });
+      }
+
+      const overrideSource = detectStorageAdminForbiddenClientOverride(req);
+      if (overrideSource) {
+        await recordSupabaseAdminDeniedAccessBestEffort(getSafeAuditAdminClient(), {
+          actorSession: session,
+          eventType: options.eventType,
+          resourceType: options.resourceType,
+          resourceId: options.resourceId,
+          capability: options.capability,
+          reason: `forbidden_client_override:${overrideSource}`,
+          context: {
+            overrideSource,
+            method: req.method,
+            routePath: req.path,
+          },
+        });
+        return res.status(403).json({
+          ok: false,
+          error: `Forbidden: Client-supplied administrative authority or actor override (${overrideSource}) is strictly prohibited.`,
+          code: "admin/forbidden-permission-bypass",
+        });
+      }
+
+      if (
+        session.isSuperAdmin !== true ||
+        session.role !== "super_admin" ||
+        session.status !== "active" ||
+        session.emailConfirmed !== true
+      ) {
+        await recordSupabaseAdminDeniedAccessBestEffort(getSafeAuditAdminClient(), {
+          actorSession: session,
+          eventType: options.eventType,
+          resourceType: options.resourceType,
+          resourceId: options.resourceId,
+          capability: options.capability,
+          reason: "forbidden_super_admin_required",
+          context: {
+            method: req.method,
+            routePath: req.path,
+          },
+        });
+        return res.status(403).json({
+          ok: false,
+          error:
+            "Forbidden: Verified active super_admin role with confirmed email required.",
+          code: "auth/forbidden-super-admin",
+        });
+      }
+
+      if (
+        !isValidSupabaseAdminCapability(options.capability) ||
+        !hasSupabaseAdminCapability(session, options.capability)
+      ) {
+        await recordSupabaseAdminDeniedAccessBestEffort(getSafeAuditAdminClient(), {
+          actorSession: session,
+          eventType: options.eventType,
+          resourceType: options.resourceType,
+          resourceId: options.resourceId,
+          capability: options.capability,
+          reason: `capability_denied:${options.capability}`,
+          context: {
+            method: req.method,
+            routePath: req.path,
+          },
+        });
+        return res.status(403).json({
+          ok: false,
+          error: `Forbidden: Administrative capability '${options.capability}' is not granted for this session.`,
+          code: "admin/capability-denied",
+          requiredCapability: options.capability,
+        });
+      }
+
+      next();
+    };
+  };
+
+  // SA-04 LOT 05 FIX-01 + FIX-02.3 + FIX-02.4 : Consultation strictement READ-ONLY du Storage Supabase (auditée fail-closed)
   app.get(
     "/api/admin/supabase/storage",
     sandboxGuard,
     supabaseAuthMiddleware,
-    requireSupabaseSuperAdmin,
-    requireSupabaseAdminCapability("admin.storage.read"),
+    createAuditedStorageAdminGuard({
+      eventType: "storage_readonly_overview_inspected",
+      resourceType: "project_files",
+      resourceId: PDI_STORAGE_BUCKET,
+      capability: "admin.storage.read",
+    }),
     async (req: SupabaseAuthRequest, res) => {
       res.setHeader("Cache-Control", "no-store");
+      const session = req.supabaseSession!;
       try {
         const q = req.query ?? {};
         const rawQueryKeys = Object.keys(q);
@@ -1175,8 +1334,77 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           sortBy: readSingleQueryValue("sortBy"),
           sortDir: readSingleQueryValue("sortDir"),
         });
-        return res.json({ ok: true, ...payload });
+
+        try {
+          await recordSupabaseAdminAuditEvent(getSupabaseAdminClient(), {
+            actorSession: session,
+            eventType: "storage_readonly_overview_inspected",
+            resourceType: "project_files",
+            resourceId: PDI_STORAGE_BUCKET,
+            severity:
+              payload.physicalBucketAudit?.verdict === "FAIL" ? "warning" : "info",
+            outcome: "success",
+            capability: "admin.storage.read",
+            context: {
+              page: payload.pagination.page,
+              pageSize: payload.pagination.pageSize,
+              totalMetadataRecords: payload.summary.totalMetadataRecords,
+              physicalBucketVerdict:
+                payload.physicalBucketAudit?.verdict ??
+                payload.summary.physicalBucketVerificationStatus,
+              physicalObjectsInspected:
+                payload.physicalBucketAudit?.physicalObjectsInspected ?? null,
+              confirmedOrphanObjectsCount:
+                payload.physicalBucketAudit?.confirmedOrphanObjectsCount ?? null,
+              missingPhysicalObjectsCount:
+                payload.physicalBucketAudit?.missingPhysicalObjectsCount ?? null,
+              truncated: payload.physicalBucketAudit?.truncated ?? false,
+            },
+          });
+        } catch (auditErr) {
+          const auditCode =
+            auditErr instanceof SupabaseAdminAuditError
+              ? auditErr.code
+              : "admin/audit-write-failed";
+          const auditStatus =
+            auditErr instanceof SupabaseAdminAuditError ? auditErr.httpStatus : 503;
+          return res.status(auditStatus).json({
+            ok: false,
+            auditRecorded: false,
+            code: auditCode,
+            error:
+              "La lecture Storage a abouti, mais l'écriture obligatoire dans le journal d'audit (audit_logs) a échoué.",
+          });
+        }
+
+        return res.json({ ok: true, auditRecorded: true, ...payload });
       } catch (err) {
+        // Journalisation best-effort de l'échec opérationnel sans jamais masquer l'erreur métier initiale
+        const errorCode =
+          err instanceof SupabaseAdminSa04Error
+            ? err.code
+            : err instanceof ServerDatabaseUnavailableError
+              ? err.code
+              : "storage/read-failed";
+        const auditClient = getSafeAuditAdminClient();
+        if (auditClient) {
+          try {
+            await recordSupabaseAdminAuditEvent(auditClient, {
+              actorSession: session,
+              eventType: "storage_readonly_overview_inspected",
+              resourceType: "project_files",
+              resourceId: PDI_STORAGE_BUCKET,
+              severity: "warning",
+              outcome: "failure",
+              capability: "admin.storage.read",
+              context: {
+                errorCode,
+              },
+            });
+          } catch {
+            // Ne jamais masquer l'erreur métier originale
+          }
+        }
         return sendClassifiedServerError(
           res,
           err,
@@ -2552,7 +2780,7 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
             ? req.query.projectId.trim()
             : undefined;
         const storage = getStorageService();
-        const deletion = await storage.deleteProjectFile(
+        const deletion: DeleteProjectFileResult = await storage.deleteProjectFile(
           session.userId,
           fileId,
           session.isSuperAdmin,
@@ -2560,15 +2788,40 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
         );
         if (!deletion.found) {
           return res.status(404).json({
+            ok: false,
+            found: false,
+            deleted: false,
+            state: "not_found",
+            alreadyDeleted: false,
             error: "Fichier introuvable ou accès refusé.",
             code: "storage/not-found",
           });
         }
+        const verifiedState: string = deletion.state;
+        const verifiedDeleted: boolean = deletion.deleted;
+        if (verifiedState !== "deleted" || verifiedDeleted !== true) {
+          return res.status(503).json({
+            ok: false,
+            found: true,
+            deleted: false,
+            state: "deletion_pending",
+            deletionState: "deletion_pending",
+            retryable: true,
+            fileId,
+            code: "storage/deletion-pending-reconciliation",
+            error:
+              "La suppression Storage n'est pas finalisée et reste en attente de réconciliation.",
+          });
+        }
         return res.json({
           ok: true,
+          found: true,
           deleted: true,
           state: deletion.state,
           alreadyDeleted: deletion.alreadyDeleted,
+          physicalDeletionPerformed:
+            !deletion.alreadyDeleted && deletion.storageOutcome === "deleted",
+          storageOutcome: deletion.storageOutcome,
           attempts: deletion.attempts,
         });
       } catch (err) {
@@ -2584,7 +2837,7 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
 
   // =========================================================================
   // 6-TER. RÉCONCILIATION OPÉRATIONNELLE DES SUPPRESSIONS STORAGE EN ATTENTE
-  //        (MIG-06-REMOTE-ALIGNMENT-10 Section 7 — Super Admin exclusivement)
+  //        (MIG-06-REMOTE-ALIGNMENT-10 Section 7 + SA-04 LOT 05 FIX-02.4)
   //        Portable entre Vercel MVP (déclenchement Super Admin) et Hostinger KVM 2
   //        (timer systemd / cron / worker Node périodique).
   // =========================================================================
@@ -2592,19 +2845,16 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
     "/api/admin/storage/reconcile-deletions",
     sandboxGuard,
     supabaseAuthMiddleware,
-    requireSupabaseSuperAdmin,
-    requireSupabaseAdminCapability("admin.settings.manage"),
+    createAuditedStorageAdminGuard({
+      eventType: "storage_deletions_reconciled",
+      resourceType: "project_files",
+      resourceId: "batch_reconciliation",
+      capability: "admin.settings.manage",
+    }),
     async (req: SupabaseAuthRequest, res) => {
       res.setHeader("Cache-Control", "no-store");
+      const session = req.supabaseSession!;
       try {
-        const session = req.supabaseSession;
-        if (!session || !session.isSuperAdmin) {
-          return res.status(403).json({
-            error: "Forbidden: Super Admin authority is required to trigger storage reconciliation.",
-            code: "auth/super-admin-required",
-          });
-        }
-
         const rawBatchSize = req.body?.batchSize;
         if (
           rawBatchSize !== undefined &&
@@ -2659,44 +2909,29 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           workerId: `admin_${session.userId.slice(0, 8)}`,
         });
 
-        // Journalisation d'audit obligatoire dans public.audit_logs (zéro secret exposé, fail-closed si l'audit échoue)
-        let auditRecorded = false;
+        // SA-04 LOT 05 FIX-02.4 : Journalisation d'audit centralisée & fail-closed via recordSupabaseAdminAuditEvent()
         try {
-          const auditRes = await getSupabaseAdminClient()
-            .from("audit_logs")
-            .insert({
-              actor_user_id: session.userId,
-              target_user_id: session.userId,
-              event_type: "storage_deletions_reconciled",
-              resource_type: "project_files",
-              resource_id: "batch_reconciliation",
-              severity: report.errors.length > 0 ? "warning" : "info",
-              metadata: {
-                scanned: report.scanned,
-                finalized: report.finalized,
-                alreadyAbsent: report.alreadyAbsent,
-                stillPending: report.stillPending,
-                errorCount: report.errors.length,
-                batchSize,
-                minPendingAgeMs,
-                leaseDurationMs,
-              },
-            });
-          if (
-            auditRes !== null &&
-            auditRes !== undefined &&
-            typeof auditRes === "object" &&
-            !Array.isArray(auditRes) &&
-            "error" in auditRes &&
-            (auditRes.error === null || auditRes.error === undefined)
-          ) {
-            auditRecorded = true;
-          }
+          await recordSupabaseAdminAuditEvent(getSupabaseAdminClient(), {
+            actorSession: session,
+            eventType: "storage_deletions_reconciled",
+            resourceType: "project_files",
+            resourceId: "batch_reconciliation",
+            targetUserId: session.userId,
+            severity: report.errors.length > 0 ? "warning" : "info",
+            outcome: "success",
+            capability: "admin.settings.manage",
+            context: {
+              scanned: report.scanned,
+              finalized: report.finalized,
+              alreadyAbsent: report.alreadyAbsent,
+              stillPending: report.stillPending,
+              errorCount: report.errors.length,
+              batchSize,
+              minPendingAgeMs,
+              leaseDurationMs,
+            },
+          });
         } catch {
-          auditRecorded = false;
-        }
-
-        if (!auditRecorded) {
           return res.status(503).json({
             ok: false,
             auditRecorded: false,
@@ -2713,6 +2948,33 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           reconciliation: report,
         });
       } catch (err) {
+        // Journalisation best-effort de l'échec opérationnel sans jamais masquer l'erreur métier initiale
+        const errorCode =
+          err instanceof ServerDatabaseUnavailableError
+            ? err.code
+            : err instanceof StorageDeletionPendingError
+              ? err.code
+              : "storage/reconciliation-failed";
+        const auditClient = getSafeAuditAdminClient();
+        if (auditClient) {
+          try {
+            await recordSupabaseAdminAuditEvent(auditClient, {
+              actorSession: session,
+              eventType: "storage_deletions_reconciled",
+              resourceType: "project_files",
+              resourceId: "batch_reconciliation",
+              targetUserId: session.userId,
+              severity: "warning",
+              outcome: "failure",
+              capability: "admin.settings.manage",
+              context: {
+                errorCode,
+              },
+            });
+          } catch {
+            // Ne jamais masquer l'erreur métier initiale
+          }
+        }
         return sendClassifiedServerError(
           res,
           err,

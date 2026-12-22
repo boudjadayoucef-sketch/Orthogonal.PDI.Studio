@@ -50,6 +50,9 @@ import {
   type Sa04StorageFileKind,
   type Sa04StorageFileRecordItem,
   type Sa04StoragePagination,
+  type Sa04StoragePhysicalAuditAnomalySample,
+  type Sa04StoragePhysicalAuditLimits,
+  type Sa04StoragePhysicalBucketAuditReport,
   type Sa04StorageReadOnlyPayload,
   type Sa04StorageRuntimeSummary,
   type Sa04StorageSortBy,
@@ -497,6 +500,31 @@ export const SA04_STORAGE_SUMMARY_MAX_PAGES = 100;
 export const SA04_STORAGE_SUMMARY_MAX_ROWS =
   SA04_STORAGE_SUMMARY_PAGE_SIZE * SA04_STORAGE_SUMMARY_MAX_PAGES;
 
+export const SA04_STORAGE_PHYSICAL_LIST_PAGE_SIZE = 100;
+export const SA04_STORAGE_PHYSICAL_MAX_OBJECTS = 5_000;
+export const SA04_STORAGE_PHYSICAL_MAX_DEPTH = 4;
+export const SA04_STORAGE_PHYSICAL_MAX_FOLDERS = 1_000;
+export const SA04_STORAGE_PHYSICAL_MAX_LIST_CALLS = 500;
+const SA04_STORAGE_PHYSICAL_MAX_ANOMALY_SAMPLES = 50;
+const SA04_STORAGE_PRIVATE_BUCKET = "pdi-project-files" as const;
+
+const SA04_DECEPTIVE_UNICODE_OR_CONTROL_REGEX =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]/;
+const SA04_CANONICAL_SAFE_FILENAME_REGEX =
+  /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/;
+const SA04_ALLOWED_STORAGE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".json", ".pdf", ".zip", ".dxf", ".dwg", ".pcf", ".iso", ".stp", ".step",
+  ".igs", ".iges", ".ifc", ".kml", ".kmz", ".txt", ".csv", ".png", ".jpg",
+  ".jpeg", ".svg", ".webp",
+]);
+const SA04_FORBIDDEN_EXECUTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
+  ".exe", ".dll", ".so", ".dylib", ".msi", ".apk", ".bat", ".cmd", ".sh",
+  ".bash", ".ps1", ".vbs", ".vbe", ".js", ".jsx", ".ts", ".tsx", ".mjs",
+  ".cjs", ".html", ".htm", ".xhtml", ".shtml", ".php", ".phtml", ".py",
+  ".rb", ".pl", ".jar", ".war", ".com", ".scr", ".pif", ".hta", ".cpl",
+  ".reg", ".inf", ".scf", ".lnk", ".jsp", ".asp", ".aspx", ".cgi", ".wasm",
+]);
+
 export interface Sa04StorageRuntimeSnapshotProvider {
   readonly bucketName: string;
   readonly allowedMimeTypesCount: number;
@@ -513,6 +541,7 @@ export interface Sa04ServiceOptions {
   readonly storageRuntime?: Sa04StorageRuntimeSnapshotProvider;
   readonly storageSummaryPageSize?: number;
   readonly storageSummaryMaxPages?: number;
+  readonly storagePhysicalAuditBounds?: Partial<Sa04StoragePhysicalAuditLimits>;
 }
 
 export interface Sa04StorageListInput {
@@ -919,6 +948,16 @@ async function resolveProfileDetailsByIds(
   return detailsMap;
 }
 
+export interface Sa04StorageMetadataComparisonRow {
+  readonly id: string;
+  readonly ownerId: string | null;
+  readonly projectId: string | null;
+  readonly fileKind: string;
+  readonly storageBucket: string | null;
+  readonly storagePath: string | null;
+  readonly deletionState: string;
+}
+
 interface ExhaustiveProjectFilesAggregation {
   readonly totalMetadataRecords: number;
   readonly pagesFetched: number;
@@ -936,6 +975,7 @@ interface ExhaustiveProjectFilesAggregation {
   readonly recordsWithChecksumCount: number;
   readonly activeStorageFilesCount: number;
   readonly activeStorageWithChecksumCount: number;
+  readonly storageMetadataRows: readonly Sa04StorageMetadataComparisonRow[];
 }
 
 function resolveBoundedSummaryConfig(options: Sa04ServiceOptions): {
@@ -966,6 +1006,659 @@ function resolveBoundedSummaryConfig(options: Sa04ServiceOptions): {
   };
 }
 
+function resolveBoundedPhysicalAuditLimits(
+  overrides?: Partial<Sa04StoragePhysicalAuditLimits>
+): Sa04StoragePhysicalAuditLimits {
+  const clamp = (raw: unknown, min: number, max: number, fallback: number): number =>
+    typeof raw === "number" && Number.isInteger(raw) && raw >= min && raw <= max
+      ? raw
+      : fallback;
+
+  return {
+    pageSize: clamp(
+      overrides?.pageSize,
+      1,
+      SA04_STORAGE_PHYSICAL_LIST_PAGE_SIZE,
+      SA04_STORAGE_PHYSICAL_LIST_PAGE_SIZE
+    ),
+    maxObjects: clamp(
+      overrides?.maxObjects,
+      1,
+      SA04_STORAGE_PHYSICAL_MAX_OBJECTS,
+      SA04_STORAGE_PHYSICAL_MAX_OBJECTS
+    ),
+    maxDepth: clamp(
+      overrides?.maxDepth,
+      1,
+      SA04_STORAGE_PHYSICAL_MAX_DEPTH,
+      SA04_STORAGE_PHYSICAL_MAX_DEPTH
+    ),
+    maxFolders: clamp(
+      overrides?.maxFolders,
+      1,
+      SA04_STORAGE_PHYSICAL_MAX_FOLDERS,
+      SA04_STORAGE_PHYSICAL_MAX_FOLDERS
+    ),
+    maxListCalls: clamp(
+      overrides?.maxListCalls,
+      1,
+      SA04_STORAGE_PHYSICAL_MAX_LIST_CALLS,
+      SA04_STORAGE_PHYSICAL_MAX_LIST_CALLS
+    ),
+  };
+}
+
+function validateCanonicalPhysicalStoragePath(
+  storagePath: string,
+  expectedOwnerId?: string | null,
+  expectedProjectId?: string | null,
+  storageBucket?: string | null
+): { valid: true } | { valid: false; reason: string } {
+  const bucket =
+    storageBucket === undefined || storageBucket === null || storageBucket === ""
+      ? SA04_STORAGE_PRIVATE_BUCKET
+      : typeof storageBucket === "string"
+        ? storageBucket.trim()
+        : "";
+  if (bucket !== SA04_STORAGE_PRIVATE_BUCKET) {
+    return { valid: false, reason: "Storage bucket does not match private bucket pdi-project-files." };
+  }
+  if (typeof storagePath !== "string" || storagePath.length === 0 || storagePath !== storagePath.trim()) {
+    return { valid: false, reason: "Storage path is empty or contains leading/trailing whitespace." };
+  }
+  if (
+    storagePath.includes("..") ||
+    storagePath.includes("\\") ||
+    storagePath.includes("\0") ||
+    storagePath.includes("?") ||
+    storagePath.includes("#") ||
+    storagePath.includes("%") ||
+    SA04_DECEPTIVE_UNICODE_OR_CONTROL_REGEX.test(storagePath)
+  ) {
+    return { valid: false, reason: "Storage path contains traversal, encoded, or control characters." };
+  }
+  const parts = storagePath.split("/");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    return { valid: false, reason: "Storage path does not match canonical <owner_uuid>/<project_uuid>/<filename> hierarchy." };
+  }
+  const [segOwner, segProject, segFile] = parts;
+  if (!UUID_REGEX.test(segOwner) || !UUID_REGEX.test(segProject)) {
+    return { valid: false, reason: "Storage path owner or project segment is not a valid UUID." };
+  }
+  if (expectedOwnerId !== undefined) {
+    const cleanOwner = typeof expectedOwnerId === "string" ? expectedOwnerId.trim() : "";
+    if (!UUID_REGEX.test(cleanOwner) || segOwner.toLowerCase() !== cleanOwner.toLowerCase()) {
+      return { valid: false, reason: "Storage path owner segment does not match metadata owner_id." };
+    }
+  }
+  if (expectedProjectId !== undefined) {
+    const cleanProject = typeof expectedProjectId === "string" ? expectedProjectId.trim() : "";
+    if (!UUID_REGEX.test(cleanProject) || segProject.toLowerCase() !== cleanProject.toLowerCase()) {
+      return { valid: false, reason: "Storage path project segment does not match metadata project_id." };
+    }
+  }
+  if (segFile.length < 3 || segFile.length > 155 || !SA04_CANONICAL_SAFE_FILENAME_REGEX.test(segFile)) {
+    return { valid: false, reason: "Storage object filename violates canonical character whitelist." };
+  }
+  const dotSegments = segFile.split(".");
+  for (let i = 1; i < dotSegments.length; i++) {
+    const ext = `.${dotSegments[i].toLowerCase()}`;
+    if (SA04_FORBIDDEN_EXECUTABLE_EXTENSIONS.has(ext)) {
+      return { valid: false, reason: `Storage object filename contains forbidden extension '${ext}'.` };
+    }
+  }
+  const finalExt = `.${dotSegments[dotSegments.length - 1].toLowerCase()}`;
+  if (!SA04_ALLOWED_STORAGE_EXTENSIONS.has(finalExt)) {
+    return { valid: false, reason: `Storage object filename uses disallowed extension '${finalExt}'.` };
+  }
+  return { valid: true };
+}
+
+/**
+ * FIX-02.3 : Inspection physique strictement READ-ONLY du bucket privé `pdi-project-files`.
+ *
+ * Garanties impératives :
+ * - Utilise EXCLUSIVEMENT `adminClient.storage.from("pdi-project-files").list(...)`.
+ * - Zéro `remove()`, `upload()`, `move()`, `copy()`, `update()`, zéro écriture SQL, zéro RPC.
+ * - Parcours borné (pagination, maxObjects, maxDepth, maxFolders, maxListCalls, anti-boucle/cycle).
+ * - Ne déclare JAMAIS `PASS` si l'inventaire est tronqué, inaccessible, en erreur ou contient des cas non vérifiables.
+ * - Ne traite jamais `deletion_pending` comme un orphelin et n'invente aucune correspondance de chemin.
+ */
+export async function inspectPhysicalStorageOrphansReadOnly(
+  adminClient: SupabaseClient,
+  metadataRows: readonly Sa04StorageMetadataComparisonRow[],
+  limitOverrides?: Partial<Sa04StoragePhysicalAuditLimits>
+): Promise<Sa04StoragePhysicalBucketAuditReport> {
+  const limits = resolveBoundedPhysicalAuditLimits(limitOverrides);
+  const anomaliesSample: Sa04StoragePhysicalAuditAnomalySample[] = [];
+  const pushSample = (sample: Sa04StoragePhysicalAuditAnomalySample) => {
+    if (anomaliesSample.length < SA04_STORAGE_PHYSICAL_MAX_ANOMALY_SAMPLES) {
+      anomaliesSample.push({
+        ...sample,
+        path: sample.path ? sanitizeSupabaseAdminError(sample.path).slice(0, 220) : null,
+        reason: sanitizeSupabaseAdminError(sample.reason).slice(0, 240),
+      });
+    }
+  };
+
+  // Filtrer les métadonnées correspondant à des objets Storage (`storage_file` ou `storage_path` non vide)
+  const storageMetaRows = metadataRows.filter(
+    (row) =>
+      row.fileKind === "storage_file" ||
+      (typeof row.storagePath === "string" && row.storagePath.trim().length > 0)
+  );
+  const metadataRecordsInspected = storageMetaRows.length;
+
+  const makeUnavailableReport = (
+    reason: string,
+    truncationReason: string,
+    unverifiableCasesCount = 1
+  ): Sa04StoragePhysicalBucketAuditReport => {
+    pushSample({
+      kind: "unverifiable_entry",
+      path: null,
+      fileId: null,
+      deletionState: null,
+      reason,
+    });
+    return {
+      verdict: "NOT_VERIFIABLE",
+      bucketName: SA04_STORAGE_PRIVATE_BUCKET,
+      physicalObjectsInspected: 0,
+      physicalBucketBytes: null,
+      metadataRecordsInspected,
+      confirmedOrphanObjectsCount: 0,
+      missingPhysicalObjectsCount: 0,
+      pendingDeletionWithPhysicalObjectCount: 0,
+      nonCanonicalOrInconsistentPathsCount: 0,
+      unverifiableCasesCount,
+      truncated: true,
+      truncationReason,
+      limits,
+      anomaliesSample,
+    };
+  };
+
+  let bucketListFn:
+    | ((
+        path?: string,
+        options?: {
+          limit?: number;
+          offset?: number;
+          sortBy?: { column?: string; order?: string };
+        }
+      ) => Promise<{ data?: unknown; error?: unknown }>)
+    | null = null;
+
+  try {
+    const storageApi = (adminClient as unknown as {
+      storage?: { from?: (bucket: string) => { list?: unknown } };
+    })?.storage;
+    if (!storageApi || typeof storageApi.from !== "function") {
+      return makeUnavailableReport(
+        "Supabase Storage client API is unavailable for read-only physical bucket listing.",
+        "storage_api_unavailable"
+      );
+    }
+    const bucketHandle = storageApi.from(SA04_STORAGE_PRIVATE_BUCKET);
+    if (!bucketHandle || typeof bucketHandle.list !== "function") {
+      return makeUnavailableReport(
+        "Supabase Storage bucket list() method is unavailable for read-only physical inspection.",
+        "storage_api_unavailable"
+      );
+    }
+    bucketListFn = bucketHandle.list.bind(bucketHandle) as typeof bucketListFn;
+  } catch (err) {
+    return makeUnavailableReport(
+      `Unable to access read-only Storage bucket listing API: ${sanitizeSupabaseAdminError(err)}`,
+      "storage_api_unavailable"
+    );
+  }
+
+  // 1. Traversée BFS strictement READ-ONLY & bornée via `.list()`
+  const queue: Array<{ prefix: string; depth: number }> = [{ prefix: "", depth: 0 }];
+  const visitedPrefixes = new Set<string>([""]);
+  const physicalObjects: Array<{ path: string; sizeBytes: number | null }> = [];
+  const physicalPathSet = new Set<string>();
+
+  let foldersVisited = 0;
+  let listCalls = 0;
+  let truncated = false;
+  let truncationReason: string | null = null;
+  let unverifiableCasesCount = 0;
+
+  while (queue.length > 0 && !truncated) {
+    const current = queue.shift()!;
+    let offset = 0;
+    const seenNamesInPrefix = new Set<string>();
+
+    while (!truncated) {
+      if (listCalls >= limits.maxListCalls) {
+        truncated = true;
+        truncationReason = "max_list_calls_reached";
+        unverifiableCasesCount += 1;
+        pushSample({
+          kind: "unverifiable_entry",
+          path: current.prefix || "/",
+          fileId: null,
+          deletionState: null,
+          reason: `Reached bounded maxListCalls (${limits.maxListCalls}); inventory truncated.`,
+        });
+        break;
+      }
+
+      listCalls += 1;
+      let listRes: { data?: unknown; error?: unknown } | null | undefined;
+      try {
+        listRes = await bucketListFn!(current.prefix, {
+          limit: limits.pageSize,
+          offset,
+          sortBy: { column: "name", order: "asc" },
+        });
+      } catch (err) {
+        truncated = true;
+        truncationReason = "storage_list_error";
+        unverifiableCasesCount += 1;
+        pushSample({
+          kind: "unverifiable_entry",
+          path: current.prefix || "/",
+          fileId: null,
+          deletionState: null,
+          reason: `Storage list() threw an exception: ${sanitizeSupabaseAdminError(err)}`,
+        });
+        break;
+      }
+
+      if (!listRes || typeof listRes !== "object" || listRes.error) {
+        truncated = true;
+        truncationReason = "storage_list_error";
+        unverifiableCasesCount += 1;
+        pushSample({
+          kind: "unverifiable_entry",
+          path: current.prefix || "/",
+          fileId: null,
+          deletionState: null,
+          reason: `Storage list() returned an error: ${sanitizeSupabaseAdminError(
+            listRes?.error ?? "invalid list response"
+          )}`,
+        });
+        break;
+      }
+
+      if (!Array.isArray(listRes.data)) {
+        truncated = true;
+        truncationReason = "storage_list_invalid_payload";
+        unverifiableCasesCount += 1;
+        pushSample({
+          kind: "unverifiable_entry",
+          path: current.prefix || "/",
+          fileId: null,
+          deletionState: null,
+          reason: "Storage list() returned a non-array payload.",
+        });
+        break;
+      }
+
+      const entries = listRes.data as Array<Record<string, unknown>>;
+      if (entries.length === 0) {
+        break;
+      }
+
+      for (const rawEntry of entries) {
+        if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+          unverifiableCasesCount += 1;
+          pushSample({
+            kind: "unverifiable_entry",
+            path: current.prefix || "/",
+            fileId: null,
+            deletionState: null,
+            reason: "Malformed Storage list entry (expected object).",
+          });
+          continue;
+        }
+
+        const rawName = rawEntry.name;
+        if (typeof rawName !== "string" || rawName.length === 0) {
+          unverifiableCasesCount += 1;
+          pushSample({
+            kind: "unverifiable_entry",
+            path: current.prefix || "/",
+            fileId: null,
+            deletionState: null,
+            reason: "Storage list entry has an empty or non-string name.",
+          });
+          continue;
+        }
+
+        if (seenNamesInPrefix.has(rawName)) {
+          truncated = true;
+          truncationReason = "pagination_loop_detected";
+          unverifiableCasesCount += 1;
+          pushSample({
+            kind: "unverifiable_entry",
+            path: current.prefix ? `${current.prefix}/${rawName}` : rawName,
+            fileId: null,
+            deletionState: null,
+            reason: "Duplicate entry name encountered across Storage list() pagination; aborting to prevent infinite loop.",
+          });
+          break;
+        }
+        seenNamesInPrefix.add(rawName);
+
+        const fullPath = current.prefix ? `${current.prefix}/${rawName}` : rawName;
+        const hasId = typeof rawEntry.id === "string" && rawEntry.id.trim().length > 0;
+        const hasMetadataObj =
+          rawEntry.metadata !== null &&
+          rawEntry.metadata !== undefined &&
+          typeof rawEntry.metadata === "object" &&
+          !Array.isArray(rawEntry.metadata);
+        const isNullId = rawEntry.id === null || rawEntry.id === undefined;
+        const isNullMetadata =
+          rawEntry.metadata === null || rawEntry.metadata === undefined;
+
+        // Entrée ambiguë (ni dossier pur, ni fichier identifié de manière cohérente)
+        if (isNullId && !isNullMetadata) {
+          unverifiableCasesCount += 1;
+          pushSample({
+            kind: "unverifiable_entry",
+            path: fullPath,
+            fileId: null,
+            deletionState: null,
+            reason: "Ambiguous Storage entry: id is null while metadata is populated.",
+          });
+          continue;
+        }
+
+        const isFolder = isNullId && isNullMetadata;
+        if (isFolder) {
+          if (
+            rawName === "." ||
+            rawName === ".." ||
+            rawName.includes("/") ||
+            rawName.includes("\\") ||
+            visitedPrefixes.has(fullPath)
+          ) {
+            truncated = true;
+            truncationReason = "cycle_detected";
+            unverifiableCasesCount += 1;
+            pushSample({
+              kind: "unverifiable_entry",
+              path: fullPath,
+              fileId: null,
+              deletionState: null,
+              reason: "Cyclic or unsafe folder segment detected during Storage traversal.",
+            });
+            continue;
+          }
+
+          if (current.depth + 1 >= limits.maxDepth) {
+            truncated = true;
+            truncationReason = "max_depth_reached";
+            unverifiableCasesCount += 1;
+            pushSample({
+              kind: "unverifiable_entry",
+              path: fullPath,
+              fileId: null,
+              deletionState: null,
+              reason: `Folder exceeds bounded maxDepth (${limits.maxDepth}); subtree not scanned.`,
+            });
+            continue;
+          }
+
+          if (foldersVisited >= limits.maxFolders) {
+            truncated = true;
+            truncationReason = "max_folders_reached";
+            unverifiableCasesCount += 1;
+            pushSample({
+              kind: "unverifiable_entry",
+              path: fullPath,
+              fileId: null,
+              deletionState: null,
+              reason: `Reached bounded maxFolders (${limits.maxFolders}); traversal truncated.`,
+            });
+            break;
+          }
+
+          foldersVisited += 1;
+          visitedPrefixes.add(fullPath);
+          queue.push({ prefix: fullPath, depth: current.depth + 1 });
+          continue;
+        }
+
+        if (!hasId && !hasMetadataObj) {
+          unverifiableCasesCount += 1;
+          pushSample({
+            kind: "unverifiable_entry",
+            path: fullPath,
+            fileId: null,
+            deletionState: null,
+            reason: "Unable to classify Storage entry as file or folder.",
+          });
+          continue;
+        }
+
+        if (physicalObjects.length >= limits.maxObjects) {
+          truncated = true;
+          truncationReason = "max_objects_reached";
+          unverifiableCasesCount += 1;
+          pushSample({
+            kind: "unverifiable_entry",
+            path: fullPath,
+            fileId: null,
+            deletionState: null,
+            reason: `Reached bounded maxObjects (${limits.maxObjects}); physical object scan truncated.`,
+          });
+          break;
+        }
+
+        const rawSize = hasMetadataObj
+          ? (rawEntry.metadata as Record<string, unknown>).size
+          : undefined;
+        const sizeBytes = parseFiniteNonNegativeNumber(rawSize);
+
+        physicalObjects.push({ path: fullPath, sizeBytes });
+        physicalPathSet.add(fullPath);
+      }
+
+      if (truncated || entries.length < limits.pageSize) {
+        break;
+      }
+      offset += entries.length;
+    }
+  }
+
+  // 2. Indexation stricte des métadonnées `public.project_files` (sans inventer de correspondance)
+  const activeCanonicalByPath = new Map<string, Sa04StorageMetadataComparisonRow>();
+  const pendingCanonicalByPath = new Map<string, Sa04StorageMetadataComparisonRow>();
+  const deletedCanonicalByPath = new Map<string, Sa04StorageMetadataComparisonRow>();
+
+  let nonCanonicalOrInconsistentPathsCount = 0;
+
+  for (const row of storageMetaRows) {
+    const deletionState =
+      typeof row.deletionState === "string" && row.deletionState.trim().length > 0
+        ? row.deletionState.trim()
+        : "active";
+
+    if (deletionState === "deleted") {
+      if (typeof row.storagePath === "string" && row.storagePath.length > 0) {
+        deletedCanonicalByPath.set(row.storagePath, row);
+      }
+      continue;
+    }
+
+    if (typeof row.storagePath !== "string" || row.storagePath.length === 0) {
+      nonCanonicalOrInconsistentPathsCount += 1;
+      pushSample({
+        kind: "non_canonical_path",
+        path: null,
+        fileId: row.id,
+        deletionState,
+        reason: "Storage metadata record is missing a storage_path.",
+      });
+      continue;
+    }
+
+    const pathCheck = validateCanonicalPhysicalStoragePath(
+      row.storagePath,
+      row.ownerId,
+      row.projectId,
+      row.storageBucket
+    );
+    if (pathCheck.valid === false) {
+      nonCanonicalOrInconsistentPathsCount += 1;
+      pushSample({
+        kind: "non_canonical_path",
+        path: row.storagePath,
+        fileId: row.id,
+        deletionState,
+        reason: pathCheck.reason,
+      });
+      continue;
+    }
+
+    if (deletionState === "deletion_pending") {
+      if (
+        pendingCanonicalByPath.has(row.storagePath) ||
+        activeCanonicalByPath.has(row.storagePath)
+      ) {
+        nonCanonicalOrInconsistentPathsCount += 1;
+        pushSample({
+          kind: "non_canonical_path",
+          path: row.storagePath,
+          fileId: row.id,
+          deletionState,
+          reason: "Multiple active/pending metadata records reference the same storage_path.",
+        });
+      } else {
+        pendingCanonicalByPath.set(row.storagePath, row);
+      }
+    } else {
+      if (
+        activeCanonicalByPath.has(row.storagePath) ||
+        pendingCanonicalByPath.has(row.storagePath)
+      ) {
+        nonCanonicalOrInconsistentPathsCount += 1;
+        pushSample({
+          kind: "non_canonical_path",
+          path: row.storagePath,
+          fileId: row.id,
+          deletionState,
+          reason: "Multiple active/pending metadata records reference the same storage_path.",
+        });
+      } else {
+        activeCanonicalByPath.set(row.storagePath, row);
+      }
+    }
+  }
+
+  // 3. Comparaison objets physiques <-> métadonnées
+  let confirmedOrphanObjectsCount = 0;
+  let pendingDeletionWithPhysicalObjectCount = 0;
+  let missingPhysicalObjectsCount = 0;
+
+  let totalPhysicalBytes = 0;
+  let allObjectsHaveValidSize = true;
+
+  for (const physObj of physicalObjects) {
+    if (physObj.sizeBytes !== null) {
+      totalPhysicalBytes += physObj.sizeBytes;
+    } else {
+      allObjectsHaveValidSize = false;
+    }
+
+    const physPathCheck = validateCanonicalPhysicalStoragePath(physObj.path);
+    if (physPathCheck.valid === false) {
+      nonCanonicalOrInconsistentPathsCount += 1;
+      pushSample({
+        kind: "non_canonical_path",
+        path: physObj.path,
+        fileId: null,
+        deletionState: null,
+        reason: `Physical bucket object has non-canonical path: ${physPathCheck.reason}`,
+      });
+      continue;
+    }
+
+    if (activeCanonicalByPath.has(physObj.path)) {
+      continue;
+    }
+
+    const pendingRow = pendingCanonicalByPath.get(physObj.path);
+    if (pendingRow) {
+      // Règle 9 : une métadonnée `deletion_pending` dont l'objet existe encore n'est PAS un orphelin
+      pendingDeletionWithPhysicalObjectCount += 1;
+      pushSample({
+        kind: "pending_deletion_object_present",
+        path: physObj.path,
+        fileId: pendingRow.id,
+        deletionState: "deletion_pending",
+        reason: "Physical object is still present while metadata deletion_state is deletion_pending (not an orphan).",
+      });
+      continue;
+    }
+
+    const deletedRow = deletedCanonicalByPath.get(physObj.path);
+    confirmedOrphanObjectsCount += 1;
+    pushSample({
+      kind: "orphan_physical_object",
+      path: physObj.path,
+      fileId: deletedRow?.id ?? null,
+      deletionState: deletedRow ? "deleted" : null,
+      reason: deletedRow
+        ? "Physical object still exists in bucket after metadata record reached deletion_state='deleted'."
+        : "Physical object exists in bucket without any matching active or pending metadata record in public.project_files.",
+    });
+  }
+
+  // 4. Métadonnées actives sans objet physique (uniquement si le parcours est exhaustif / non tronqué)
+  if (!truncated) {
+    for (const [canonicalPath, activeRow] of activeCanonicalByPath.entries()) {
+      if (!physicalPathSet.has(canonicalPath)) {
+        missingPhysicalObjectsCount += 1;
+        pushSample({
+          kind: "missing_physical_object",
+          path: canonicalPath,
+          fileId: activeRow.id,
+          deletionState: "active",
+          reason: "Active storage metadata record has no corresponding physical object in bucket pdi-project-files.",
+        });
+      }
+    }
+  }
+
+  // 5. Calcul du verdict global (STRICTEMENT FAIL-CLOSED : jamais PASS si tronqué ou cas non vérifiables)
+  let verdict: "PASS" | "FAIL" | "NOT_VERIFIABLE";
+  if (truncated || unverifiableCasesCount > 0) {
+    verdict = "NOT_VERIFIABLE";
+  } else if (
+    confirmedOrphanObjectsCount > 0 ||
+    missingPhysicalObjectsCount > 0 ||
+    nonCanonicalOrInconsistentPathsCount > 0
+  ) {
+    verdict = "FAIL";
+  } else {
+    verdict = "PASS";
+  }
+
+  return {
+    verdict,
+    bucketName: SA04_STORAGE_PRIVATE_BUCKET,
+    physicalObjectsInspected: physicalObjects.length,
+    physicalBucketBytes: !truncated && allObjectsHaveValidSize ? totalPhysicalBytes : null,
+    metadataRecordsInspected,
+    confirmedOrphanObjectsCount,
+    missingPhysicalObjectsCount,
+    pendingDeletionWithPhysicalObjectCount,
+    nonCanonicalOrInconsistentPathsCount,
+    unverifiableCasesCount,
+    truncated,
+    truncationReason,
+    limits,
+    anomaliesSample,
+  };
+}
+
 /**
  * Agrégation globale strictement READ-ONLY, exhaustive, déterministe et bornée
  * de `public.project_files`.
@@ -985,7 +1678,7 @@ async function aggregateProjectFilesExhaustivelyReadOnly(
   bounds: { readonly pageSize: number; readonly maxPages: number; readonly maxRows: number }
 ): Promise<ExhaustiveProjectFilesAggregation> {
   const summaryColumns =
-    "id, file_kind, storage_path, size_bytes, checksum_sha256, deletion_state, deletion_last_error, deletion_lease_token, deletion_lease_expires_at";
+    "id, owner_id, project_id, file_kind, storage_bucket, storage_path, size_bytes, checksum_sha256, deletion_state, deletion_last_error, deletion_lease_token, deletion_lease_expires_at";
 
   let storageFilesCount = 0;
   let activeFilesCount = 0;
@@ -1007,6 +1700,7 @@ async function aggregateProjectFilesExhaustivelyReadOnly(
   let rowsProcessed = 0;
   let expectedTotalCount: number | null = null;
   const seenRowIds = new Set<string>();
+  const storageMetadataRows: Sa04StorageMetadataComparisonRow[] = [];
 
   while (pagesFetched < bounds.maxPages) {
     pagesFetched += 1;
@@ -1174,6 +1868,19 @@ async function aggregateProjectFilesExhaustivelyReadOnly(
         }
       }
 
+      if (isStorageFile) {
+        storageMetadataRows.push({
+          id: typeof row.id === "string" ? row.id : "",
+          ownerId: typeof row.owner_id === "string" ? row.owner_id : null,
+          projectId: typeof row.project_id === "string" ? row.project_id : null,
+          fileKind: typeof row.file_kind === "string" ? row.file_kind : "storage_file",
+          storageBucket:
+            typeof row.storage_bucket === "string" ? row.storage_bucket : null,
+          storagePath: typeof row.storage_path === "string" ? row.storage_path : null,
+          deletionState,
+        });
+      }
+
       rowsProcessed += 1;
     }
 
@@ -1217,6 +1924,7 @@ async function aggregateProjectFilesExhaustivelyReadOnly(
     recordsWithChecksumCount,
     activeStorageFilesCount,
     activeStorageWithChecksumCount,
+    storageMetadataRows,
   };
 }
 
@@ -1420,15 +2128,25 @@ export function createSupabaseSuperAdminSa04Service(
         .map((r) => r.owner_id)
         .filter((id): id is string => typeof id === "string");
 
-      const [projectNameMap, profileDetailsMap, profilesReportedStorageUsedKb] =
-        await Promise.all([
-          resolveProjectNamesByIds(adminClient, projectIds),
-          resolveProfileDetailsByIds(adminClient, ownerIds),
-          resolveProfilesReportedStorageUsedKb(adminClient, summaryBounds),
-        ]);
+      const [
+        projectNameMap,
+        profileDetailsMap,
+        profilesReportedStorageUsedKb,
+        physicalBucketAudit,
+      ] = await Promise.all([
+        resolveProjectNamesByIds(adminClient, projectIds),
+        resolveProfileDetailsByIds(adminClient, ownerIds),
+        resolveProfilesReportedStorageUsedKb(adminClient, summaryBounds),
+        inspectPhysicalStorageOrphansReadOnly(
+          adminClient,
+          aggregated.storageMetadataRows,
+          options.storagePhysicalAuditBounds
+        ),
+      ]);
 
       const runtime = resolveStorageRuntimeSummary(options.storageRuntime);
 
+      const isPhysicalScanComplete = !physicalBucketAudit.truncated;
       const summary: Sa04StorageConsumptionSummary = {
         totalMetadataRecords: aggregated.totalMetadataRecords,
         storageFilesCount: aggregated.storageFilesCount,
@@ -1444,10 +2162,19 @@ export function createSupabaseSuperAdminSa04Service(
         recordsMissingSizeBytesCount: aggregated.recordsMissingSizeBytesCount,
         recordsWithChecksumCount: aggregated.recordsWithChecksumCount,
         profilesReportedStorageUsedKb,
-        physicalBucketBytes: null,
-        physicalBucketObjectCount: null,
-        physicalBucketVerificationStatus: "NOT_VERIFIABLE",
+        physicalBucketBytes: physicalBucketAudit.physicalBucketBytes,
+        physicalBucketObjectCount: isPhysicalScanComplete
+          ? physicalBucketAudit.physicalObjectsInspected
+          : null,
+        physicalBucketVerificationStatus: physicalBucketAudit.verdict,
       };
+
+      const physicalAuditDetail =
+        physicalBucketAudit.verdict === "PASS"
+          ? `Read-only scan of '${physicalBucketAudit.bucketName}' verified ${physicalBucketAudit.physicalObjectsInspected} physical object(s) against ${physicalBucketAudit.metadataRecordsInspected} storage metadata record(s): 0 confirmed orphans, 0 missing physical objects, 0 non-canonical paths (${physicalBucketAudit.pendingDeletionWithPhysicalObjectCount} deletion_pending object(s) tracked separately).`
+          : physicalBucketAudit.verdict === "FAIL"
+            ? `Read-only scan of '${physicalBucketAudit.bucketName}' inspected ${physicalBucketAudit.physicalObjectsInspected} physical object(s) and ${physicalBucketAudit.metadataRecordsInspected} metadata record(s): ${physicalBucketAudit.confirmedOrphanObjectsCount} confirmed orphan(s), ${physicalBucketAudit.missingPhysicalObjectsCount} missing physical object(s), ${physicalBucketAudit.nonCanonicalOrInconsistentPathsCount} non-canonical path(s), ${physicalBucketAudit.pendingDeletionWithPhysicalObjectCount} pending deletion object(s).`
+            : `Physical bucket audit is NOT_VERIFIABLE (truncated=${String(physicalBucketAudit.truncated)}, reason=${physicalBucketAudit.truncationReason ?? "unverifiable_entries"}): inspected ${physicalBucketAudit.physicalObjectsInspected} object(s), ${physicalBucketAudit.metadataRecordsInspected} metadata record(s), ${physicalBucketAudit.confirmedOrphanObjectsCount} confirmed orphan(s), ${physicalBucketAudit.nonCanonicalOrInconsistentPathsCount} non-canonical path(s), ${physicalBucketAudit.unverifiableCasesCount} unverifiable case(s).`;
 
       const diagnostics: Sa04StorageDiagnosticCheck[] = [
         {
@@ -1509,10 +2236,10 @@ export function createSupabaseSuperAdminSa04Service(
           id: "physical_bucket_objects_audit",
           labelEn: "Physical bucket occupancy & orphan object scan",
           labelFr: "Occupation physique du bucket et détection d'orphelins",
-          verdict: "NOT_VERIFIABLE",
-          source: "storage.objects / Supabase Storage bucket API (excluded from read-only metadata view)",
-          detail:
-            "Physical object listing in private bucket 'pdi-project-files' is not executed by this read-only metadata endpoint; physical occupancy cannot be inferred from public.project_files.",
+          verdict: physicalBucketAudit.verdict,
+          source:
+            "Supabase Storage bucket API (pdi-project-files, read-only bounded list()) vs public.project_files",
+          detail: physicalAuditDetail,
         },
         {
           id: "storage_rls_and_privileges_live",
@@ -1531,7 +2258,7 @@ export function createSupabaseSuperAdminSa04Service(
           source: "public.profiles.storage_used_kb vs public.project_files.size_bytes",
           detail:
             profilesReportedStorageUsedKb !== null
-              ? `Profiles report ${profilesReportedStorageUsedKb} KB total; active metadata records total ${aggregated.recordedActiveBytes} bytes. Physical bucket parity remains NOT_VERIFIABLE.`
+              ? `Profiles report ${profilesReportedStorageUsedKb} KB total; active metadata records total ${aggregated.recordedActiveBytes} bytes. Quota reconciliation is out of scope (FIX-03) and remains NOT_VERIFIABLE.`
               : "Unable to read public.profiles.storage_used_kb or compare against physical bucket objects.",
         },
       ];
@@ -1644,10 +2371,14 @@ export function createSupabaseSuperAdminSa04Service(
           metadataTable: "public.project_files",
           projectsTable: "public.projects",
           profilesTable: "public.profiles",
-          physicalBucket: "NOT_VERIFIABLE",
+          physicalBucket:
+            physicalBucketAudit.verdict === "NOT_VERIFIABLE"
+              ? "NOT_VERIFIABLE"
+              : "pdi-project-files",
         },
         runtime,
         summary,
+        physicalBucketAudit,
         diagnostics,
         items,
         pagination,

@@ -5808,9 +5808,14 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         });
         expect(fileState).toBe("deleted");
         expect(storageObjects.has(pendingStoragePath)).toBe(false);
-        expect(auditLogs).toHaveLength(1);
+        // SA-04 LOT 05 FIX-02.4 : 1 entrée `denied` (étape 2 client 403) + 1 entrée `success` (étape 4 super_admin 200)
+        expect(auditLogs).toHaveLength(2);
         expect(auditLogs[0].event_type).toBe("storage_deletions_reconciled");
-        expect(auditLogs[0].actor_user_id).toBe(SUPER_ADMIN_UUID);
+        expect(auditLogs[0].actor_user_id).toBe(USER_A_UUID);
+        expect(auditLogs[0].metadata?.outcome).toBe("denied");
+        expect(auditLogs[1].event_type).toBe("storage_deletions_reconciled");
+        expect(auditLogs[1].actor_user_id).toBe(SUPER_ADMIN_UUID);
+        expect(auditLogs[1].metadata?.outcome).toBe("success");
 
         // 5. Vérifie le worker périodique Hostinger KVM 2 (`startPeriodicStorageDeletionReconciliationWorker`)
         const worker = startPeriodicStorageDeletionReconciliationWorker(mockSupabaseForRecon, {

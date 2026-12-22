@@ -1924,12 +1924,15 @@ export class StorageUploadAbortedError extends Error {
   }
 }
 
+export type StorageDeletionPendingErrorCode =
+  | "storage/deletion-pending-reconciliation"
+  | "storage/deletion-reconciliation-error"
+  | "storage/deletion-lease-rpc-unavailable"
+  | "storage/deletion-lease-conflict";
+
 export class StorageDeletionPendingError extends Error {
-  readonly statusCode = 503;
-  readonly code:
-    | "storage/deletion-pending-reconciliation"
-    | "storage/deletion-reconciliation-error"
-    | "storage/deletion-lease-rpc-unavailable";
+  readonly statusCode: 409 | 503;
+  readonly code: StorageDeletionPendingErrorCode;
   readonly fileId: string;
   readonly deletionState: "deletion_pending";
   readonly retryable = true;
@@ -1937,30 +1940,94 @@ export class StorageDeletionPendingError extends Error {
   constructor(
     fileId: string,
     message: string,
-    code:
-      | "storage/deletion-pending-reconciliation"
-      | "storage/deletion-reconciliation-error"
-      | "storage/deletion-lease-rpc-unavailable" = "storage/deletion-pending-reconciliation"
+    code: StorageDeletionPendingErrorCode = "storage/deletion-pending-reconciliation",
+    statusCode?: 409 | 503
   ) {
     super(message);
     this.name = "StorageDeletionPendingError";
     this.fileId = fileId;
     this.deletionState = "deletion_pending";
     this.code = code;
+    this.statusCode =
+      statusCode ?? (code === "storage/deletion-lease-conflict" ? 409 : 503);
   }
 }
 
 export const DEFAULT_FILE_DELETION_LEASE_DURATION_MS = 60_000;
 
-export interface DeleteProjectFileResult {
-  readonly found: boolean;
-  readonly deleted: boolean;
-  readonly state: "deleted" | "not_found";
-  readonly alreadyDeleted: boolean;
-  readonly storageOutcome: StorageRemoveClassification | "no_storage_object";
-  readonly attempts: number;
-  readonly leaseToken?: string;
+export type UploadCompensationOutcome =
+  | "removed"
+  | "remove_error"
+  | "remove_exception";
+
+export type UploadCompensationErrorCategory =
+  | "none"
+  | "storage_api_error"
+  | "storage_exception"
+  | "storage_invalid_response";
+
+export interface StorageUploadCompensationEvent {
+  readonly correlationId: string;
+  readonly operation: "upload_metadata_insert_compensation";
+  readonly uploadTransport: "disk_spool_stream" | "buffer_or_base64";
+  readonly bucket: typeof PDI_STORAGE_BUCKET;
+  readonly outcome: UploadCompensationOutcome;
+  readonly errorCategory: UploadCompensationErrorCategory;
+  readonly compensationConfirmed: boolean;
+  readonly sanitizedError: string | null;
+  readonly timestamp: string;
 }
+
+export class StorageUploadMetadataInsertError extends Error {
+  readonly code = "storage/metadata-insert-failed" as const;
+  readonly correlationId: string;
+  readonly compensationOutcome: UploadCompensationOutcome;
+  readonly compensationConfirmed: boolean;
+  readonly compensationErrorCategory: UploadCompensationErrorCategory;
+
+  constructor(
+    initialSanitizedError: string,
+    compensation: {
+      correlationId: string;
+      outcome: UploadCompensationOutcome;
+      compensationConfirmed: boolean;
+      errorCategory: UploadCompensationErrorCategory;
+    }
+  ) {
+    super(`Supabase project_files.insert failed: ${initialSanitizedError}`);
+    this.name = "StorageUploadMetadataInsertError";
+    this.correlationId = compensation.correlationId;
+    this.compensationOutcome = compensation.outcome;
+    this.compensationConfirmed = compensation.compensationConfirmed;
+    this.compensationErrorCategory = compensation.errorCategory;
+  }
+}
+
+export type DeleteProjectFileResult =
+  | {
+      readonly found: false;
+      readonly deleted: false;
+      readonly state: "not_found";
+      readonly alreadyDeleted: false;
+      readonly storageOutcome: "no_storage_object";
+      readonly attempts: 0;
+    }
+  | {
+      readonly found: true;
+      readonly deleted: true;
+      readonly state: "deleted";
+      readonly alreadyDeleted: false;
+      readonly storageOutcome: "deleted" | "already_absent" | "no_storage_object";
+      readonly attempts: number;
+    }
+  | {
+      readonly found: true;
+      readonly deleted: true;
+      readonly state: "deleted";
+      readonly alreadyDeleted: true;
+      readonly storageOutcome: "already_absent" | "no_storage_object";
+      readonly attempts: number;
+    };
 
 export interface PendingStorageReconciliationReport {
   readonly scanned: number;
@@ -2855,6 +2922,9 @@ export function createSupabaseStorageService(
   serviceOptions?: {
     concurrencyLimiter?: ReturnType<typeof createUploadConcurrencyLimiter>;
     inFlightDeletions?: Map<string, Promise<DeleteProjectFileResult>>;
+    onUploadCompensationFailure?: (
+      event: StorageUploadCompensationEvent
+    ) => void | Promise<void>;
   }
 ) {
   const initialConfig = resolveServerUploadRuntimeConfig(runtimeEnv);
@@ -2863,6 +2933,80 @@ export function createSupabaseStorageService(
     createUploadConcurrencyLimiter(initialConfig.maxConcurrentUploads);
   const inFlightDeletions =
     serviceOptions?.inFlightDeletions ?? new Map<string, Promise<DeleteProjectFileResult>>();
+  const onUploadCompensationFailure = serviceOptions?.onUploadCompensationFailure;
+
+  const compensateFailedMetadataInsert = async (
+    storagePath: string,
+    uploadTransport: "disk_spool_stream" | "buffer_or_base64",
+    initialInsertError: unknown
+  ): Promise<never> => {
+    const correlationId = `upcomp_${crypto.randomBytes(8).toString("hex")}`;
+    const timestamp = new Date().toISOString();
+    const initialSanitizedError = sanitizeSupabaseAdminError(initialInsertError);
+
+    let outcome: UploadCompensationOutcome = "removed";
+    let errorCategory: UploadCompensationErrorCategory = "none";
+    let compensationConfirmed = false;
+    let sanitizedCompensationError: string | null = null;
+
+    try {
+      const removeRes = (await adminClient.storage
+        .from(PDI_STORAGE_BUCKET)
+        .remove([storagePath])) as { data?: unknown; error?: unknown } | null | undefined;
+
+      if (!removeRes || typeof removeRes !== "object" || Array.isArray(removeRes)) {
+        outcome = "remove_error";
+        errorCategory = "storage_invalid_response";
+        compensationConfirmed = false;
+        sanitizedCompensationError =
+          "Storage remove() returned an invalid or empty response during upload compensation.";
+      } else if (removeRes.error !== null && removeRes.error !== undefined) {
+        outcome = "remove_error";
+        errorCategory = "storage_api_error";
+        compensationConfirmed = false;
+        sanitizedCompensationError = sanitizeSupabaseAdminError(removeRes.error).slice(0, 300);
+      } else {
+        outcome = "removed";
+        errorCategory = "none";
+        compensationConfirmed = true;
+        sanitizedCompensationError = null;
+      }
+    } catch (removeErr) {
+      outcome = "remove_exception";
+      errorCategory = "storage_exception";
+      compensationConfirmed = false;
+      sanitizedCompensationError = sanitizeSupabaseAdminError(removeErr).slice(0, 300);
+    }
+
+    if (!compensationConfirmed) {
+      const failureEvent: StorageUploadCompensationEvent = {
+        correlationId,
+        operation: "upload_metadata_insert_compensation",
+        uploadTransport,
+        bucket: PDI_STORAGE_BUCKET,
+        outcome,
+        errorCategory,
+        compensationConfirmed: false,
+        sanitizedError: sanitizedCompensationError,
+        timestamp,
+      };
+      console.error("[StorageUploadCompensationFailed]", JSON.stringify(failureEvent));
+      if (typeof onUploadCompensationFailure === "function") {
+        try {
+          await onUploadCompensationFailure(failureEvent);
+        } catch {
+          // Ne jamais masquer l'erreur initiale d'insertion si l'observateur d'audit échoue.
+        }
+      }
+    }
+
+    throw new StorageUploadMetadataInsertError(initialSanitizedError, {
+      correlationId,
+      outcome,
+      compensationConfirmed,
+      errorCategory,
+    });
+  };
 
   return {
     getUploadRuntimeConfig(): PdiServerUploadRuntimeConfig {
@@ -3061,10 +3205,11 @@ export function createSupabaseStorageService(
               .select("*")
               .single();
 
-            if (error) {
-              await adminClient.storage.from(PDI_STORAGE_BUCKET).remove([storagePath]).catch(() => {});
-              throw new Error(
-                `Supabase project_files.insert failed: ${sanitizeSupabaseAdminError(error)}`
+            if (error || !data) {
+              return await compensateFailedMetadataInsert(
+                storagePath,
+                "disk_spool_stream",
+                error ?? new Error("Missing inserted metadata row from public.project_files.")
               );
             }
 
@@ -3161,10 +3306,11 @@ export function createSupabaseStorageService(
           .select("*")
           .single();
 
-        if (error) {
-          await adminClient.storage.from(PDI_STORAGE_BUCKET).remove([storagePath]).catch(() => {});
-          throw new Error(
-            `Supabase project_files.insert failed: ${sanitizeSupabaseAdminError(error)}`
+        if (error || !data) {
+          return await compensateFailedMetadataInsert(
+            storagePath,
+            "buffer_or_base64",
+            error ?? new Error("Missing inserted metadata row from public.project_files.")
           );
         }
 
@@ -3345,9 +3491,19 @@ export function createSupabaseStorageService(
       const existingInFlight = inFlightDeletions.get(fileId);
       if (existingInFlight) {
         const leaderResult = await existingInFlight;
+        if (!leaderResult.found) {
+          return leaderResult;
+        }
         return {
-          ...leaderResult,
+          found: true,
+          deleted: true,
+          state: "deleted",
           alreadyDeleted: true,
+          storageOutcome:
+            leaderResult.storageOutcome === "no_storage_object"
+              ? "no_storage_object"
+              : "already_absent",
+          attempts: leaderResult.attempts,
         };
       }
 
@@ -3695,6 +3851,12 @@ export function createSupabaseStorageService(
                   attempts: Number(checkAfterConflict?.deletion_attempts ?? nextAttempts),
                 };
               }
+              throw new StorageDeletionPendingError(
+                fileId,
+                `Deletion lease conflict during finalization (${completion.errorMsg ?? "DELETION_LEASE_CONFLICT"}); record remains in deletion_pending under another lease.`,
+                "storage/deletion-lease-conflict",
+                409
+              );
             }
 
             await failDeletionLease(
@@ -3711,11 +3873,25 @@ export function createSupabaseStorageService(
             );
           }
 
+          if (completion.outcome === "already_deleted") {
+            return {
+              found: true,
+              deleted: true,
+              state: "deleted",
+              alreadyDeleted: true,
+              storageOutcome:
+                storageOutcome === "no_storage_object"
+                  ? "no_storage_object"
+                  : "already_absent",
+              attempts: nextAttempts,
+            };
+          }
+
           return {
             found: true,
             deleted: true,
             state: "deleted",
-            alreadyDeleted: completion.outcome === "already_deleted",
+            alreadyDeleted: false,
             storageOutcome,
             attempts: nextAttempts,
           };
@@ -3736,6 +3912,15 @@ export function createSupabaseStorageService(
             storageOutcome: "already_absent",
             attempts: failUpdate.attempts ?? nextAttempts,
           };
+        }
+
+        if (failUpdate.outcome === "lease_conflict") {
+          throw new StorageDeletionPendingError(
+            fileId,
+            `Deletion lease conflict while recording Storage failure (${storageOutcome}); record remains in deletion_pending under another lease.`,
+            "storage/deletion-lease-conflict",
+            409
+          );
         }
 
         if (failUpdate.outcome === "db_error") {
