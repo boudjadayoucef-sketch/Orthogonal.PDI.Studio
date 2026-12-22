@@ -689,10 +689,11 @@ export default function PdiAuthPage({
           min-height: 100vh;
           min-height: 100dvh;
           width: 100%;
+          --pdi-auth-card-w: clamp(360px, 31vw, 456px);
           background-color: #0B0D11;
           background-image: url("/assets/pdi/auth-background.jpeg");
-          background-size: auto 100%;
-          background-position: right center;
+          background-size: cover;
+          background-position: center 58%;
           background-repeat: no-repeat;
           background-attachment: fixed;
           color: #E5EDF8;
@@ -701,7 +702,7 @@ export default function PdiAuthPage({
           flex-direction: column;
           align-items: flex-start;
           justify-content: center;
-          padding: clamp(64px, 8vh, 92px) clamp(20px, 4.5vw, 72px) clamp(16px, 3vh, 28px);
+          padding: clamp(64px, 8vh, 88px) 24px clamp(58px, 7vh, 72px);
           position: relative;
           overflow-x: hidden;
           overflow-y: auto;
@@ -713,20 +714,27 @@ export default function PdiAuthPage({
           inset: 0;
           pointer-events: none;
           z-index: 1;
-          background: linear-gradient(
-            90deg,
-            rgba(11, 13, 17, 0.92) 0%,
-            rgba(11, 13, 17, 0.72) 28%,
-            rgba(11, 13, 17, 0.24) 48%,
-            rgba(11, 13, 17, 0.04) 68%,
-            rgba(11, 13, 17, 0.12) 100%
-          );
+          background:
+            radial-gradient(
+              ellipse 48% 28% at 22% 8%,
+              rgba(11, 13, 17, 0.98) 0%,
+              rgba(11, 13, 17, 0.92) 55%,
+              rgba(11, 13, 17, 0) 100%
+            ),
+            linear-gradient(
+              90deg,
+              rgba(11, 13, 17, 0.92) 0%,
+              rgba(11, 13, 17, 0.78) 32%,
+              rgba(11, 13, 17, 0.34) 44%,
+              rgba(11, 13, 17, 0.06) 58%,
+              rgba(11, 13, 17, 0.14) 100%
+            );
         }
 
         @media (min-width: 961px) and (max-aspect-ratio: 4/3) {
           .pdi-auth-container {
             background-size: cover;
-            background-position: right center;
+            background-position: 68% center;
           }
         }
 
@@ -766,7 +774,7 @@ export default function PdiAuthPage({
         }
 
         .pdi-auth-card {
-          width: min(100%, clamp(340px, 34vw, 490px));
+          width: min(100%, var(--pdi-auth-card-w));
           border-radius: 20px;
           border: 1px solid rgba(103, 232, 249, 0.24);
           background: linear-gradient(180deg, rgba(11, 17, 29, 0.90), rgba(7, 11, 18, 0.96));
@@ -774,23 +782,26 @@ export default function PdiAuthPage({
           -webkit-backdrop-filter: blur(14px);
           box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(103, 232, 249, 0.08);
           padding: clamp(16px, 2.4vh, 24px) clamp(18px, 2.2vw, 26px);
-          margin: clamp(6px, 1.4vh, 16px) 0 6px;
+          margin: clamp(6px, 1.4vh, 16px) 0 6px clamp(12px, calc(26vw - 24px - (var(--pdi-auth-card-w) / 2)), 30vw);
           position: relative;
           z-index: 10;
         }
 
         @media (max-width: 1280px) and (min-width: 961px) {
+          .pdi-auth-container {
+            --pdi-auth-card-w: clamp(350px, 34vw, 430px);
+          }
           .pdi-auth-card {
-            width: min(100%, clamp(340px, 40vw, 460px));
+            margin-left: clamp(12px, calc(24vw - 24px - (var(--pdi-auth-card-w) / 2)), 140px);
           }
         }
 
         @media (max-width: 960px) {
           .pdi-auth-container {
             align-items: center;
-            padding: 72px 16px 24px;
+            padding: 72px 16px 64px;
             background-size: cover;
-            background-position: right center;
+            background-position: 72% center;
             background-attachment: scroll;
           }
           .pdi-auth-container::before {
@@ -805,7 +816,7 @@ export default function PdiAuthPage({
 
         @media (max-width: 480px) {
           .pdi-auth-container {
-            padding: 64px 12px 20px;
+            padding: 64px 12px 60px;
           }
           .pdi-auth-card {
             border-radius: 16px;
@@ -823,12 +834,12 @@ export default function PdiAuthPage({
 
         @media (max-height: 780px) and (min-width: 961px) {
           .pdi-auth-container {
-            padding-top: 62px;
-            padding-bottom: 14px;
+            padding-top: 60px;
+            padding-bottom: 56px;
           }
           .pdi-auth-card {
             padding: 16px 22px;
-            margin-top: 6px;
+            margin-top: 4px;
           }
           .pdi-auth-tabs {
             margin: 10px 0 12px;
