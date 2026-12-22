@@ -492,6 +492,11 @@ async function resolveProfileEmailsByIds(
   return emailMap;
 }
 
+export const SA04_STORAGE_SUMMARY_PAGE_SIZE = 1000;
+export const SA04_STORAGE_SUMMARY_MAX_PAGES = 100;
+export const SA04_STORAGE_SUMMARY_MAX_ROWS =
+  SA04_STORAGE_SUMMARY_PAGE_SIZE * SA04_STORAGE_SUMMARY_MAX_PAGES;
+
 export interface Sa04StorageRuntimeSnapshotProvider {
   readonly bucketName: string;
   readonly allowedMimeTypesCount: number;
@@ -506,6 +511,8 @@ export interface Sa04StorageRuntimeSnapshotProvider {
 
 export interface Sa04ServiceOptions {
   readonly storageRuntime?: Sa04StorageRuntimeSnapshotProvider;
+  readonly storageSummaryPageSize?: number;
+  readonly storageSummaryMaxPages?: number;
 }
 
 export interface Sa04StorageListInput {
@@ -912,25 +919,385 @@ async function resolveProfileDetailsByIds(
   return detailsMap;
 }
 
+interface ExhaustiveProjectFilesAggregation {
+  readonly totalMetadataRecords: number;
+  readonly pagesFetched: number;
+  readonly storageFilesCount: number;
+  readonly activeFilesCount: number;
+  readonly deletionPendingCount: number;
+  readonly deletedFilesCount: number;
+  readonly recordsWithDeletionErrorsCount: number;
+  readonly activeLeaseCount: number;
+  readonly expiredLeaseCount: number;
+  readonly recordedActiveBytes: number;
+  readonly recordedPendingBytes: number;
+  readonly recordedTotalBytes: number;
+  readonly recordsMissingSizeBytesCount: number;
+  readonly recordsWithChecksumCount: number;
+  readonly activeStorageFilesCount: number;
+  readonly activeStorageWithChecksumCount: number;
+}
+
+function resolveBoundedSummaryConfig(options: Sa04ServiceOptions): {
+  readonly pageSize: number;
+  readonly maxPages: number;
+  readonly maxRows: number;
+} {
+  const pageSize =
+    typeof options.storageSummaryPageSize === "number" &&
+    Number.isInteger(options.storageSummaryPageSize) &&
+    options.storageSummaryPageSize >= 1 &&
+    options.storageSummaryPageSize <= SA04_STORAGE_SUMMARY_PAGE_SIZE
+      ? options.storageSummaryPageSize
+      : SA04_STORAGE_SUMMARY_PAGE_SIZE;
+
+  const maxPages =
+    typeof options.storageSummaryMaxPages === "number" &&
+    Number.isInteger(options.storageSummaryMaxPages) &&
+    options.storageSummaryMaxPages >= 1 &&
+    options.storageSummaryMaxPages <= SA04_STORAGE_SUMMARY_MAX_PAGES
+      ? options.storageSummaryMaxPages
+      : SA04_STORAGE_SUMMARY_MAX_PAGES;
+
+  return {
+    pageSize,
+    maxPages,
+    maxRows: pageSize * maxPages,
+  };
+}
+
+/**
+ * Agrégation globale strictement READ-ONLY, exhaustive, déterministe et bornée
+ * de `public.project_files`.
+ *
+ * Garanties fail-closed :
+ * - Parcourt les pages triées de manière déterministe par clé primaire (`id ASC`)
+ *   en avançant l'offset du nombre réel de lignes reçues (compatible avec tout
+ *   plafond `max-rows` PostgREST, ex. 500 ou 1000).
+ * - Exige `count: "exact"` sur chaque page et vérifie l'absence de dérive ou de doublon.
+ * - Refuse toute agrégation partielle : en cas d'erreur de page, de page vide prématurée,
+ *   de `count` absent/incohérent, de doublon d'ID ou de dépassement de borne (`maxPages`/`maxRows`),
+ *   lève `SupabaseAdminSa04Error("storage/read-failed", 503)` et ne produit jamais un diagnostic PASS.
+ */
+async function aggregateProjectFilesExhaustivelyReadOnly(
+  adminClient: SupabaseClient,
+  nowMs: number,
+  bounds: { readonly pageSize: number; readonly maxPages: number; readonly maxRows: number }
+): Promise<ExhaustiveProjectFilesAggregation> {
+  const summaryColumns =
+    "id, file_kind, storage_path, size_bytes, checksum_sha256, deletion_state, deletion_last_error, deletion_lease_token, deletion_lease_expires_at";
+
+  let storageFilesCount = 0;
+  let activeFilesCount = 0;
+  let deletionPendingCount = 0;
+  let deletedFilesCount = 0;
+  let recordsWithDeletionErrorsCount = 0;
+  let activeLeaseCount = 0;
+  let expiredLeaseCount = 0;
+  let recordedActiveBytes = 0;
+  let recordedPendingBytes = 0;
+  let recordedTotalBytes = 0;
+  let recordsMissingSizeBytesCount = 0;
+  let recordsWithChecksumCount = 0;
+  let activeStorageFilesCount = 0;
+  let activeStorageWithChecksumCount = 0;
+
+  let offset = 0;
+  let pagesFetched = 0;
+  let rowsProcessed = 0;
+  let expectedTotalCount: number | null = null;
+  const seenRowIds = new Set<string>();
+
+  while (pagesFetched < bounds.maxPages) {
+    pagesFetched += 1;
+    const rangeEnd = offset + bounds.pageSize - 1;
+
+    let pageData: RawProjectFileStorageRow[] | null = null;
+    let pageError: unknown = null;
+    let pageCount: number | null | undefined = undefined;
+
+    try {
+      const response = await (adminClient
+        .from("project_files")
+        .select(summaryColumns, { count: "exact" })
+        .order("id", { ascending: true })
+        .range(offset, rangeEnd) as unknown as Promise<{
+        data: RawProjectFileStorageRow[] | null;
+        error: unknown;
+        count?: number | null;
+      }>);
+      pageData = response?.data ?? null;
+      pageError = response?.error ?? null;
+      pageCount = response?.count;
+    } catch (err) {
+      throw new SupabaseAdminSa04Error(
+        "storage/read-failed",
+        503,
+        `Failed to aggregate storage summary page ${pagesFetched} from public.project_files: ${sanitizeSupabaseAdminError(err)}`
+      );
+    }
+
+    if (pageError) {
+      throw new SupabaseAdminSa04Error(
+        "storage/read-failed",
+        503,
+        `Failed to aggregate storage summary page ${pagesFetched} from public.project_files: ${sanitizeSupabaseAdminError(pageError)}`
+      );
+    }
+
+    if (!Array.isArray(pageData)) {
+      throw new SupabaseAdminSa04Error(
+        "storage/read-failed",
+        503,
+        `Invalid storage summary payload on page ${pagesFetched}: expected row array; refusing partial aggregation.`
+      );
+    }
+
+    if (
+      typeof pageCount !== "number" ||
+      !Number.isInteger(pageCount) ||
+      pageCount < 0
+    ) {
+      throw new SupabaseAdminSa04Error(
+        "storage/read-failed",
+        503,
+        `Missing exact row count on storage summary page ${pagesFetched}; refusing potentially truncated aggregation.`
+      );
+    }
+
+    if (expectedTotalCount === null) {
+      expectedTotalCount = pageCount;
+      if (expectedTotalCount > bounds.maxRows) {
+        throw new SupabaseAdminSa04Error(
+          "storage/read-failed",
+          503,
+          `Storage summary row count (${expectedTotalCount}) exceeds bounded read-only aggregation limit (${bounds.maxRows}); refusing partial aggregation.`
+        );
+      }
+    } else if (pageCount !== expectedTotalCount) {
+      throw new SupabaseAdminSa04Error(
+        "storage/read-failed",
+        503,
+        `Concurrent public.project_files count change detected during storage summary pagination (${expectedTotalCount} -> ${pageCount}); refusing inconsistent partial aggregation.`
+      );
+    }
+
+    if (expectedTotalCount === 0) {
+      if (pageData.length !== 0) {
+        throw new SupabaseAdminSa04Error(
+          "storage/read-failed",
+          503,
+          "Inconsistent storage summary response: exact count is 0 but rows were returned."
+        );
+      }
+      break;
+    }
+
+    if (pageData.length === 0) {
+      throw new SupabaseAdminSa04Error(
+        "storage/read-failed",
+        503,
+        `Incomplete storage summary pagination: received empty page ${pagesFetched} after ${rowsProcessed}/${expectedTotalCount} rows; refusing partial aggregation.`
+      );
+    }
+
+    for (const row of pageData) {
+      if (typeof row?.id === "string" && row.id.trim().length > 0) {
+        const cleanId = row.id.trim();
+        if (seenRowIds.has(cleanId)) {
+          throw new SupabaseAdminSa04Error(
+            "storage/read-failed",
+            503,
+            `Duplicate row detected during storage summary pagination on page ${pagesFetched}; refusing inconsistent aggregation.`
+          );
+        }
+        seenRowIds.add(cleanId);
+      }
+
+      const isStorageFile =
+        row.file_kind === "storage_file" ||
+        (typeof row.storage_path === "string" &&
+          row.storage_path.trim().length > 0);
+      if (isStorageFile) storageFilesCount += 1;
+
+      const deletionState =
+        typeof row.deletion_state === "string" &&
+        row.deletion_state.trim().length > 0
+          ? row.deletion_state
+          : "active";
+
+      const sizeBytes = parseFiniteNonNegativeNumber(row.size_bytes);
+      if (sizeBytes !== null) {
+        recordedTotalBytes += sizeBytes;
+      } else if (isStorageFile && deletionState !== "deleted") {
+        recordsMissingSizeBytesCount += 1;
+      }
+
+      const hasChecksum =
+        typeof row.checksum_sha256 === "string" &&
+        row.checksum_sha256.trim().length > 0;
+      if (hasChecksum) recordsWithChecksumCount += 1;
+
+      if (deletionState === "deletion_pending") {
+        deletionPendingCount += 1;
+        if (sizeBytes !== null) recordedPendingBytes += sizeBytes;
+      } else if (deletionState === "deleted") {
+        deletedFilesCount += 1;
+      } else {
+        activeFilesCount += 1;
+        if (sizeBytes !== null) recordedActiveBytes += sizeBytes;
+        if (isStorageFile) {
+          activeStorageFilesCount += 1;
+          if (hasChecksum) activeStorageWithChecksumCount += 1;
+        }
+      }
+
+      if (
+        typeof row.deletion_last_error === "string" &&
+        row.deletion_last_error.trim().length > 0
+      ) {
+        recordsWithDeletionErrorsCount += 1;
+      }
+
+      const hasLeaseToken =
+        typeof row.deletion_lease_token === "string" &&
+        row.deletion_lease_token.trim().length > 0;
+      if (hasLeaseToken) {
+        const expiresMs =
+          typeof row.deletion_lease_expires_at === "string"
+            ? Date.parse(row.deletion_lease_expires_at)
+            : NaN;
+        if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
+          expiredLeaseCount += 1;
+        } else {
+          activeLeaseCount += 1;
+        }
+      }
+
+      rowsProcessed += 1;
+    }
+
+    offset += pageData.length;
+
+    if (rowsProcessed > expectedTotalCount) {
+      throw new SupabaseAdminSa04Error(
+        "storage/read-failed",
+        503,
+        `Inconsistent storage summary pagination: aggregated ${rowsProcessed} rows exceeding exact count ${expectedTotalCount}; refusing inconsistent aggregation.`
+      );
+    }
+
+    if (rowsProcessed === expectedTotalCount) {
+      break;
+    }
+  }
+
+  if (expectedTotalCount === null || rowsProcessed !== expectedTotalCount) {
+    throw new SupabaseAdminSa04Error(
+      "storage/read-failed",
+      503,
+      `Storage summary pagination did not reach exhaustiveness (${rowsProcessed}/${expectedTotalCount ?? "unknown"} rows across ${pagesFetched}/${bounds.maxPages} pages); refusing partial aggregation.`
+    );
+  }
+
+  return {
+    totalMetadataRecords: rowsProcessed,
+    pagesFetched,
+    storageFilesCount,
+    activeFilesCount,
+    deletionPendingCount,
+    deletedFilesCount,
+    recordsWithDeletionErrorsCount,
+    activeLeaseCount,
+    expiredLeaseCount,
+    recordedActiveBytes,
+    recordedPendingBytes,
+    recordedTotalBytes,
+    recordsMissingSizeBytesCount,
+    recordsWithChecksumCount,
+    activeStorageFilesCount,
+    activeStorageWithChecksumCount,
+  };
+}
+
 async function resolveProfilesReportedStorageUsedKb(
-  adminClient: SupabaseClient
+  adminClient: SupabaseClient,
+  bounds: { readonly pageSize: number; readonly maxPages: number; readonly maxRows: number }
 ): Promise<number | null> {
   try {
-    const table = adminClient.from("profiles") as unknown as {
-      select?: (cols: string) => Promise<{
-        data: Array<{ storage_used_kb?: number | string | null }> | null;
-        error: unknown;
-      }>;
-    };
-    if (!table || typeof table.select !== "function") return null;
-    const res = await table.select("storage_used_kb");
-    if (!res || res.error || !Array.isArray(res.data)) return null;
     let totalKb = 0;
-    for (const row of res.data) {
-      const kb = parseFiniteNonNegativeNumber(row?.storage_used_kb);
-      if (kb !== null) totalKb += kb;
+    let offset = 0;
+    let pagesFetched = 0;
+    let rowsProcessed = 0;
+    let expectedTotalCount: number | null = null;
+    const seenIds = new Set<string>();
+
+    while (pagesFetched < bounds.maxPages) {
+      pagesFetched += 1;
+      const table = adminClient.from("profiles") as unknown as {
+        select?: (
+          cols: string,
+          opts?: { count?: string }
+        ) => {
+          order?: (
+            col: string,
+            opts?: { ascending?: boolean }
+          ) => {
+            range?: (
+              from: number,
+              to: number
+            ) => Promise<{
+              data: Array<{ id?: string; storage_used_kb?: number | string | null }> | null;
+              error: unknown;
+              count?: number | null;
+            }>;
+          };
+        };
+      };
+      if (!table || typeof table.select !== "function") return null;
+      const selectCall = table.select("id, storage_used_kb", { count: "exact" });
+      if (!selectCall || typeof selectCall.order !== "function") return null;
+      const orderCall = selectCall.order("id", { ascending: true });
+      if (!orderCall || typeof orderCall.range !== "function") return null;
+
+      const res = await orderCall.range(offset, offset + bounds.pageSize - 1);
+      if (!res || res.error || !Array.isArray(res.data)) return null;
+      if (
+        typeof res.count !== "number" ||
+        !Number.isInteger(res.count) ||
+        res.count < 0
+      ) {
+        return null;
+      }
+
+      if (expectedTotalCount === null) {
+        expectedTotalCount = res.count;
+        if (expectedTotalCount > bounds.maxRows) return null;
+      } else if (res.count !== expectedTotalCount) {
+        return null;
+      }
+
+      if (expectedTotalCount === 0) {
+        return res.data.length === 0 ? 0 : null;
+      }
+      if (res.data.length === 0) return null;
+
+      for (const row of res.data) {
+        if (typeof row?.id === "string" && row.id.trim().length > 0) {
+          if (seenIds.has(row.id.trim())) return null;
+          seenIds.add(row.id.trim());
+        }
+        const kb = parseFiniteNonNegativeNumber(row?.storage_used_kb);
+        if (kb !== null) totalKb += kb;
+        rowsProcessed += 1;
+      }
+
+      offset += res.data.length;
+      if (rowsProcessed > expectedTotalCount) return null;
+      if (rowsProcessed === expectedTotalCount) return totalKb;
     }
-    return totalKb;
+
+    return null;
   } catch {
     return null;
   }
@@ -1037,32 +1404,13 @@ export function createSupabaseSuperAdminSa04Service(
         );
       }
 
-      // 2. Lecture agrégée des métadonnées globales dans `public.project_files` (strictement READ-ONLY)
-      let allSummaryRows: RawProjectFileStorageRow[] = [];
-      try {
-        const { data, error } = await adminClient
-          .from("project_files")
-          .select(
-            "file_kind, storage_path, size_bytes, checksum_sha256, deletion_state, deletion_last_error, deletion_lease_token, deletion_lease_expires_at"
-          );
-        if (error) {
-          throw new SupabaseAdminSa04Error(
-            "storage/read-failed",
-            503,
-            `Failed to compute storage summary from public.project_files: ${sanitizeSupabaseAdminError(error)}`
-          );
-        }
-        allSummaryRows = Array.isArray(data)
-          ? (data as RawProjectFileStorageRow[])
-          : [];
-      } catch (err) {
-        if (err instanceof SupabaseAdminSa04Error) throw err;
-        throw new SupabaseAdminSa04Error(
-          "storage/read-failed",
-          503,
-          `Failed to compute storage summary from public.project_files: ${sanitizeSupabaseAdminError(err)}`
-        );
-      }
+      // 2. Agrégation globale exhaustive, déterministe et bornée de `public.project_files` (strictement READ-ONLY)
+      const summaryBounds = resolveBoundedSummaryConfig(options);
+      const aggregated = await aggregateProjectFilesExhaustivelyReadOnly(
+        adminClient,
+        nowMs,
+        summaryBounds
+      );
 
       // 3. Enrichissement non bloquant & strictement READ-ONLY (`public.projects` + `public.profiles`)
       const projectIds = pagedRows
@@ -1076,103 +1424,25 @@ export function createSupabaseSuperAdminSa04Service(
         await Promise.all([
           resolveProjectNamesByIds(adminClient, projectIds),
           resolveProfileDetailsByIds(adminClient, ownerIds),
-          resolveProfilesReportedStorageUsedKb(adminClient),
+          resolveProfilesReportedStorageUsedKb(adminClient, summaryBounds),
         ]);
-
-      // 4. Agrégation déterministe sur les métadonnées DB réelles
-      let storageFilesCount = 0;
-      let activeFilesCount = 0;
-      let deletionPendingCount = 0;
-      let deletedFilesCount = 0;
-      let recordsWithDeletionErrorsCount = 0;
-      let activeLeaseCount = 0;
-      let expiredLeaseCount = 0;
-      let recordedActiveBytes = 0;
-      let recordedPendingBytes = 0;
-      let recordedTotalBytes = 0;
-      let recordsMissingSizeBytesCount = 0;
-      let recordsWithChecksumCount = 0;
-      let activeStorageFilesCount = 0;
-      let activeStorageWithChecksumCount = 0;
-
-      for (const row of allSummaryRows) {
-        const isStorageFile =
-          row.file_kind === "storage_file" ||
-          (typeof row.storage_path === "string" &&
-            row.storage_path.trim().length > 0);
-        if (isStorageFile) storageFilesCount += 1;
-
-        const deletionState =
-          typeof row.deletion_state === "string" &&
-          row.deletion_state.trim().length > 0
-            ? row.deletion_state
-            : "active";
-
-        const sizeBytes = parseFiniteNonNegativeNumber(row.size_bytes);
-        if (sizeBytes !== null) {
-          recordedTotalBytes += sizeBytes;
-        } else if (isStorageFile && deletionState !== "deleted") {
-          recordsMissingSizeBytesCount += 1;
-        }
-
-        const hasChecksum =
-          typeof row.checksum_sha256 === "string" &&
-          row.checksum_sha256.trim().length > 0;
-        if (hasChecksum) recordsWithChecksumCount += 1;
-
-        if (deletionState === "deletion_pending") {
-          deletionPendingCount += 1;
-          if (sizeBytes !== null) recordedPendingBytes += sizeBytes;
-        } else if (deletionState === "deleted") {
-          deletedFilesCount += 1;
-        } else {
-          activeFilesCount += 1;
-          if (sizeBytes !== null) recordedActiveBytes += sizeBytes;
-          if (isStorageFile) {
-            activeStorageFilesCount += 1;
-            if (hasChecksum) activeStorageWithChecksumCount += 1;
-          }
-        }
-
-        if (
-          typeof row.deletion_last_error === "string" &&
-          row.deletion_last_error.trim().length > 0
-        ) {
-          recordsWithDeletionErrorsCount += 1;
-        }
-
-        const hasLeaseToken =
-          typeof row.deletion_lease_token === "string" &&
-          row.deletion_lease_token.trim().length > 0;
-        if (hasLeaseToken) {
-          const expiresMs =
-            typeof row.deletion_lease_expires_at === "string"
-              ? Date.parse(row.deletion_lease_expires_at)
-              : NaN;
-          if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
-            expiredLeaseCount += 1;
-          } else {
-            activeLeaseCount += 1;
-          }
-        }
-      }
 
       const runtime = resolveStorageRuntimeSummary(options.storageRuntime);
 
       const summary: Sa04StorageConsumptionSummary = {
-        totalMetadataRecords: allSummaryRows.length,
-        storageFilesCount,
-        activeFilesCount,
-        deletionPendingCount,
-        deletedFilesCount,
-        recordsWithDeletionErrorsCount,
-        activeLeaseCount,
-        expiredLeaseCount,
-        recordedActiveBytes,
-        recordedPendingBytes,
-        recordedTotalBytes,
-        recordsMissingSizeBytesCount,
-        recordsWithChecksumCount,
+        totalMetadataRecords: aggregated.totalMetadataRecords,
+        storageFilesCount: aggregated.storageFilesCount,
+        activeFilesCount: aggregated.activeFilesCount,
+        deletionPendingCount: aggregated.deletionPendingCount,
+        deletedFilesCount: aggregated.deletedFilesCount,
+        recordsWithDeletionErrorsCount: aggregated.recordsWithDeletionErrorsCount,
+        activeLeaseCount: aggregated.activeLeaseCount,
+        expiredLeaseCount: aggregated.expiredLeaseCount,
+        recordedActiveBytes: aggregated.recordedActiveBytes,
+        recordedPendingBytes: aggregated.recordedPendingBytes,
+        recordedTotalBytes: aggregated.recordedTotalBytes,
+        recordsMissingSizeBytesCount: aggregated.recordsMissingSizeBytesCount,
+        recordsWithChecksumCount: aggregated.recordsWithChecksumCount,
         profilesReportedStorageUsedKb,
         physicalBucketBytes: null,
         physicalBucketObjectCount: null,
@@ -1199,8 +1469,8 @@ export function createSupabaseSuperAdminSa04Service(
           labelEn: "PostgreSQL metadata table (public.project_files)",
           labelFr: "Table de métadonnées PostgreSQL (public.project_files)",
           verdict: "PASS",
-          source: "public.project_files (read-only SELECT)",
-          detail: `${summary.totalMetadataRecords} metadata record(s) readable (${summary.activeFilesCount} active, ${summary.deletionPendingCount} deletion_pending, ${summary.deletedFilesCount} deleted).`,
+          source: "public.project_files (read-only bounded paginated SELECT)",
+          detail: `${summary.totalMetadataRecords} metadata record(s) exhaustively aggregated across ${aggregated.pagesFetched} page(s) (${summary.activeFilesCount} active, ${summary.deletionPendingCount} deletion_pending, ${summary.deletedFilesCount} deleted).`,
         },
         {
           id: "pending_deletions_health",
@@ -1223,16 +1493,17 @@ export function createSupabaseSuperAdminSa04Service(
           labelEn: "SHA-256 checksum coverage (active storage files)",
           labelFr: "Couverture des empreintes SHA-256 (fichiers actifs)",
           verdict:
-            activeStorageFilesCount === 0
+            aggregated.activeStorageFilesCount === 0
               ? "NOT_VERIFIABLE"
-              : activeStorageWithChecksumCount === activeStorageFilesCount
+              : aggregated.activeStorageWithChecksumCount ===
+                  aggregated.activeStorageFilesCount
                 ? "PASS"
                 : "FAIL",
           source: "public.project_files.checksum_sha256",
           detail:
-            activeStorageFilesCount === 0
+            aggregated.activeStorageFilesCount === 0
               ? "No active storage_file rows exist in public.project_files to verify SHA-256 coverage."
-              : `${activeStorageWithChecksumCount}/${activeStorageFilesCount} active storage file(s) carry a SHA-256 checksum.`,
+              : `${aggregated.activeStorageWithChecksumCount}/${aggregated.activeStorageFilesCount} active storage file(s) carry a SHA-256 checksum.`,
         },
         {
           id: "physical_bucket_objects_audit",
@@ -1260,7 +1531,7 @@ export function createSupabaseSuperAdminSa04Service(
           source: "public.profiles.storage_used_kb vs public.project_files.size_bytes",
           detail:
             profilesReportedStorageUsedKb !== null
-              ? `Profiles report ${profilesReportedStorageUsedKb} KB total; active metadata records total ${recordedActiveBytes} bytes. Physical bucket parity remains NOT_VERIFIABLE.`
+              ? `Profiles report ${profilesReportedStorageUsedKb} KB total; active metadata records total ${aggregated.recordedActiveBytes} bytes. Physical bucket parity remains NOT_VERIFIABLE.`
               : "Unable to read public.profiles.storage_used_kb or compare against physical bucket objects.",
         },
       ];

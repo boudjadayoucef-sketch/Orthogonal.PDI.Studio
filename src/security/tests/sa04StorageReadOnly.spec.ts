@@ -202,11 +202,20 @@ function createSampleRows(): MockProjectFileRow[] {
 function createReadOnlyInstrumentedSupabaseMock(initialState: {
   rows: MockProjectFileRow[];
   failProjectFiles?: boolean;
+  postgrestMaxRows?: number;
 }) {
   const state = {
     rows: initialState.rows,
     failProjectFiles: Boolean(initialState.failProjectFiles),
+    postgrestMaxRows: initialState.postgrestMaxRows ?? 1000,
+    failOnSummaryPage: null as number | null,
+    dropExactCountOnSummaryPage: null as number | null,
+    returnEmptyOnSummaryPage: null as number | null,
+    overrideCountOnSummaryPage: null as { page: number; count: number } | null,
+    duplicateRowOnSummaryPage: null as number | null,
   };
+
+  let summaryPageCounter = 0;
 
   const spies = {
     insert: vi.fn(),
@@ -218,6 +227,11 @@ function createReadOnlyInstrumentedSupabaseMock(initialState: {
     lastRange: null as [number, number] | null,
     lastOrFilter: null as string | null,
     lastOrder: null as { col: string; ascending: boolean } | null,
+    summaryRanges: [] as Array<[number, number]>,
+    summaryOrders: [] as Array<{ col: string; ascending: boolean }>,
+    resetSummaryCounter: () => {
+      summaryPageCounter = 0;
+    },
   };
 
   const projectsData = [
@@ -273,22 +287,11 @@ function createReadOnlyInstrumentedSupabaseMock(initialState: {
       if (table === "project_files") {
         return {
           ...forbiddenMutators,
-          select: (_cols: string, opts?: { count?: string }) => {
-            if (opts?.count !== "exact") {
-              // Summary read query
-              return Promise.resolve(
-                state.failProjectFiles
-                  ? {
-                      data: null,
-                      error: {
-                        message: `DB outage with ${SYNTHETIC_SECRET_KEY}`,
-                      },
-                    }
-                  : { data: [...state.rows], error: null }
-              );
-            }
-
+          select: (cols: string, opts?: { count?: string }) => {
+            const isInventoryQuery = cols.includes("project_id");
             let working = [...state.rows];
+            let orderedBy: { col: string; ascending: boolean } | null = null;
+
             const builder: any = {
               eq: (col: string, val: unknown) => {
                 working = working.filter((r: any) => r[col] === val);
@@ -322,7 +325,12 @@ function createReadOnlyInstrumentedSupabaseMock(initialState: {
               },
               order: (col: string, o?: { ascending?: boolean }) => {
                 const ascending = o?.ascending !== false;
-                spies.lastOrder = { col, ascending };
+                orderedBy = { col, ascending };
+                if (isInventoryQuery) {
+                  spies.lastOrder = orderedBy;
+                } else {
+                  spies.summaryOrders.push(orderedBy);
+                }
                 working.sort((a: any, b: any) => {
                   const av = a[col] ?? "";
                   const bv = b[col] ?? "";
@@ -333,7 +341,13 @@ function createReadOnlyInstrumentedSupabaseMock(initialState: {
                 return builder;
               },
               range: (from: number, to: number) => {
-                spies.lastRange = [from, to];
+                if (isInventoryQuery) {
+                  spies.lastRange = [from, to];
+                } else {
+                  summaryPageCounter += 1;
+                  spies.summaryRanges.push([from, to]);
+                }
+
                 if (state.failProjectFiles) {
                   return Promise.resolve({
                     data: null,
@@ -343,12 +357,61 @@ function createReadOnlyInstrumentedSupabaseMock(initialState: {
                     count: null,
                   });
                 }
+
+                if (!isInventoryQuery) {
+                  if (state.failOnSummaryPage === summaryPageCounter) {
+                    return Promise.resolve({
+                      data: null,
+                      error: {
+                        message: `Intermediate page ${summaryPageCounter} read timeout (${SYNTHETIC_SECRET_KEY})`,
+                      },
+                      count: null,
+                    });
+                  }
+                  if (state.returnEmptyOnSummaryPage === summaryPageCounter) {
+                    return Promise.resolve({
+                      data: [],
+                      error: null,
+                      count: working.length,
+                    });
+                  }
+                }
+
                 const total = working.length;
-                const sliced = working.slice(from, to + 1);
+                const requestedWindow = Math.max(0, to - from + 1);
+                const effectiveWindow = Math.min(
+                  requestedWindow,
+                  state.postgrestMaxRows
+                );
+                let sliced = working.slice(from, from + effectiveWindow);
+
+                if (
+                  !isInventoryQuery &&
+                  state.duplicateRowOnSummaryPage === summaryPageCounter &&
+                  working.length > 0 &&
+                  sliced.length > 0
+                ) {
+                  sliced = [working[0], ...sliced.slice(1)];
+                }
+
+                let reportedCount: number | null =
+                  opts?.count === "exact" ? total : null;
+
+                if (!isInventoryQuery) {
+                  if (state.dropExactCountOnSummaryPage === summaryPageCounter) {
+                    reportedCount = null;
+                  } else if (
+                    state.overrideCountOnSummaryPage &&
+                    state.overrideCountOnSummaryPage.page === summaryPageCounter
+                  ) {
+                    reportedCount = state.overrideCountOnSummaryPage.count;
+                  }
+                }
+
                 return Promise.resolve({
                   data: sliced,
                   error: null,
-                  count: total,
+                  count: reportedCount,
                 });
               },
             };
@@ -372,14 +435,31 @@ function createReadOnlyInstrumentedSupabaseMock(initialState: {
       if (table === "profiles") {
         return {
           ...forbiddenMutators,
-          select: (cols: string) => {
-            if (cols === "storage_used_kb") {
-              return Promise.resolve({
-                data: profilesData.map((p) => ({
-                  storage_used_kb: p.storage_used_kb,
-                })),
-                error: null,
-              });
+          select: (cols: string, opts?: { count?: string }) => {
+            if (cols.includes("storage_used_kb")) {
+              const sorted = [...profilesData].sort((a, b) =>
+                a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+              );
+              return {
+                order: () => ({
+                  range: async (from: number, to: number) => {
+                    const effectiveWindow = Math.min(
+                      Math.max(0, to - from + 1),
+                      state.postgrestMaxRows
+                    );
+                    return {
+                      data: sorted
+                        .slice(from, from + effectiveWindow)
+                        .map((p) => ({
+                          id: p.id,
+                          storage_used_kb: p.storage_used_kb,
+                        })),
+                      error: null,
+                      count: opts?.count === "exact" ? sorted.length : null,
+                    };
+                  },
+                }),
+              };
             }
             return {
               in: async (_col: string, ids: string[]) => ({
@@ -519,6 +599,13 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
   beforeEach(() => {
     mockDb.state.rows = createSampleRows();
     mockDb.state.failProjectFiles = false;
+    mockDb.state.postgrestMaxRows = 1000;
+    mockDb.state.failOnSummaryPage = null;
+    mockDb.state.dropExactCountOnSummaryPage = null;
+    mockDb.state.returnEmptyOnSummaryPage = null;
+    mockDb.state.overrideCountOnSummaryPage = null;
+    mockDb.state.duplicateRowOnSummaryPage = null;
+    mockDb.spies.resetSummaryCounter();
     mockDb.spies.insert.mockClear();
     mockDb.spies.update.mockClear();
     mockDb.spies.delete.mockClear();
@@ -528,6 +615,8 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
     mockDb.spies.lastRange = null;
     mockDb.spies.lastOrFilter = null;
     mockDb.spies.lastOrder = null;
+    mockDb.spies.summaryRanges = [];
+    mockDb.spies.summaryOrders = [];
   });
 
   it("1. refuse l'accès anonyme (HTTP 401)", async () => {
@@ -1040,5 +1129,401 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
       expect(content).not.toContain("service_role");
       expect(content).not.toContain("localStorage");
     }
+  });
+
+  // ==========================================================================
+  // SA-04 LOT 05 FIX-01 R1 — AGRÉGATION EXHAUSTIVE PAGINÉE & BORNÉE (TESTS OBLIGATOIRES)
+  // ==========================================================================
+
+  function generateLargeDeterministicDataset(totalRows: number): {
+    rows: MockProjectFileRow[];
+    expected: {
+      totalMetadataRecords: number;
+      storageFilesCount: number;
+      activeFilesCount: number;
+      deletionPendingCount: number;
+      deletedFilesCount: number;
+      recordsWithDeletionErrorsCount: number;
+      activeLeaseCount: number;
+      expiredLeaseCount: number;
+      recordedActiveBytes: number;
+      recordedPendingBytes: number;
+      recordedTotalBytes: number;
+      recordsMissingSizeBytesCount: number;
+      recordsWithChecksumCount: number;
+    };
+  } {
+    const futureIso = new Date(Date.now() + 15 * 60_000).toISOString();
+    const pastIso = new Date(Date.now() - 15 * 60_000).toISOString();
+    const rows: MockProjectFileRow[] = [];
+
+    let storageFilesCount = 0;
+    let activeFilesCount = 0;
+    let deletionPendingCount = 0;
+    let deletedFilesCount = 0;
+    let recordsWithDeletionErrorsCount = 0;
+    let activeLeaseCount = 0;
+    let expiredLeaseCount = 0;
+    let recordedActiveBytes = 0;
+    let recordedPendingBytes = 0;
+    let recordedTotalBytes = 0;
+    let recordsMissingSizeBytesCount = 0;
+    let recordsWithChecksumCount = 0;
+
+    for (let i = 0; i < totalRows; i += 1) {
+      const hex = i.toString(16).padStart(12, "0");
+      const id = `00000000-0000-4000-8000-${hex}`;
+      const mod = i % 10;
+
+      // Distribution déterministe couvrant tous les états au-delà de la page 1 (lignes > 1000 incluses)
+      let deletionState: "active" | "deletion_pending" | "deleted" = "active";
+      if (mod === 7 || mod === 8) deletionState = "deletion_pending";
+      else if (mod === 9) deletionState = "deleted";
+
+      const isStorageFile = mod !== 6; // mod 6 = attachment sans storage_path
+      const fileKind = isStorageFile ? "storage_file" : "attachment";
+      const storagePath = isStorageFile
+        ? `${CLIENT_UUID}/${PROJECT_A_UUID}/${id}-file-${i}.pdf`
+        : null;
+
+      // 1 fichier actif sur 25 sans size_bytes pour vérifier recordsMissingSizeBytesCount
+      const sizeBytes =
+        isStorageFile && deletionState === "active" && i % 25 === 0
+          ? null
+          : 1024 + (i % 50) * 512;
+
+      // Checksum absent sur i % 30 === 0 pour tester checksum_coverage sur toutes les pages
+      const checksumSha256 =
+        i % 30 === 0
+          ? null
+          : `${hex}${"a".repeat(52)}`;
+
+      // Erreur de suppression sur deletion_pending pairs (incl. lignes > 1000)
+      const deletionLastError =
+        deletionState === "deletion_pending" && i % 2 === 0
+          ? `Timeout on item ${i} (${SYNTHETIC_SECRET_KEY})`
+          : null;
+
+      // Baux actifs (mod === 7) et expirés (mod === 8) avec jeton secret à ne jamais exposer
+      const deletionLeaseToken =
+        deletionState === "deletion_pending"
+          ? `${SYNTHETIC_LEASE_TOKEN}_${i}`
+          : null;
+      const deletionLeaseExpiresAt =
+        mod === 7 ? futureIso : mod === 8 ? pastIso : null;
+
+      if (isStorageFile) storageFilesCount += 1;
+      if (sizeBytes !== null) {
+        recordedTotalBytes += sizeBytes;
+      } else if (isStorageFile && deletionState !== "deleted") {
+        recordsMissingSizeBytesCount += 1;
+      }
+      if (checksumSha256 !== null) recordsWithChecksumCount += 1;
+
+      if (deletionState === "deletion_pending") {
+        deletionPendingCount += 1;
+        if (sizeBytes !== null) recordedPendingBytes += sizeBytes;
+      } else if (deletionState === "deleted") {
+        deletedFilesCount += 1;
+      } else {
+        activeFilesCount += 1;
+        if (sizeBytes !== null) recordedActiveBytes += sizeBytes;
+      }
+
+      if (deletionLastError !== null) recordsWithDeletionErrorsCount += 1;
+      if (mod === 7) activeLeaseCount += 1;
+      if (mod === 8) expiredLeaseCount += 1;
+
+      rows.push({
+        id,
+        project_id: i % 2 === 0 ? PROJECT_A_UUID : PROJECT_B_UUID,
+        owner_id: i % 3 === 0 ? SUPER_ADMIN_UUID : CLIENT_UUID,
+        name: `iso-doc-${String(i).padStart(4, "0")}.pdf`,
+        file_kind: fileKind,
+        mime_type: "application/pdf",
+        size_bytes: sizeBytes,
+        storage_bucket: isStorageFile ? "pdi-project-files" : null,
+        storage_path: storagePath,
+        checksum_sha256: checksumSha256,
+        status: deletionState === "deleted" ? "deleted" : "ready",
+        deletion_state: deletionState,
+        deletion_requested_at:
+          deletionState !== "active" ? "2026-12-21T08:00:00.000Z" : null,
+        deletion_completed_at:
+          deletionState === "deleted" ? "2026-12-21T09:00:00.000Z" : null,
+        deletion_attempts: deletionState === "active" ? 0 : 2,
+        deletion_last_error: deletionLastError,
+        deletion_requested_by: deletionState !== "active" ? CLIENT_UUID : null,
+        deletion_lease_token: deletionLeaseToken,
+        deletion_lease_expires_at: deletionLeaseExpiresAt,
+        created_at: "2026-12-10T09:00:00.000Z",
+        updated_at: "2026-12-21T10:00:00.000Z",
+      });
+    }
+
+    return {
+      rows,
+      expected: {
+        totalMetadataRecords: totalRows,
+        storageFilesCount,
+        activeFilesCount,
+        deletionPendingCount,
+        deletedFilesCount,
+        recordsWithDeletionErrorsCount,
+        activeLeaseCount,
+        expiredLeaseCount,
+        recordedActiveBytes,
+        recordedPendingBytes,
+        recordedTotalBytes,
+        recordsMissingSizeBytesCount,
+        recordsWithChecksumCount,
+      },
+    };
+  }
+
+  it("13. R1 — agrège exhaustivement un dataset inférieur à la limite PostgREST (42 lignes sur 1 page) avec conservation des filtres/tris utilisateur", async () => {
+    const dataset = generateLargeDeterministicDataset(42);
+    mockDb.state.rows = dataset.rows;
+
+    const res = await fetch(
+      `${baseUrl}/api/admin/supabase/storage?page=2&pageSize=10&deletionState=active&sortBy=name&sortDir=asc`,
+      { headers: { Authorization: `Bearer ${superAdminJwt}` } }
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Sa04StorageReadOnlyPayload & { ok: true };
+
+    // 1 seule page de résumé ordonnée par `id ASC`
+    expect(mockDb.spies.summaryRanges).toEqual([[0, 999]]);
+    expect(mockDb.spies.summaryOrders).toEqual([{ col: "id", ascending: true }]);
+
+    // Compteurs et sommes globaux exacts
+    expect(body.summary.totalMetadataRecords).toBe(42);
+    expect(body.summary.storageFilesCount).toBe(dataset.expected.storageFilesCount);
+    expect(body.summary.activeFilesCount).toBe(dataset.expected.activeFilesCount);
+    expect(body.summary.deletionPendingCount).toBe(dataset.expected.deletionPendingCount);
+    expect(body.summary.deletedFilesCount).toBe(dataset.expected.deletedFilesCount);
+    expect(body.summary.recordsWithDeletionErrorsCount).toBe(
+      dataset.expected.recordsWithDeletionErrorsCount
+    );
+    expect(body.summary.activeLeaseCount).toBe(dataset.expected.activeLeaseCount);
+    expect(body.summary.expiredLeaseCount).toBe(dataset.expected.expiredLeaseCount);
+    expect(body.summary.recordedActiveBytes).toBe(dataset.expected.recordedActiveBytes);
+    expect(body.summary.recordedPendingBytes).toBe(dataset.expected.recordedPendingBytes);
+    expect(body.summary.recordedTotalBytes).toBe(dataset.expected.recordedTotalBytes);
+    expect(body.summary.recordsMissingSizeBytesCount).toBe(
+      dataset.expected.recordsMissingSizeBytesCount
+    );
+    expect(body.summary.recordsWithChecksumCount).toBe(
+      dataset.expected.recordsWithChecksumCount
+    );
+
+    // Inventaire utilisateur filtré & paginé préservé indépendamment de l'agrégation globale
+    expect(body.pagination.page).toBe(2);
+    expect(body.pagination.pageSize).toBe(10);
+    expect(body.pagination.total).toBe(dataset.expected.activeFilesCount);
+    expect(body.items).toHaveLength(10);
+    expect(body.items.every((item) => item.deletionState === "active")).toBe(true);
+    expect(mockDb.spies.lastRange).toEqual([10, 19]);
+    expect(mockDb.spies.lastOrder).toEqual({ col: "name", ascending: true });
+
+    // Zéro mutation ni réconciliation
+    expect(mockDb.spies.insert).not.toHaveBeenCalled();
+    expect(mockDb.spies.update).not.toHaveBeenCalled();
+    expect(mockDb.spies.delete).not.toHaveBeenCalled();
+    expect(mockDb.spies.upsert).not.toHaveBeenCalled();
+    expect(mockDb.spies.rpc).not.toHaveBeenCalled();
+    expect(mockDb.spies.storageFrom).not.toHaveBeenCalled();
+  });
+
+  it("14. R1 — agrège exhaustivement un dataset supérieur à 1 000 lignes (2 350 lignes sur 3 pages PostgREST 1000 et 5 pages PostgREST 500) avec compteurs, sommes, baux et checksums exacts", async () => {
+    const dataset = generateLargeDeterministicDataset(2350);
+    mockDb.state.rows = dataset.rows;
+    mockDb.state.postgrestMaxRows = 1000;
+
+    // A. Limite PostgREST standard = 1000 -> 3 pages exactes [0..999], [1000..1999], [2000..2999]
+    const res1000 = await fetch(
+      `${baseUrl}/api/admin/supabase/storage?page=1&pageSize=25&deletionState=deletion_pending&hasError=true&sortBy=size_bytes&sortDir=desc`,
+      { headers: { Authorization: `Bearer ${superAdminJwt}` } }
+    );
+    expect(res1000.status).toBe(200);
+    const rawText = await res1000.text();
+    const body = JSON.parse(rawText) as Sa04StorageReadOnlyPayload & { ok: true };
+
+    expect(mockDb.spies.summaryRanges).toEqual([
+      [0, 999],
+      [1000, 1999],
+      [2000, 2999],
+    ]);
+
+    expect(body.summary.totalMetadataRecords).toBe(2350);
+    expect(body.summary.storageFilesCount).toBe(dataset.expected.storageFilesCount);
+    expect(body.summary.activeFilesCount).toBe(dataset.expected.activeFilesCount);
+    expect(body.summary.deletionPendingCount).toBe(dataset.expected.deletionPendingCount);
+    expect(body.summary.deletedFilesCount).toBe(dataset.expected.deletedFilesCount);
+    expect(body.summary.recordsWithDeletionErrorsCount).toBe(
+      dataset.expected.recordsWithDeletionErrorsCount
+    );
+    expect(body.summary.activeLeaseCount).toBe(dataset.expected.activeLeaseCount);
+    expect(body.summary.expiredLeaseCount).toBe(dataset.expected.expiredLeaseCount);
+    expect(body.summary.recordedActiveBytes).toBe(dataset.expected.recordedActiveBytes);
+    expect(body.summary.recordedPendingBytes).toBe(dataset.expected.recordedPendingBytes);
+    expect(body.summary.recordedTotalBytes).toBe(dataset.expected.recordedTotalBytes);
+    expect(body.summary.recordsMissingSizeBytesCount).toBe(
+      dataset.expected.recordsMissingSizeBytesCount
+    );
+    expect(body.summary.recordsWithChecksumCount).toBe(
+      dataset.expected.recordsWithChecksumCount
+    );
+
+    // Vérification explicite des diagnostics calculés sur la totalité des 2 350 lignes
+    const diagById = new Map(body.diagnostics.map((d) => [d.id, d]));
+    expect(diagById.get("project_files_metadata_read")?.verdict).toBe("PASS");
+    expect(diagById.get("project_files_metadata_read")?.detail).toContain("2350");
+    expect(diagById.get("project_files_metadata_read")?.detail).toContain("3 page(s)");
+    expect(diagById.get("pending_deletions_health")?.verdict).toBe("FAIL");
+    expect(diagById.get("checksum_coverage")?.verdict).toBe("FAIL");
+    expect(diagById.get("physical_bucket_objects_audit")?.verdict).toBe("NOT_VERIFIABLE");
+
+    // Préservation des filtres/tri/pagination de l'inventaire utilisateur
+    expect(body.pagination.total).toBe(dataset.expected.recordsWithDeletionErrorsCount);
+    expect(body.items).toHaveLength(25);
+    expect(
+      body.items.every(
+        (item) =>
+          item.deletionState === "deletion_pending" &&
+          item.deletionLastError !== null
+      )
+    ).toBe(true);
+
+    // Zéro secret / zéro deletion_lease_token même sur 2 350 lignes
+    expect(rawText).not.toContain(SYNTHETIC_LEASE_TOKEN);
+    expect(rawText).not.toContain("deletion_lease_token");
+    expect(rawText).not.toContain(SYNTHETIC_SECRET_KEY);
+
+    // B. Limite PostgREST plus stricte (max-rows = 500) -> 5 pages adaptatives sans perte de ligne
+    mockDb.spies.resetSummaryCounter();
+    mockDb.spies.summaryRanges = [];
+    mockDb.state.postgrestMaxRows = 500;
+
+    const res500 = await fetch(`${baseUrl}/api/admin/supabase/storage`, {
+      headers: { Authorization: `Bearer ${superAdminJwt}` },
+    });
+    expect(res500.status).toBe(200);
+    const body500 = (await res500.json()) as Sa04StorageReadOnlyPayload & { ok: true };
+    expect(mockDb.spies.summaryRanges).toEqual([
+      [0, 999],
+      [500, 1499],
+      [1000, 1999],
+      [1500, 2499],
+      [2000, 2999],
+    ]);
+    expect(body500.summary.totalMetadataRecords).toBe(2350);
+    expect(body500.summary.recordedTotalBytes).toBe(dataset.expected.recordedTotalBytes);
+    expect(body500.summary.activeLeaseCount).toBe(dataset.expected.activeLeaseCount);
+    expect(body500.summary.expiredLeaseCount).toBe(dataset.expected.expiredLeaseCount);
+
+    // Zéro mutation ni réconciliation sur l'ensemble des pages
+    expect(mockDb.spies.insert).not.toHaveBeenCalled();
+    expect(mockDb.spies.update).not.toHaveBeenCalled();
+    expect(mockDb.spies.delete).not.toHaveBeenCalled();
+    expect(mockDb.spies.upsert).not.toHaveBeenCalled();
+    expect(mockDb.spies.rpc).not.toHaveBeenCalled();
+    expect(mockDb.spies.storageFrom).not.toHaveBeenCalled();
+  });
+
+  it("15. R1 — échoue explicitement (HTTP 503 fail-closed) si une page intermédiaire échoue, sans agrégation partielle ni diagnostic PASS", async () => {
+    const dataset = generateLargeDeterministicDataset(2350);
+    mockDb.state.rows = dataset.rows;
+    mockDb.state.postgrestMaxRows = 1000;
+    mockDb.state.failOnSummaryPage = 2; // Page 1 réussit (1000 lignes), page 2 échoue
+
+    const res = await fetch(`${baseUrl}/api/admin/supabase/storage`, {
+      headers: { Authorization: `Bearer ${superAdminJwt}` },
+    });
+    expect(res.status).toBe(503);
+    const raw = await res.text();
+    const body = JSON.parse(raw) as any;
+
+    expect(body.code).toBe("storage/read-failed");
+    expect(body.ok).not.toBe(true);
+    expect(body.summary).toBeUndefined();
+    expect(body.diagnostics).toBeUndefined();
+    expect(raw).not.toContain('"PASS"');
+    expect(raw).not.toContain(SYNTHETIC_SECRET_KEY);
+    expect(raw).not.toContain(SYNTHETIC_LEASE_TOKEN);
+    expect(mockDb.spies.summaryRanges).toEqual([
+      [0, 999],
+      [1000, 1999],
+    ]);
+
+    expect(mockDb.spies.insert).not.toHaveBeenCalled();
+    expect(mockDb.spies.update).not.toHaveBeenCalled();
+    expect(mockDb.spies.delete).not.toHaveBeenCalled();
+    expect(mockDb.spies.rpc).not.toHaveBeenCalled();
+    expect(mockDb.spies.storageFrom).not.toHaveBeenCalled();
+  });
+
+  it("16. R1 — refuse fail-closed toute agrégation incomplète (count absent, page vide prématurée, dérive de count, doublon d'ID ou dépassement de borne maxPages)", async () => {
+    const dataset = generateLargeDeterministicDataset(2350);
+    mockDb.state.rows = dataset.rows;
+    mockDb.state.postgrestMaxRows = 1000;
+
+    // A. `count: "exact"` absent sur la page 1 -> refus 503 (aucune troncature silencieuse)
+    mockDb.state.dropExactCountOnSummaryPage = 1;
+    const missingCountRes = await fetch(`${baseUrl}/api/admin/supabase/storage`, {
+      headers: { Authorization: `Bearer ${superAdminJwt}` },
+    });
+    expect(missingCountRes.status).toBe(503);
+    expect(((await missingCountRes.json()) as any).code).toBe("storage/read-failed");
+
+    // B. Page 2 vide prématurément alors que total = 2350 -> refus 503
+    mockDb.state.dropExactCountOnSummaryPage = null;
+    mockDb.spies.resetSummaryCounter();
+    mockDb.state.returnEmptyOnSummaryPage = 2;
+    const prematureEmptyRes = await fetch(`${baseUrl}/api/admin/supabase/storage`, {
+      headers: { Authorization: `Bearer ${superAdminJwt}` },
+    });
+    expect(prematureEmptyRes.status).toBe(503);
+    expect(((await prematureEmptyRes.json()) as any).code).toBe("storage/read-failed");
+
+    // C. Dérive concurrente du count entre page 1 (2350) et page 2 (2351) -> refus 503
+    mockDb.state.returnEmptyOnSummaryPage = null;
+    mockDb.spies.resetSummaryCounter();
+    mockDb.state.overrideCountOnSummaryPage = { page: 2, count: 2351 };
+    const driftRes = await fetch(`${baseUrl}/api/admin/supabase/storage`, {
+      headers: { Authorization: `Bearer ${superAdminJwt}` },
+    });
+    expect(driftRes.status).toBe(503);
+    expect(((await driftRes.json()) as any).code).toBe("storage/read-failed");
+
+    // D. Doublon d'ID détecté entre page 1 et page 2 -> refus 503
+    mockDb.state.overrideCountOnSummaryPage = null;
+    mockDb.spies.resetSummaryCounter();
+    mockDb.state.duplicateRowOnSummaryPage = 2;
+    const dupRes = await fetch(`${baseUrl}/api/admin/supabase/storage`, {
+      headers: { Authorization: `Bearer ${superAdminJwt}` },
+    });
+    expect(dupRes.status).toBe(503);
+    expect(((await dupRes.json()) as any).code).toBe("storage/read-failed");
+
+    // E. Dépassement de la borne de pagination sécurisée (`storageSummaryMaxPages: 2` sur 2350 lignes) -> refus 503
+    mockDb.state.duplicateRowOnSummaryPage = null;
+    mockDb.spies.resetSummaryCounter();
+    const boundedSvc = createSupabaseSuperAdminSa04Service(mockDb.client, {
+      storageSummaryPageSize: 1000,
+      storageSummaryMaxPages: 2, // max 2000 lignes < 2350
+    });
+    await expect(boundedSvc.listStorageReadOnly()).rejects.toMatchObject({
+      code: "storage/read-failed",
+      statusCode: 503,
+    });
+
+    // Zéro mutation ni réconciliation sur tous les cas d'échec
+    expect(mockDb.spies.insert).not.toHaveBeenCalled();
+    expect(mockDb.spies.update).not.toHaveBeenCalled();
+    expect(mockDb.spies.delete).not.toHaveBeenCalled();
+    expect(mockDb.spies.upsert).not.toHaveBeenCalled();
+    expect(mockDb.spies.rpc).not.toHaveBeenCalled();
+    expect(mockDb.spies.storageFrom).not.toHaveBeenCalled();
   });
 });
