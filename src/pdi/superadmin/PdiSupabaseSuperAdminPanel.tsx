@@ -42,6 +42,7 @@ import { Sa03CommercialVisitsSection } from "./Sa03CommercialVisitsSection";
 import { Sa04SettingsAndCountriesSection } from "./Sa04SettingsAndCountriesSection";
 import { Sa04FeedbackSection } from "./Sa04FeedbackSection";
 import { Sa04ClaritySection } from "./Sa04ClaritySection";
+import { Sa04StorageSection } from "./Sa04StorageSection";
 import { Sa02SanityCmsSection } from "./Sa02SanityCmsSection";
 
 export interface PdiSupabaseSuperAdminPanelProps {
@@ -1055,6 +1056,11 @@ export const PdiSupabaseSuperAdminPanelView: React.FC<PdiSupabaseSuperAdminPanel
             <div data-testid="supabase-admin-section-audit_logs">
               {renderAuditLogsSection(overview)}
             </div>
+          ) : currentSectionDef.id === "storage" ? (
+            <Sa04StorageSection
+              locale={locale}
+              canReadStorage={grantedCapabilitySet.has("admin.storage.read")}
+            />
           ) : (
             /* État explicite « Under development / À développer » pour les modules hors périmètre SA-01/SA-02 */
             <section

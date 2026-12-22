@@ -16,6 +16,14 @@ import type {
   Sa04SettingsConfigSourceStatus,
 } from "../pdi/superadmin/sa04SettingsFoundation";
 import {
+  validateSa04StorageReadOnlyPayload,
+  type Sa04StorageDeletionState,
+  type Sa04StorageFileKind,
+  type Sa04StorageReadOnlyPayload,
+  type Sa04StorageSortBy,
+  type Sa04StorageSortDir,
+} from "../pdi/superadmin/sa04StorageFoundation";
+import {
   getSupabaseAccessToken,
   PdiSupabaseAuthError,
   sanitizeSupabaseAuthErrorText,
@@ -160,4 +168,74 @@ export function updateSa04Setting(
     },
     deps
   );
+}
+
+export interface Sa04ClientStorageQueryParams {
+  readonly page?: number;
+  readonly pageSize?: number;
+  readonly search?: string;
+  readonly deletionState?: Sa04StorageDeletionState | "";
+  readonly fileKind?: Sa04StorageFileKind | "";
+  readonly hasError?: boolean | null;
+  readonly projectId?: string;
+  readonly ownerId?: string;
+  readonly sortBy?: Sa04StorageSortBy;
+  readonly sortDir?: Sa04StorageSortDir;
+}
+
+export async function fetchSa04StorageOverview(
+  params: Sa04ClientStorageQueryParams = {},
+  deps: SupabaseAuthDependencies = {}
+): Promise<Sa04StorageReadOnlyPayload> {
+  const qs = new URLSearchParams();
+  if (typeof params.page === "number") qs.set("page", String(params.page));
+  if (typeof params.pageSize === "number") {
+    qs.set("pageSize", String(params.pageSize));
+  }
+  if (typeof params.search === "string" && params.search.trim().length > 0) {
+    qs.set("search", params.search.trim());
+  }
+  if (params.deletionState) {
+    qs.set("deletionState", params.deletionState);
+  }
+  if (params.fileKind) {
+    qs.set("fileKind", params.fileKind);
+  }
+  if (typeof params.hasError === "boolean") {
+    qs.set("hasError", String(params.hasError));
+  }
+  if (typeof params.projectId === "string" && params.projectId.trim().length > 0) {
+    qs.set("projectId", params.projectId.trim());
+  }
+  if (typeof params.ownerId === "string" && params.ownerId.trim().length > 0) {
+    qs.set("ownerId", params.ownerId.trim());
+  }
+  if (params.sortBy) {
+    qs.set("sortBy", params.sortBy);
+  }
+  if (params.sortDir) {
+    qs.set("sortDir", params.sortDir);
+  }
+
+  const queryString = qs.toString();
+  const path = queryString
+    ? `/api/admin/supabase/storage?${queryString}`
+    : "/api/admin/supabase/storage";
+
+  const rawBody = await callSettingsAdminApi<Record<string, unknown>>(
+    path,
+    { method: "GET" },
+    deps
+  );
+
+  const validated = validateSa04StorageReadOnlyPayload(rawBody);
+  if (!validated) {
+    throw new PdiSupabaseAuthError(
+      "Server returned an invalid read-only storage payload.",
+      "storage/invalid-payload",
+      502
+    );
+  }
+
+  return validated;
 }

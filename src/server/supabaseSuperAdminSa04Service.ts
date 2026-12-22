@@ -34,6 +34,27 @@ import {
   type Sa04GatewayCurrencyResolution,
   type Sa04SettingsConfigSourceStatus,
 } from "../pdi/superadmin/sa04SettingsFoundation.js";
+import {
+  isValidSa04StorageDeletionState,
+  isValidSa04StorageFileKind,
+  isValidSa04StorageSortBy,
+  isValidSa04StorageSortDir,
+  SA04_STORAGE_ALLOWED_QUERY_KEYS,
+  SA04_STORAGE_DEFAULT_PAGE_SIZE,
+  SA04_STORAGE_MAX_PAGE_SIZE,
+  SA04_STORAGE_MAX_SEARCH_LENGTH,
+  type Sa04StorageAppliedFilters,
+  type Sa04StorageConsumptionSummary,
+  type Sa04StorageDeletionState,
+  type Sa04StorageDiagnosticCheck,
+  type Sa04StorageFileKind,
+  type Sa04StorageFileRecordItem,
+  type Sa04StoragePagination,
+  type Sa04StorageReadOnlyPayload,
+  type Sa04StorageRuntimeSummary,
+  type Sa04StorageSortBy,
+  type Sa04StorageSortDir,
+} from "../pdi/superadmin/sa04StorageFoundation.js";
 import { sanitizeSupabaseAdminError } from "./supabaseAdmin.js";
 import {
   recordSupabaseAdminAuditEvent,
@@ -45,6 +66,7 @@ const ALLOWED_UPDATE_BODY_KEYS = new Set(["value", "isPublic", "reason"]);
 const COUNTRY_CODE_REGEX = /^[A-Za-z]{2}$/;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STRICT_POSITIVE_INT_REGEX = /^\d+$/;
 
 export type Sa04ErrorCode =
   | "admin/forbidden-client-actor-override"
@@ -59,6 +81,8 @@ export type Sa04ErrorCode =
   | "settings/country-restrictions-invalid"
   | "settings/country-restrictions-unavailable"
   | "settings/setting-update-failed"
+  | "storage/invalid-query"
+  | "storage/read-failed"
   | "server/supabase-database-unavailable";
 
 export class SupabaseAdminSa04Error extends Error {
@@ -468,15 +492,463 @@ async function resolveProfileEmailsByIds(
   return emailMap;
 }
 
+export interface Sa04StorageRuntimeSnapshotProvider {
+  readonly bucketName: string;
+  readonly allowedMimeTypesCount: number;
+  readonly allowedExtensionsCount: number;
+  readonly resolveRuntimeConfig: () => {
+    readonly deploymentTarget: string;
+    readonly maxUploadBytes: number;
+    readonly maxUploadLabel: string;
+    readonly preferredTransport: string;
+  };
+}
+
+export interface Sa04ServiceOptions {
+  readonly storageRuntime?: Sa04StorageRuntimeSnapshotProvider;
+}
+
+export interface Sa04StorageListInput {
+  readonly page?: unknown;
+  readonly pageSize?: unknown;
+  readonly search?: unknown;
+  readonly deletionState?: unknown;
+  readonly fileKind?: unknown;
+  readonly hasError?: unknown;
+  readonly projectId?: unknown;
+  readonly ownerId?: unknown;
+  readonly sortBy?: unknown;
+  readonly sortDir?: unknown;
+  readonly rawQueryKeys?: readonly string[];
+}
+
+interface RawProjectFileStorageRow {
+  readonly id?: string;
+  readonly project_id?: string | null;
+  readonly owner_id?: string | null;
+  readonly name?: string | null;
+  readonly file_kind?: string | null;
+  readonly mime_type?: string | null;
+  readonly size_bytes?: number | string | null;
+  readonly storage_bucket?: string | null;
+  readonly storage_path?: string | null;
+  readonly checksum_sha256?: string | null;
+  readonly status?: string | null;
+  readonly deletion_state?: string | null;
+  readonly deletion_requested_at?: string | null;
+  readonly deletion_completed_at?: string | null;
+  readonly deletion_attempts?: number | string | null;
+  readonly deletion_last_error?: string | null;
+  readonly deletion_requested_by?: string | null;
+  readonly deletion_lease_token?: string | null;
+  readonly deletion_lease_expires_at?: string | null;
+  readonly created_at?: string | null;
+  readonly updated_at?: string | null;
+}
+
+interface ValidatedStorageQuery {
+  readonly page: number;
+  readonly pageSize: number;
+  readonly search: string | null;
+  readonly sanitizedPostgrestSearch: string | null;
+  readonly deletionState: Sa04StorageDeletionState | null;
+  readonly fileKind: Sa04StorageFileKind | null;
+  readonly hasError: boolean | null;
+  readonly projectId: string | null;
+  readonly ownerId: string | null;
+  readonly sortBy: Sa04StorageSortBy;
+  readonly sortDir: Sa04StorageSortDir;
+}
+
+function parseStrictQueryInt(
+  raw: unknown,
+  fieldName: string,
+  min: number,
+  max: number,
+  defaultValue: number
+): number {
+  if (raw === undefined || raw === null || raw === "") {
+    return defaultValue;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isInteger(raw) || raw < min || raw > max) {
+      throw new SupabaseAdminSa04Error(
+        "storage/invalid-query",
+        400,
+        `Invalid '${fieldName}' parameter: expected an integer between ${min} and ${max}.`
+      );
+    }
+    return raw;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!STRICT_POSITIVE_INT_REGEX.test(trimmed)) {
+      throw new SupabaseAdminSa04Error(
+        "storage/invalid-query",
+        400,
+        `Invalid '${fieldName}' parameter: expected a positive integer.`
+      );
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+      throw new SupabaseAdminSa04Error(
+        "storage/invalid-query",
+        400,
+        `Invalid '${fieldName}' parameter: expected an integer between ${min} and ${max}.`
+      );
+    }
+    return parsed;
+  }
+  throw new SupabaseAdminSa04Error(
+    "storage/invalid-query",
+    400,
+    `Invalid '${fieldName}' parameter type.`
+  );
+}
+
+function parseStrictQueryBoolean(
+  raw: unknown,
+  fieldName: string
+): boolean | null {
+  if (raw === undefined || raw === null || raw === "") {
+    return null;
+  }
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    const lowered = raw.trim().toLowerCase();
+    if (lowered === "true") return true;
+    if (lowered === "false") return false;
+  }
+  throw new SupabaseAdminSa04Error(
+    "storage/invalid-query",
+    400,
+    `Invalid '${fieldName}' parameter: expected 'true' or 'false'.`
+  );
+}
+
+function parseStrictOptionalUuid(
+  raw: unknown,
+  fieldName: string
+): string | null {
+  if (raw === undefined || raw === null || raw === "") {
+    return null;
+  }
+  if (typeof raw !== "string" || !UUID_REGEX.test(raw.trim())) {
+    throw new SupabaseAdminSa04Error(
+      "storage/invalid-query",
+      400,
+      `Invalid '${fieldName}' parameter: expected a valid UUID.`
+    );
+  }
+  return raw.trim();
+}
+
+function sanitizePostgrestIlikeTerm(input: string): string {
+  // Supprime les métacaractères PostgREST `.or()` et wildcards LIKE pour prévenir toute injection de filtre.
+  return input.replace(/[(),*%_\\]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function validateStorageListInput(
+  input: Sa04StorageListInput = {}
+): ValidatedStorageQuery {
+  if (Array.isArray(input.rawQueryKeys)) {
+    for (const key of input.rawQueryKeys) {
+      if (!SA04_STORAGE_ALLOWED_QUERY_KEYS.has(key)) {
+        throw new SupabaseAdminSa04Error(
+          "storage/invalid-query",
+          400,
+          `Unsupported storage query parameter '${key}'.`
+        );
+      }
+    }
+  }
+
+  const page = parseStrictQueryInt(input.page, "page", 1, 100_000, 1);
+  const pageSize = parseStrictQueryInt(
+    input.pageSize,
+    "pageSize",
+    1,
+    SA04_STORAGE_MAX_PAGE_SIZE,
+    SA04_STORAGE_DEFAULT_PAGE_SIZE
+  );
+
+  let search: string | null = null;
+  let sanitizedPostgrestSearch: string | null = null;
+  if (input.search !== undefined && input.search !== null && input.search !== "") {
+    if (typeof input.search !== "string") {
+      throw new SupabaseAdminSa04Error(
+        "storage/invalid-query",
+        400,
+        "Invalid 'search' parameter: expected a string."
+      );
+    }
+    const trimmed = input.search.trim();
+    if (trimmed.length > SA04_STORAGE_MAX_SEARCH_LENGTH) {
+      throw new SupabaseAdminSa04Error(
+        "storage/invalid-query",
+        400,
+        `Invalid 'search' parameter: maximum length is ${SA04_STORAGE_MAX_SEARCH_LENGTH} characters.`
+      );
+    }
+    if (trimmed.length > 0) {
+      search = trimmed;
+      const sanitized = sanitizePostgrestIlikeTerm(trimmed);
+      sanitizedPostgrestSearch = sanitized.length > 0 ? sanitized : null;
+    }
+  }
+
+  let deletionState: Sa04StorageDeletionState | null = null;
+  if (
+    input.deletionState !== undefined &&
+    input.deletionState !== null &&
+    input.deletionState !== ""
+  ) {
+    if (!isValidSa04StorageDeletionState(input.deletionState)) {
+      throw new SupabaseAdminSa04Error(
+        "storage/invalid-query",
+        400,
+        "Invalid 'deletionState' parameter: expected 'active', 'deletion_pending', or 'deleted'."
+      );
+    }
+    deletionState = input.deletionState;
+  }
+
+  let fileKind: Sa04StorageFileKind | null = null;
+  if (
+    input.fileKind !== undefined &&
+    input.fileKind !== null &&
+    input.fileKind !== ""
+  ) {
+    if (!isValidSa04StorageFileKind(input.fileKind)) {
+      throw new SupabaseAdminSa04Error(
+        "storage/invalid-query",
+        400,
+        "Invalid 'fileKind' parameter."
+      );
+    }
+    fileKind = input.fileKind;
+  }
+
+  const hasError = parseStrictQueryBoolean(input.hasError, "hasError");
+  const projectId = parseStrictOptionalUuid(input.projectId, "projectId");
+  const ownerId = parseStrictOptionalUuid(input.ownerId, "ownerId");
+
+  let sortBy: Sa04StorageSortBy = "updated_at";
+  if (input.sortBy !== undefined && input.sortBy !== null && input.sortBy !== "") {
+    if (!isValidSa04StorageSortBy(input.sortBy)) {
+      throw new SupabaseAdminSa04Error(
+        "storage/invalid-query",
+        400,
+        "Invalid 'sortBy' parameter."
+      );
+    }
+    sortBy = input.sortBy;
+  }
+
+  let sortDir: Sa04StorageSortDir = "desc";
+  if (
+    input.sortDir !== undefined &&
+    input.sortDir !== null &&
+    input.sortDir !== ""
+  ) {
+    if (!isValidSa04StorageSortDir(input.sortDir)) {
+      throw new SupabaseAdminSa04Error(
+        "storage/invalid-query",
+        400,
+        "Invalid 'sortDir' parameter: expected 'asc' or 'desc'."
+      );
+    }
+    sortDir = input.sortDir;
+  }
+
+  return {
+    page,
+    pageSize,
+    search,
+    sanitizedPostgrestSearch,
+    deletionState,
+    fileKind,
+    hasError,
+    projectId,
+    ownerId,
+    sortBy,
+    sortDir,
+  };
+}
+
+function parseFiniteNonNegativeNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
+
+function resolveStorageRuntimeSummary(
+  provider?: Sa04StorageRuntimeSnapshotProvider
+): Sa04StorageRuntimeSummary {
+  const bucketName = provider?.bucketName ?? "pdi-project-files";
+  const allowedMimeTypesCount = provider?.allowedMimeTypesCount ?? 13;
+  const allowedExtensionsCount = provider?.allowedExtensionsCount ?? 16;
+
+  if (!provider) {
+    return {
+      bucketName,
+      deploymentTarget: null,
+      maxUploadBytes: null,
+      maxUploadLabel: null,
+      preferredTransport: null,
+      allowedMimeTypesCount,
+      allowedExtensionsCount,
+      runtimeConfigStatus: "PASS",
+      runtimeConfigError: null,
+    };
+  }
+
+  try {
+    const cfg = provider.resolveRuntimeConfig();
+    return {
+      bucketName,
+      deploymentTarget: cfg.deploymentTarget,
+      maxUploadBytes: cfg.maxUploadBytes,
+      maxUploadLabel: cfg.maxUploadLabel,
+      preferredTransport: cfg.preferredTransport,
+      allowedMimeTypesCount,
+      allowedExtensionsCount,
+      runtimeConfigStatus: "PASS",
+      runtimeConfigError: null,
+    };
+  } catch (err) {
+    return {
+      bucketName,
+      deploymentTarget: null,
+      maxUploadBytes: null,
+      maxUploadLabel: null,
+      preferredTransport: null,
+      allowedMimeTypesCount,
+      allowedExtensionsCount,
+      runtimeConfigStatus: "FAIL",
+      runtimeConfigError: sanitizeSupabaseAdminError(err),
+    };
+  }
+}
+
+async function resolveProjectNamesByIds(
+  adminClient: SupabaseClient,
+  projectIds: readonly string[]
+): Promise<Map<string, string>> {
+  const nameMap = new Map<string, string>();
+  const uniqueIds = Array.from(
+    new Set(projectIds.filter((id) => UUID_REGEX.test(id)))
+  );
+  if (uniqueIds.length === 0) return nameMap;
+
+  try {
+    const table = adminClient.from("projects") as unknown as {
+      select?: (cols: string) => {
+        in?: (col: string, vals: string[]) => Promise<{
+          data: Array<{ id?: string; name?: string | null }> | null;
+          error: unknown;
+        }>;
+      };
+    };
+    if (!table || typeof table.select !== "function") return nameMap;
+    const selectCall = table.select("id, name");
+    if (!selectCall || typeof selectCall.in !== "function") return nameMap;
+    const { data, error } = await selectCall.in("id", uniqueIds);
+    if (error || !Array.isArray(data)) return nameMap;
+    for (const row of data) {
+      if (typeof row?.id === "string" && typeof row?.name === "string") {
+        nameMap.set(row.id, row.name);
+      }
+    }
+  } catch {
+    // Enrichissement strictement lecture seule et non bloquant
+  }
+  return nameMap;
+}
+
+async function resolveProfileDetailsByIds(
+  adminClient: SupabaseClient,
+  userIds: readonly string[]
+): Promise<Map<string, { email: string | null; name: string | null }>> {
+  const detailsMap = new Map<
+    string,
+    { email: string | null; name: string | null }
+  >();
+  const uniqueIds = Array.from(
+    new Set(userIds.filter((id) => UUID_REGEX.test(id)))
+  );
+  if (uniqueIds.length === 0) return detailsMap;
+
+  try {
+    const table = adminClient.from("profiles") as unknown as {
+      select?: (cols: string) => {
+        in?: (col: string, vals: string[]) => Promise<{
+          data: Array<{
+            id?: string;
+            email?: string | null;
+            name?: string | null;
+          }> | null;
+          error: unknown;
+        }>;
+      };
+    };
+    if (!table || typeof table.select !== "function") return detailsMap;
+    const selectCall = table.select("id, email, name");
+    if (!selectCall || typeof selectCall.in !== "function") return detailsMap;
+    const { data, error } = await selectCall.in("id", uniqueIds);
+    if (error || !Array.isArray(data)) return detailsMap;
+    for (const row of data) {
+      if (typeof row?.id === "string") {
+        detailsMap.set(row.id, {
+          email: typeof row.email === "string" ? row.email : null,
+          name: typeof row.name === "string" ? row.name : null,
+        });
+      }
+    }
+  } catch {
+    // Enrichissement strictement lecture seule et non bloquant
+  }
+  return detailsMap;
+}
+
+async function resolveProfilesReportedStorageUsedKb(
+  adminClient: SupabaseClient
+): Promise<number | null> {
+  try {
+    const table = adminClient.from("profiles") as unknown as {
+      select?: (cols: string) => Promise<{
+        data: Array<{ storage_used_kb?: number | string | null }> | null;
+        error: unknown;
+      }>;
+    };
+    if (!table || typeof table.select !== "function") return null;
+    const res = await table.select("storage_used_kb");
+    if (!res || res.error || !Array.isArray(res.data)) return null;
+    let totalKb = 0;
+    for (const row of res.data) {
+      const kb = parseFiniteNonNegativeNumber(row?.storage_used_kb);
+      if (kb !== null) totalKb += kb;
+    }
+    return totalKb;
+  } catch {
+    return null;
+  }
+}
+
 export interface SupabaseSuperAdminSa04Service {
   getCanonicalCountryRestrictionsState(): Promise<CanonicalCountryRestrictionsState>;
   evaluateCountryEligibility(countryCode: unknown): Promise<CountryEligibilityResult>;
   listSettings(): Promise<Sa04SettingsListResponse>;
   updateSetting(input: Sa04UpdateSettingInput): Promise<Sa04UpdateSettingResult>;
+  listStorageReadOnly(
+    input?: Sa04StorageListInput
+  ): Promise<Sa04StorageReadOnlyPayload>;
 }
 
 export function createSupabaseSuperAdminSa04Service(
-  adminClient: SupabaseClient
+  adminClient: SupabaseClient,
+  options: Sa04ServiceOptions = {}
 ): SupabaseSuperAdminSa04Service {
   return {
     getCanonicalCountryRestrictionsState: () =>
@@ -484,6 +956,433 @@ export function createSupabaseSuperAdminSa04Service(
 
     evaluateCountryEligibility: (countryCode: unknown) =>
       evaluateCountryEligibility(adminClient, countryCode),
+
+    async listStorageReadOnly(
+      input: Sa04StorageListInput = {}
+    ): Promise<Sa04StorageReadOnlyPayload> {
+      const validated = validateStorageListInput(input);
+
+      if (!adminClient || typeof adminClient.from !== "function") {
+        throw new SupabaseAdminSa04Error(
+          "server/supabase-database-unavailable",
+          503,
+          "Supabase admin client is unavailable for Storage read-only inspection."
+        );
+      }
+
+      const nowMs = Date.now();
+      const fromIndex = (validated.page - 1) * validated.pageSize;
+      const toIndex = fromIndex + validated.pageSize - 1;
+
+      const selectColumns =
+        "id, project_id, owner_id, name, file_kind, mime_type, size_bytes, storage_bucket, storage_path, checksum_sha256, status, deletion_state, deletion_requested_at, deletion_completed_at, deletion_attempts, deletion_last_error, deletion_requested_by, deletion_lease_token, deletion_lease_expires_at, created_at, updated_at";
+
+      // 1. Lecture paginée et filtrée côté serveur de `public.project_files` (strictement READ-ONLY)
+      let pagedRows: RawProjectFileStorageRow[] = [];
+      let exactTotal = 0;
+      try {
+        let query: any = adminClient
+          .from("project_files")
+          .select(selectColumns, { count: "exact" });
+
+        if (validated.deletionState) {
+          query = query.eq("deletion_state", validated.deletionState);
+        }
+        if (validated.fileKind) {
+          query = query.eq("file_kind", validated.fileKind);
+        }
+        if (validated.projectId) {
+          query = query.eq("project_id", validated.projectId);
+        }
+        if (validated.ownerId) {
+          query = query.eq("owner_id", validated.ownerId);
+        }
+        if (validated.hasError === true) {
+          query = query.not("deletion_last_error", "is", null);
+        } else if (validated.hasError === false) {
+          query = query.is("deletion_last_error", null);
+        }
+        if (validated.sanitizedPostgrestSearch) {
+          const term = validated.sanitizedPostgrestSearch;
+          query = query.or(
+            `name.ilike.%${term}%,storage_path.ilike.%${term}%,mime_type.ilike.%${term}%`
+          );
+        }
+
+        query = query
+          .order(validated.sortBy, { ascending: validated.sortDir === "asc" })
+          .range(fromIndex, toIndex);
+
+        const { data, error, count } = await query;
+        if (error) {
+          throw new SupabaseAdminSa04Error(
+            "storage/read-failed",
+            503,
+            `Failed to read storage metadata from public.project_files: ${sanitizeSupabaseAdminError(error)}`
+          );
+        }
+        pagedRows = Array.isArray(data)
+          ? (data as RawProjectFileStorageRow[])
+          : [];
+        exactTotal =
+          typeof count === "number" && Number.isFinite(count) && count >= 0
+            ? count
+            : pagedRows.length;
+      } catch (err) {
+        if (err instanceof SupabaseAdminSa04Error) throw err;
+        throw new SupabaseAdminSa04Error(
+          "storage/read-failed",
+          503,
+          `Failed to read storage metadata from public.project_files: ${sanitizeSupabaseAdminError(err)}`
+        );
+      }
+
+      // 2. Lecture agrégée des métadonnées globales dans `public.project_files` (strictement READ-ONLY)
+      let allSummaryRows: RawProjectFileStorageRow[] = [];
+      try {
+        const { data, error } = await adminClient
+          .from("project_files")
+          .select(
+            "file_kind, storage_path, size_bytes, checksum_sha256, deletion_state, deletion_last_error, deletion_lease_token, deletion_lease_expires_at"
+          );
+        if (error) {
+          throw new SupabaseAdminSa04Error(
+            "storage/read-failed",
+            503,
+            `Failed to compute storage summary from public.project_files: ${sanitizeSupabaseAdminError(error)}`
+          );
+        }
+        allSummaryRows = Array.isArray(data)
+          ? (data as RawProjectFileStorageRow[])
+          : [];
+      } catch (err) {
+        if (err instanceof SupabaseAdminSa04Error) throw err;
+        throw new SupabaseAdminSa04Error(
+          "storage/read-failed",
+          503,
+          `Failed to compute storage summary from public.project_files: ${sanitizeSupabaseAdminError(err)}`
+        );
+      }
+
+      // 3. Enrichissement non bloquant & strictement READ-ONLY (`public.projects` + `public.profiles`)
+      const projectIds = pagedRows
+        .map((r) => r.project_id)
+        .filter((id): id is string => typeof id === "string");
+      const ownerIds = pagedRows
+        .map((r) => r.owner_id)
+        .filter((id): id is string => typeof id === "string");
+
+      const [projectNameMap, profileDetailsMap, profilesReportedStorageUsedKb] =
+        await Promise.all([
+          resolveProjectNamesByIds(adminClient, projectIds),
+          resolveProfileDetailsByIds(adminClient, ownerIds),
+          resolveProfilesReportedStorageUsedKb(adminClient),
+        ]);
+
+      // 4. Agrégation déterministe sur les métadonnées DB réelles
+      let storageFilesCount = 0;
+      let activeFilesCount = 0;
+      let deletionPendingCount = 0;
+      let deletedFilesCount = 0;
+      let recordsWithDeletionErrorsCount = 0;
+      let activeLeaseCount = 0;
+      let expiredLeaseCount = 0;
+      let recordedActiveBytes = 0;
+      let recordedPendingBytes = 0;
+      let recordedTotalBytes = 0;
+      let recordsMissingSizeBytesCount = 0;
+      let recordsWithChecksumCount = 0;
+      let activeStorageFilesCount = 0;
+      let activeStorageWithChecksumCount = 0;
+
+      for (const row of allSummaryRows) {
+        const isStorageFile =
+          row.file_kind === "storage_file" ||
+          (typeof row.storage_path === "string" &&
+            row.storage_path.trim().length > 0);
+        if (isStorageFile) storageFilesCount += 1;
+
+        const deletionState =
+          typeof row.deletion_state === "string" &&
+          row.deletion_state.trim().length > 0
+            ? row.deletion_state
+            : "active";
+
+        const sizeBytes = parseFiniteNonNegativeNumber(row.size_bytes);
+        if (sizeBytes !== null) {
+          recordedTotalBytes += sizeBytes;
+        } else if (isStorageFile && deletionState !== "deleted") {
+          recordsMissingSizeBytesCount += 1;
+        }
+
+        const hasChecksum =
+          typeof row.checksum_sha256 === "string" &&
+          row.checksum_sha256.trim().length > 0;
+        if (hasChecksum) recordsWithChecksumCount += 1;
+
+        if (deletionState === "deletion_pending") {
+          deletionPendingCount += 1;
+          if (sizeBytes !== null) recordedPendingBytes += sizeBytes;
+        } else if (deletionState === "deleted") {
+          deletedFilesCount += 1;
+        } else {
+          activeFilesCount += 1;
+          if (sizeBytes !== null) recordedActiveBytes += sizeBytes;
+          if (isStorageFile) {
+            activeStorageFilesCount += 1;
+            if (hasChecksum) activeStorageWithChecksumCount += 1;
+          }
+        }
+
+        if (
+          typeof row.deletion_last_error === "string" &&
+          row.deletion_last_error.trim().length > 0
+        ) {
+          recordsWithDeletionErrorsCount += 1;
+        }
+
+        const hasLeaseToken =
+          typeof row.deletion_lease_token === "string" &&
+          row.deletion_lease_token.trim().length > 0;
+        if (hasLeaseToken) {
+          const expiresMs =
+            typeof row.deletion_lease_expires_at === "string"
+              ? Date.parse(row.deletion_lease_expires_at)
+              : NaN;
+          if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
+            expiredLeaseCount += 1;
+          } else {
+            activeLeaseCount += 1;
+          }
+        }
+      }
+
+      const runtime = resolveStorageRuntimeSummary(options.storageRuntime);
+
+      const summary: Sa04StorageConsumptionSummary = {
+        totalMetadataRecords: allSummaryRows.length,
+        storageFilesCount,
+        activeFilesCount,
+        deletionPendingCount,
+        deletedFilesCount,
+        recordsWithDeletionErrorsCount,
+        activeLeaseCount,
+        expiredLeaseCount,
+        recordedActiveBytes,
+        recordedPendingBytes,
+        recordedTotalBytes,
+        recordsMissingSizeBytesCount,
+        recordsWithChecksumCount,
+        profilesReportedStorageUsedKb,
+        physicalBucketBytes: null,
+        physicalBucketObjectCount: null,
+        physicalBucketVerificationStatus: "NOT_VERIFIABLE",
+      };
+
+      const diagnostics: Sa04StorageDiagnosticCheck[] = [
+        {
+          id: "server_upload_runtime_config",
+          labelEn: "Server upload runtime configuration",
+          labelFr: "Configuration runtime d'upload serveur",
+          verdict: runtime.runtimeConfigStatus,
+          source: "src/server/supabaseRepositories.ts (resolveServerUploadRuntimeConfig)",
+          detail:
+            runtime.runtimeConfigStatus === "PASS"
+              ? runtime.deploymentTarget
+                ? `Bucket '${runtime.bucketName}', target '${runtime.deploymentTarget}', max ${runtime.maxUploadLabel ?? "unknown"}, transport '${runtime.preferredTransport ?? "unknown"}'.`
+                : `Bucket '${runtime.bucketName}' configured (${runtime.allowedMimeTypesCount} MIME types, ${runtime.allowedExtensionsCount} extensions).`
+              : runtime.runtimeConfigError ??
+                "Invalid server upload runtime configuration.",
+        },
+        {
+          id: "project_files_metadata_read",
+          labelEn: "PostgreSQL metadata table (public.project_files)",
+          labelFr: "Table de métadonnées PostgreSQL (public.project_files)",
+          verdict: "PASS",
+          source: "public.project_files (read-only SELECT)",
+          detail: `${summary.totalMetadataRecords} metadata record(s) readable (${summary.activeFilesCount} active, ${summary.deletionPendingCount} deletion_pending, ${summary.deletedFilesCount} deleted).`,
+        },
+        {
+          id: "pending_deletions_health",
+          labelEn: "Pending deletions & reconciliation lease health",
+          labelFr: "Santé des suppressions en attente et baux de réconciliation",
+          verdict:
+            summary.recordsWithDeletionErrorsCount > 0 ||
+            summary.expiredLeaseCount > 0
+              ? "FAIL"
+              : "PASS",
+          source: "public.project_files (deletion_state, deletion_last_error, lease expiry)",
+          detail:
+            summary.recordsWithDeletionErrorsCount > 0 ||
+            summary.expiredLeaseCount > 0
+              ? `${summary.recordsWithDeletionErrorsCount} record(s) with deletion_last_error and ${summary.expiredLeaseCount} expired lease(s) detected.`
+              : `${summary.deletionPendingCount} pending deletion(s), 0 recorded deletion errors, 0 expired leases.`,
+        },
+        {
+          id: "checksum_coverage",
+          labelEn: "SHA-256 checksum coverage (active storage files)",
+          labelFr: "Couverture des empreintes SHA-256 (fichiers actifs)",
+          verdict:
+            activeStorageFilesCount === 0
+              ? "NOT_VERIFIABLE"
+              : activeStorageWithChecksumCount === activeStorageFilesCount
+                ? "PASS"
+                : "FAIL",
+          source: "public.project_files.checksum_sha256",
+          detail:
+            activeStorageFilesCount === 0
+              ? "No active storage_file rows exist in public.project_files to verify SHA-256 coverage."
+              : `${activeStorageWithChecksumCount}/${activeStorageFilesCount} active storage file(s) carry a SHA-256 checksum.`,
+        },
+        {
+          id: "physical_bucket_objects_audit",
+          labelEn: "Physical bucket occupancy & orphan object scan",
+          labelFr: "Occupation physique du bucket et détection d'orphelins",
+          verdict: "NOT_VERIFIABLE",
+          source: "storage.objects / Supabase Storage bucket API (excluded from read-only metadata view)",
+          detail:
+            "Physical object listing in private bucket 'pdi-project-files' is not executed by this read-only metadata endpoint; physical occupancy cannot be inferred from public.project_files.",
+        },
+        {
+          id: "storage_rls_and_privileges_live",
+          labelEn: "Live PostgreSQL RLS policies & bucket privileges",
+          labelFr: "Politiques RLS PostgreSQL et privilèges bucket en production",
+          verdict: "NOT_VERIFIABLE",
+          source: "PostgreSQL pg_catalog / storage.buckets (not introspected via REST API)",
+          detail:
+            "Live database RLS policies, GRANTs, and private bucket flags cannot be verified from read-only application queries without direct SQL catalog access.",
+        },
+        {
+          id: "profiles_storage_quota_sync",
+          labelEn: "Quota parity (profiles.storage_used_kb vs physical bucket)",
+          labelFr: "Parité de quota (profiles.storage_used_kb vs bucket physique)",
+          verdict: "NOT_VERIFIABLE",
+          source: "public.profiles.storage_used_kb vs public.project_files.size_bytes",
+          detail:
+            profilesReportedStorageUsedKb !== null
+              ? `Profiles report ${profilesReportedStorageUsedKb} KB total; active metadata records total ${recordedActiveBytes} bytes. Physical bucket parity remains NOT_VERIFIABLE.`
+              : "Unable to read public.profiles.storage_used_kb or compare against physical bucket objects.",
+        },
+      ];
+
+      // 5. Projection sans secret (`deletion_lease_token` jamais exposé)
+      const items: Sa04StorageFileRecordItem[] = pagedRows.map((row) => {
+        const projectId =
+          typeof row.project_id === "string" ? row.project_id : null;
+        const ownerId = typeof row.owner_id === "string" ? row.owner_id : null;
+        const ownerDetails = ownerId ? profileDetailsMap.get(ownerId) : undefined;
+        const hasLeaseToken =
+          typeof row.deletion_lease_token === "string" &&
+          row.deletion_lease_token.trim().length > 0;
+        const leaseExpiresAt =
+          typeof row.deletion_lease_expires_at === "string"
+            ? row.deletion_lease_expires_at
+            : null;
+        const leaseExpiresMs = leaseExpiresAt ? Date.parse(leaseExpiresAt) : NaN;
+        const hasActiveLease =
+          hasLeaseToken &&
+          (!Number.isFinite(leaseExpiresMs) || leaseExpiresMs > nowMs);
+        const checksum =
+          typeof row.checksum_sha256 === "string" &&
+          row.checksum_sha256.trim().length > 0
+            ? row.checksum_sha256.trim()
+            : null;
+        const rawLastError =
+          typeof row.deletion_last_error === "string" &&
+          row.deletion_last_error.trim().length > 0
+            ? sanitizeSupabaseAdminError(row.deletion_last_error)
+            : null;
+        const attempts = parseFiniteNonNegativeNumber(row.deletion_attempts) ?? 0;
+
+        return {
+          id: typeof row.id === "string" ? row.id : "",
+          projectId,
+          projectName: projectId ? projectNameMap.get(projectId) ?? null : null,
+          ownerId,
+          ownerEmail: ownerDetails?.email ?? null,
+          ownerName: ownerDetails?.name ?? null,
+          name: typeof row.name === "string" ? row.name : "(unnamed)",
+          fileKind:
+            typeof row.file_kind === "string" ? row.file_kind : "storage_file",
+          mimeType:
+            typeof row.mime_type === "string"
+              ? row.mime_type
+              : "application/octet-stream",
+          sizeBytes: parseFiniteNonNegativeNumber(row.size_bytes),
+          storageBucket:
+            typeof row.storage_bucket === "string" ? row.storage_bucket : null,
+          storagePath:
+            typeof row.storage_path === "string" ? row.storage_path : null,
+          checksumSha256: checksum,
+          hasChecksum: checksum !== null,
+          status: typeof row.status === "string" ? row.status : "ready",
+          deletionState:
+            typeof row.deletion_state === "string"
+              ? row.deletion_state
+              : "active",
+          deletionRequestedAt:
+            typeof row.deletion_requested_at === "string"
+              ? row.deletion_requested_at
+              : null,
+          deletionCompletedAt:
+            typeof row.deletion_completed_at === "string"
+              ? row.deletion_completed_at
+              : null,
+          deletionAttempts: Math.floor(attempts),
+          deletionLastError: rawLastError,
+          deletionRequestedBy:
+            typeof row.deletion_requested_by === "string"
+              ? row.deletion_requested_by
+              : null,
+          hasActiveLease,
+          deletionLeaseExpiresAt: leaseExpiresAt,
+          createdAt:
+            typeof row.created_at === "string" ? row.created_at : null,
+          updatedAt:
+            typeof row.updated_at === "string" ? row.updated_at : null,
+        };
+      });
+
+      const totalPages =
+        exactTotal === 0 ? 0 : Math.ceil(exactTotal / validated.pageSize);
+
+      const pagination: Sa04StoragePagination = {
+        page: validated.page,
+        pageSize: validated.pageSize,
+        total: exactTotal,
+        totalPages,
+        hasNextPage: totalPages > 0 && validated.page < totalPages,
+        hasPrevPage: validated.page > 1,
+      };
+
+      const appliedFilters: Sa04StorageAppliedFilters = {
+        search: validated.search,
+        deletionState: validated.deletionState,
+        fileKind: validated.fileKind,
+        hasError: validated.hasError,
+        projectId: validated.projectId,
+        ownerId: validated.ownerId,
+        sortBy: validated.sortBy,
+        sortDir: validated.sortDir,
+      };
+
+      return {
+        readOnly: true,
+        generatedAt: new Date(nowMs).toISOString(),
+        dataSources: {
+          metadataTable: "public.project_files",
+          projectsTable: "public.projects",
+          profilesTable: "public.profiles",
+          physicalBucket: "NOT_VERIFIABLE",
+        },
+        runtime,
+        summary,
+        diagnostics,
+        items,
+        pagination,
+        appliedFilters,
+      };
+    },
 
     async listSettings(): Promise<Sa04SettingsListResponse> {
       const state = await getCanonicalCountryRestrictionsState(adminClient);

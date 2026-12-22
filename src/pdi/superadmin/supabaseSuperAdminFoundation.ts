@@ -26,6 +26,7 @@ export type SupabaseAdminCapability =
   | "admin.dashboard.read"
   | "admin.profiles.read"
   | "admin.audit_logs.read"
+  | "admin.storage.read"
   | "admin.accounts.manage"
   | "admin.commercial.manage"
   | "admin.content_communications.manage"
@@ -72,6 +73,15 @@ const CAPABILITY_LIST: readonly SupabaseAdminCapabilityDescriptor[] = [
     description:
       "Lecture des traces d'audit administratives et opérationnelles (public.audit_logs).",
     lotStatus: "operational_sa01",
+    allowedRoles: ["super_admin"],
+  },
+  {
+    id: "admin.storage.read",
+    label: "Consultation du stockage Supabase",
+    category: "consultation",
+    description:
+      "Consultation strictement en lecture seule des métadonnées Storage (public.project_files), de l'occupation déclarée, des suppressions en attente et des diagnostics de sécurité.",
+    lotStatus: "operational_sa04",
     allowedRoles: ["super_admin"],
   },
   {
@@ -152,6 +162,7 @@ export interface VerifiedSuperAdminAuthoritySubject {
   readonly emailConfirmed?: boolean | null;
   readonly emailConfirmedAt?: string | null;
   readonly isSuperAdmin?: boolean | null;
+  readonly grantedCapabilities?: readonly SupabaseAdminCapability[] | null;
 }
 
 /**
@@ -208,6 +219,11 @@ export function resolveGrantedSupabaseAdminCapabilities(
   if (!isVerifiedActiveSuperAdminSubject(subject)) {
     return [];
   }
+  if (Array.isArray(subject?.grantedCapabilities)) {
+    return subject.grantedCapabilities.filter((cap): cap is SupabaseAdminCapability =>
+      isValidSupabaseAdminCapability(cap)
+    );
+  }
   return [...ALL_SUPABASE_ADMIN_CAPABILITIES];
 }
 
@@ -223,6 +239,9 @@ export function hasSupabaseAdminCapability(
   }
   if (!isVerifiedActiveSuperAdminSubject(subject)) {
     return false;
+  }
+  if (Array.isArray(subject?.grantedCapabilities)) {
+    return subject.grantedCapabilities.includes(capability);
   }
   return VALID_SUPABASE_ADMIN_CAPABILITY_SET.has(capability);
 }
@@ -244,7 +263,8 @@ export type SupabaseSuperAdminSectionId =
   | "sanity_cms"
   | "clarity"
   | "audit_logs"
-  | "settings";
+  | "settings"
+  | "storage";
 
 export type SupabaseSuperAdminSectionAvailability =
   | "operational_sa01"
@@ -426,6 +446,18 @@ export const SUPABASE_SUPER_ADMIN_SECTIONS: readonly SupabaseSuperAdminSectionDe
       "Table public.app_settings (via GET/PUT /api/admin/supabase/settings)",
     description:
       "Gestion contrôlée par liste blanche des paramètres applicatifs (public.app_settings) avec validation stricte, rejet des secrets et audit fail-closed.",
+  },
+  {
+    id: "storage",
+    order: 15,
+    label: "Storage (Read-Only)",
+    titleFr: "Stockage Supabase (Lecture seule)",
+    availability: "operational_sa04",
+    requiredCapability: "admin.storage.read",
+    dataSourceLabel:
+      "Table public.project_files (lecture seule via GET /api/admin/supabase/storage)",
+    description:
+      "Consultation strictement en lecture seule des métadonnées Storage Supabase, de la consommation enregistrée, des suppressions en attente, des erreurs connues et des diagnostics (PASS / FAIL / NOT_VERIFIABLE).",
   },
 ] as const;
 

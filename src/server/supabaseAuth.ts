@@ -76,6 +76,7 @@ export interface SupabaseVerifiedSession {
   role: SupabaseProfileRole;
   status: SupabaseProfileStatus;
   isSuperAdmin: boolean;
+  grantedCapabilities?: readonly SupabaseAdminCapability[];
   tokenExp: number;
   tokenIat: number | null;
   profile: SupabaseVerifiedProfilePayload;

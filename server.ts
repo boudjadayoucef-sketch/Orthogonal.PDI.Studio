@@ -64,6 +64,9 @@ import {
   createSupabaseWebhookAuthAdapter,
   createSupabaseWebhookIdempotencyRepository,
   createUploadConcurrencyLimiter,
+  PDI_ALLOWED_STORAGE_EXTENSIONS,
+  PDI_ALLOWED_STORAGE_MIME_TYPES,
+  PDI_STORAGE_BUCKET,
   resolveServerUploadRuntimeConfig,
   ServerDatabaseUnavailableError,
   startPeriodicStorageDeletionReconciliationWorker,
@@ -1052,11 +1055,18 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
   );
 
   // =========================================================================
-  // 1-QUATER. ROUTES SUPER ADMIN SA-04 LOT 02 (SETTINGS & COUNTRY RESTRICTIONS)
+  // 1-QUATER. ROUTES SUPER ADMIN SA-04 LOT 02 & LOT 05 (SETTINGS + STORAGE READ-ONLY)
   // =========================================================================
   const getSa04Service = (): SupabaseSuperAdminSa04Service =>
     deps.supabaseAdminSa04Service ??
-    createSupabaseSuperAdminSa04Service(getSupabaseAdminClient());
+    createSupabaseSuperAdminSa04Service(getSupabaseAdminClient(), {
+      storageRuntime: {
+        bucketName: PDI_STORAGE_BUCKET,
+        allowedMimeTypesCount: PDI_ALLOWED_STORAGE_MIME_TYPES.size,
+        allowedExtensionsCount: PDI_ALLOWED_STORAGE_EXTENSIONS.size,
+        resolveRuntimeConfig: () => resolveServerUploadRuntimeConfig(runtimeEnv),
+      },
+    });
 
   app.get(
     "/api/admin/supabase/settings",
@@ -1123,6 +1133,55 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
           err,
           "Failed to update administrative setting.",
           "settings/update-failed"
+        );
+      }
+    }
+  );
+
+  // SA-04 LOT 05 FIX-01 : Consultation strictement READ-ONLY du Storage Supabase
+  app.get(
+    "/api/admin/supabase/storage",
+    sandboxGuard,
+    supabaseAuthMiddleware,
+    requireSupabaseSuperAdmin,
+    requireSupabaseAdminCapability("admin.storage.read"),
+    async (req: SupabaseAuthRequest, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        const q = req.query ?? {};
+        const rawQueryKeys = Object.keys(q);
+        const readSingleQueryValue = (key: string): unknown => {
+          const val = q[key];
+          if (Array.isArray(val)) {
+            throw new SupabaseAdminSa04Error(
+              "storage/invalid-query",
+              400,
+              `Duplicate query parameter '${key}' is not allowed.`
+            );
+          }
+          return val;
+        };
+
+        const payload = await getSa04Service().listStorageReadOnly({
+          rawQueryKeys,
+          page: readSingleQueryValue("page"),
+          pageSize: readSingleQueryValue("pageSize"),
+          search: readSingleQueryValue("search"),
+          deletionState: readSingleQueryValue("deletionState"),
+          fileKind: readSingleQueryValue("fileKind"),
+          hasError: readSingleQueryValue("hasError"),
+          projectId: readSingleQueryValue("projectId"),
+          ownerId: readSingleQueryValue("ownerId"),
+          sortBy: readSingleQueryValue("sortBy"),
+          sortDir: readSingleQueryValue("sortDir"),
+        });
+        return res.json({ ok: true, ...payload });
+      } catch (err) {
+        return sendClassifiedServerError(
+          res,
+          err,
+          "Failed to load read-only storage overview.",
+          "storage/read-failed"
         );
       }
     }
