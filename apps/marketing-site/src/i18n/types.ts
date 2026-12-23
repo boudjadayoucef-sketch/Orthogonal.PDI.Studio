@@ -7,7 +7,8 @@ export type SectionId =
   | "comparison"
   | "compliance"
   | "rd-roadmap"
-  | "pricing";
+  | "pricing"
+  | "faq";
 
 export type CadTabKey = "editor" | "view3d";
 
@@ -66,4 +67,10 @@ export interface PricingTier {
   featured?: boolean;
   features: LocalizedText[];
   ctaLabel: LocalizedText;
+}
+
+export interface FaqItem {
+  id: string;
+  question: LocalizedText;
+  answer: LocalizedText;
 }

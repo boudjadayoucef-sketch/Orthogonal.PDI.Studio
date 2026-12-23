@@ -121,7 +121,15 @@ export function PublicAnnouncementsSection({
                 <div className="oe-announcement-media-grid">
                   {announcement.images.map((image) => (
                     <figure key={image.url}>
-                      <img src={image.url} alt={image.alt ?? ""} loading="lazy" />
+                      <img
+                        src={image.url}
+                        alt={
+                          image.alt?.trim() ||
+                          `${announcement.title} — Orthogonal PD&I Studio`
+                        }
+                        loading="lazy"
+                        decoding="async"
+                      />
                       {image.caption && <figcaption>{image.caption}</figcaption>}
                     </figure>
                   ))}

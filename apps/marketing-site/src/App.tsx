@@ -10,6 +10,7 @@ import type { CadTabKey, Language, NoticeTopic } from "./i18n/types";
 import { ComparisonSection } from "./sections/ComparisonSection";
 import { ComplianceSection } from "./sections/ComplianceSection";
 import { EditorialSuiteSection } from "./sections/EditorialSuiteSection";
+import { FaqSection } from "./sections/FaqSection";
 import { FooterSection } from "./sections/FooterSection";
 import { HeroSection } from "./sections/HeroSection";
 import { PricingSection } from "./sections/PricingSection";
@@ -118,6 +119,8 @@ export function App({
           navigationEnv={navigationEnv}
           onOpenNotice={setNoticeTopic}
         />
+
+        <FaqSection language={language} />
       </main>
 
       <FooterSection

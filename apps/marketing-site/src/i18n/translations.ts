@@ -2,6 +2,7 @@ import type {
   AsmeStandardCard,
   BoqRow,
   ComparisonPoint,
+  FaqItem,
   Language,
   LocalizedText,
   NavItem,
@@ -56,6 +57,7 @@ export const DROPDOWN_SECTIONS: readonly NavItem[] = [
     label: { en: "Vision PDI & Sketch Pro R&D", fr: "Vision PDI & Sketch Pro (R&D)" },
   },
   { id: "pricing", label: { en: "SaaS Plans & Pricing", fr: "Offres & Tarifs SaaS" } },
+  { id: "faq", label: { en: "FAQ & Technical Answers", fr: "FAQ & Questions Techniques" } },
 ];
 
 export const RAIL_SECTIONS: readonly { target: SectionId; label: LocalizedText }[] = [
@@ -65,6 +67,7 @@ export const RAIL_SECTIONS: readonly { target: SectionId; label: LocalizedText }
   { target: "compliance", label: { en: "ASME Standards", fr: "Normes ASME" } },
   { target: "rd-roadmap", label: { en: "Vision PDI R&D", fr: "Vision PDI (R&D)" } },
   { target: "pricing", label: { en: "Pricing & Plans", fr: "Tarifs & Licences" } },
+  { target: "faq", label: { en: "FAQ", fr: "Questions fréquentes" } },
 ];
 
 export const HEADER_COPY = {
@@ -77,6 +80,14 @@ export const HEADER_COPY = {
   railToggleTitle: { en: "Collapse / Expand", fr: "Réduire / Étendre" },
   systemRequirements: { en: "System Requirements", fr: "Configuration requise" },
   compareProducts: { en: "Compare Products", fr: "Comparer les produits" },
+  brandLogoAlt: {
+    en: "OrthogonAI Engineering logo — publisher of Orthogonal PD&I Studio",
+    fr: "Logo OrthogonAI Engineering — éditeur d'Orthogonal PD&I Studio",
+  },
+  productBadgeAlt: {
+    en: "Orthogonal PD&I Studio ASME B31.3 isometric piping and P&ID CAD badge",
+    fr: "Badge logiciel Orthogonal PD&I Studio tuyauterie isométrique et P&ID ASME B31.3",
+  },
 } as const;
 
 export const HERO_COPY = {
@@ -89,12 +100,12 @@ export const HERO_COPY = {
     fr: "La CAO Cloud déterministe pour ",
   },
   titleHighlight: {
-    en: "Piping Engineering",
-    fr: "l'ingénierie de tuyauterie",
+    en: "ASME B31.3 Isometric Piping & P&ID",
+    fr: "la tuyauterie isométrique & P&ID ASME B31.3",
   },
   subtitle: {
-    en: "Convert field sketches into ASME-compliant isometric drawings, 3D piping models, and automated BOQs directly in your browser. Zero installation. Zero AI hallucinations.",
-    fr: "Convertissez vos croquis terrain en plans isométriques conformes ASME, modèles 3D de tuyauterie et métrés (BOQ) directement dans votre navigateur. Zéro installation. Zéro hallucination IA.",
+    en: "Orthogonal PD&I Studio is a browser-based isometric piping and P&ID CAD software by OrthogonAI Engineering. Convert field sketches into ASME B31.3, B31.8, and B31.12 compliant isometric drawings, 3D piping models, and automated Bills of Quantities (BOQ)—with zero desktop installation and zero AI hallucinations.",
+    fr: "Orthogonal PD&I Studio est un logiciel SaaS de tuyauterie isométrique et de schémas P&ID dans le navigateur, édité par OrthogonAI Engineering. Convertissez vos croquis terrain en plans isométriques conformes ASME B31.3, B31.8 et B31.12, modèles 3D et métrés automatisés (BOQ)—sans installation desktop et sans hallucination IA.",
   },
   primaryCta: {
     en: "Explore Real Interface",
@@ -117,8 +128,8 @@ export const HERO_COPY = {
     fr: "Capture réelle :",
   },
   editorAlt: {
-    en: "Orthogonal PD&I Studio — Isometric Editor and Dimensioning",
-    fr: "Orthogonal PD&I Studio — Éditeur Isométrique et Cotation",
+    en: "Orthogonal PD&I Studio browser isometric piping and P&ID CAD editor showing ASME B31.3 DN80 and DN100 spools, weld numbers W27 to W60, and 45-degree dimensioning",
+    fr: "Éditeur CAO de tuyauterie isométrique et P&ID Orthogonal PD&I Studio dans le navigateur montrant des tronçons DN80 et DN100 ASME B31.3, les repères de soudure W27 à W60 et la cotation à 45 degrés",
   },
   editorCaption: {
     en: "Isometric Editor with DN80/DN100 piping, weld tags (W27–W60), 45° angle calculation & equipment tag GDE-03 [35]",
@@ -126,8 +137,8 @@ export const HERO_COPY = {
   },
   editorMeta: "Snap 0,25 • ASME B31.3",
   view3dAlt: {
-    en: "Orthogonal PD&I Studio — 3D View and Pipe Supports",
-    fr: "Orthogonal PD&I Studio — Vue 3D et Supportage",
+    en: "Orthogonal PD&I Studio 3D spatial piping model with color-coded isometric spools, elevation axes, and concrete support pedestals",
+    fr: "Modèle 3D spatial de tuyauterie Orthogonal PD&I Studio avec tronçons isométriques codés par couleur, axes d'élévation et massifs béton de supportage",
   },
   view3dCaption: {
     en: "3D Spatial Routing with Elevation (+Z), East (+X) axes, color-coded spool segments and concrete support pedestals",
@@ -178,8 +189,8 @@ export const STUDIO_LIVE_COPY = {
       },
     ],
     imgAlt: {
-      en: "Orthogonal PD&I Studio — Isometric Editor",
-      fr: "Orthogonal PD&I Studio — Éditeur Isométrique",
+      en: "Orthogonal PD&I Studio ASME B31.3 isometric piping drafting workspace with DN80 and DN100 line tags, weld indexing W27 to W60, and P&ID equipment callout GDE-03",
+      fr: "Espace de dessin isométrique tuyauterie ASME B31.3 dans Orthogonal PD&I Studio avec étiquettes DN80 et DN100, indexation soudures W27 à W60 et repère équipement P&ID GDE-03",
     },
     caption: {
       en: "Orthogonal PD&I Studio — Isometric Drafting Workspace",
@@ -216,8 +227,8 @@ export const STUDIO_LIVE_COPY = {
       },
     ],
     imgAlt: {
-      en: "Orthogonal PD&I Studio — 3D Modeling and Pipe Supports",
-      fr: "Orthogonal PD&I Studio — Modélisation 3D et Supports",
+      en: "Orthogonal PD&I Studio WebGL 3D piping model showing elevation (+Z) and east (+X) spatial routing, pipe stanchions, and concrete foundation supports",
+      fr: "Modèle 3D WebGL de tuyauterie Orthogonal PD&I Studio affichant le routage spatial Élévation (+Z) et Est (+X), les poteaux de supportage et les massifs béton",
     },
     caption: {
       en: "Orthogonal PD&I Studio — 3D Spatial & Support View",
@@ -298,7 +309,10 @@ export const BOQ_ROWS: readonly BoqRow[] = [
 
 export const EDITORIAL_SUITE_COPY = {
   brandLabel: "Orthogonal Piping Design & Isometrics Suite",
-  iconAlt: { en: "PD&I Icon", fr: "Icône PD&I" },
+  iconAlt: {
+    en: "Orthogonal PD&I Studio isometric piping and P&ID engineering suite emblem",
+    fr: "Emblème de la suite CAO tuyauterie isométrique et P&ID Orthogonal PD&I Studio",
+  },
   heading: {
     en: "Discover Orthogonal PD&I Suite",
     fr: "Découvrir la Suite Orthogonal PD&I",
@@ -331,8 +345,8 @@ export const EDITORIAL_SUITE_COPY = {
     fr: "En savoir plus",
   },
   visualAlt: {
-    en: "3D Piping Manifold & Support Assembly",
-    fr: "Collecteur 3D et ensemble de supportage tuyauterie",
+    en: "3D piping manifold, multi-line pipe rack, and structural support assembly rendered in Orthogonal PD&I Studio WebGL CAD engine",
+    fr: "Collecteur de tuyauterie 3D, rack multi-lignes et ensemble de supportage rendus dans le moteur CAO WebGL d'Orthogonal PD&I Studio",
   },
   visualCredit: {
     en: "Rendered directly in Orthogonal PD&I Studio WebGL 3D Engine — Multi-line rack & foundation layout.",
@@ -635,6 +649,91 @@ export const PRICING_TIERS: readonly PricingTier[] = [
       },
     ],
     ctaLabel: { en: "Access SaaS Portal", fr: "Accéder au Portail" },
+  },
+];
+
+export const FAQ_COPY = {
+  eyebrow: {
+    en: "FREQUENTLY ASKED QUESTIONS",
+    fr: "QUESTIONS FRÉQUENTES",
+  },
+  heading: {
+    en: "Technical & Licensing FAQ — Orthogonal PD&I Studio",
+    fr: "FAQ Technique & Licences — Orthogonal PD&I Studio",
+  },
+  subtitle: {
+    en: "Factual answers on ASME piping compliance, browser-based execution, automated BOQ generation, Sketch-to-ISO workflows, and SaaS pricing.",
+    fr: "Réponses factuelles sur la conformité ASME, le fonctionnement sur navigateur, la génération automatique de BOQ, le flux Sketch-to-ISO et les tarifs SaaS.",
+  },
+} as const;
+
+// Note: English Q&As mirror index.html FAQPage JSON-LD verbatim for rich results & GEO consistency.
+export const FAQ_ITEMS: readonly FaqItem[] = [
+  {
+    id: "what-is-orthogonal",
+    question: {
+      en: "What is Orthogonal PD&I Studio?",
+      fr: "Qu'est-ce qu'Orthogonal PD&I Studio ?",
+    },
+    answer: {
+      en: "Orthogonal PD&I Studio is a browser-based isometric piping and P&ID CAD software developed by OrthogonAI Engineering. It enables piping engineers, drafters, EPC consultancies, energy companies, and engineering students to create ASME-compliant isometric drawings, 3D piping models, and automated Bills of Quantities (BOQ) without installing desktop CAD software.",
+      fr: "Orthogonal PD&I Studio est un logiciel SaaS de tuyauterie isométrique et de schémas P&ID fonctionnant directement dans le navigateur, édité par OrthogonAI Engineering. Il permet aux ingénieurs tuyauterie, projeteurs, bureaux d'études EPC, entreprises oil & gas / énergie et étudiants de produire des plans isométriques conformes ASME, des modèles 3D et des nomenclatures matériel (BOQ) sans installer de logiciel CAO desktop.",
+    },
+  },
+  {
+    id: "asme-standards",
+    question: {
+      en: "Which ASME piping standards does Orthogonal PD&I Studio support?",
+      fr: "Quelles normes ASME de tuyauterie sont supportées ?",
+    },
+    answer: {
+      en: "Orthogonal PD&I Studio enforces deterministic engineering validation for ASME B31.3 (Process Piping), ASME B31.8 (Gas Transmission and Distribution Piping Systems), and ASME B31.12 (Hydrogen Piping and Pipelines). Every engineering parameter carries audit-grade source traceability and flags unverified values instead of relying on probabilistic AI guesswork.",
+      fr: "Orthogonal PD&I Studio intègre une validation déterministe conforme aux normes ASME B31.3 (tuyauterie de process), ASME B31.8 (transport et distribution de gaz) et ASME B31.12 (tuyauterie et pipelines hydrogène). Chaque paramètre bénéficie d'une traçabilité auditable et signale toute valeur non vérifiée sans recourir à l'approximation d'une IA probabiliste.",
+    },
+  },
+  {
+    id: "no-desktop-install",
+    question: {
+      en: "Do I need to install desktop CAD software or a dedicated GPU workstation?",
+      fr: "Faut-il installer un logiciel CAO desktop ou disposer d'une station graphique GPU ?",
+    },
+    answer: {
+      en: "No. Orthogonal PD&I Studio runs 100% directly inside modern web browsers—including Chrome, Edge, Firefox, and Safari—on Windows, macOS, Linux, and tablets. No local CAD installation, license server, or heavy workstation GPU is required.",
+      fr: "Non. Orthogonal PD&I Studio fonctionne à 100 % directement dans les navigateurs web modernes (Chrome, Edge, Firefox, Safari) sur Windows, macOS, Linux et tablettes. Aucune installation locale, aucun serveur de licences et aucune station graphique dédiée ne sont nécessaires.",
+    },
+  },
+  {
+    id: "automated-boq",
+    question: {
+      en: "How does automatic BOQ and MTO generation work?",
+      fr: "Comment fonctionne la génération automatique de nomenclature matériel (BOQ / MTO) ?",
+    },
+    answer: {
+      en: "Every pipe spool, nominal diameter (such as DN80 or DN100), elbow, tee, valve, support pedestal, and butt weld joint placed in the isometric editor automatically updates your Bill of Quantities (BOQ / Material Take-Off) and weld log in real time. You can export verified material lists to CSV or PDF for rapid tender costing.",
+      fr: "Chaque tronçon de tube, diamètre nominal (ex. DN80 ou DN100), coude, té, vanne, massif de supportage et point de soudure tracé dans l'éditeur isométrique met à jour automatiquement votre nomenclature matériel (BOQ / MTO) et votre cahier de soudage en temps réel, avec export CSV et PDF pour vos chiffrages d'appels d'offres.",
+    },
+  },
+  {
+    id: "sketch-to-iso",
+    question: {
+      en: "How does the Sketch-to-ISO workflow accelerate piping engineering?",
+      fr: "Comment le workflow Sketch-to-ISO accélère-t-il les études de tuyauterie ?",
+    },
+    answer: {
+      en: "The Sketch-to-ISO workflow converts field sketches and site measurements directly into oriented, topologically structured isometric drawings with intelligent grid snapping (Snap 0.25), automatic weld indexing, angle calculation, and one-click 3D spatial routing and support clearance review—cutting shop-drawing cycles from days to hours.",
+      fr: "Le workflow Sketch-to-ISO convertit vos croquis terrain et relevés de cotes directement en plans isométriques orientés et topologiquement structurés, avec accrochage grille (Snap 0,25), numérotation automatique des soudures, calcul d'angles et vérification 3D des supports en un clic—réduisant vos délais d'atelier de plusieurs jours à quelques heures.",
+    },
+  },
+  {
+    id: "saas-pricing",
+    question: {
+      en: "What are the SaaS pricing plans for Orthogonal PD&I Studio?",
+      fr: "Quels sont les tarifs des abonnements SaaS d'Orthogonal PD&I Studio ?",
+    },
+    answer: {
+      en: "Orthogonal PD&I Studio offers three transparent monthly SaaS plans: Student ($10/month) for process and mechanical engineering students, Starter ($30/month) for independent engineers and drafters needing browser isometric drafting and BOQ exports, and Pro ($45/month) adding full Sketch-to-ISO conversion, 3D spatial modeling, and ASME B31.3, B31.8, and B31.12 validation.",
+      fr: "Orthogonal PD&I Studio propose trois formules SaaS mensuelles transparentes : Student (10 $/mois) pour les étudiants en génie des procédés et mécanique, Starter (30 $/mois) pour les ingénieurs indépendants et projeteurs (tracé isométrique navigateur et exports BOQ), et Pro (45 $/mois) incluant la conversion Sketch-to-ISO complète, la modélisation 3D spatiale et la validation ASME B31.3, B31.8 et B31.12.",
+    },
   },
 ];
 

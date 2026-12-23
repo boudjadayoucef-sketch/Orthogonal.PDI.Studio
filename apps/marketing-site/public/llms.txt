@@ -1,0 +1,42 @@
+# Orthogonal PD&I Studio
+
+> Deterministic browser-based SaaS CAD software for ASME B31.3, B31.8, and B31.12 isometric piping design, P&ID schematics, 3D spatial modeling, and automated Bill of Quantities (BOQ / MTO) generation—developed by OrthogonAI Engineering.
+
+## Overview
+- **Product**: Orthogonal PD&I Studio
+- **Publisher**: OrthogonAI Engineering
+- **Category**: Cloud CAD / Isometric Piping & P&ID Engineering Software (Web Browser SaaS)
+- **Public Marketing Site**: https://orthogonal-pdi-marketing.vercel.app/
+- **SaaS Application Portal**: https://orthogonal-pdi-studio.vercel.app/#auth
+- **Installation**: Zero desktop installation required; runs directly in modern web browsers (Chrome, Edge, Firefox, Safari) on Windows, macOS, Linux, and tablets.
+
+## Target Users
+- Piping engineers and industrial drafters
+- Engineering consultancies and EPC subcontractors
+- Oil & gas, energy, chemical, and process plant operators
+- Process engineering and mechanical engineering students
+
+## Core Capabilities
+- **Isometric Piping & P&ID Drafting**: Dedicated browser-based piping primitives (Node, Pipe, Elbow, Tee, Valve, Support, Dimensions) with grid snapping (Snap 0.25), nominal diameter tagging (DN80, DN100, etc.), weld indexing (W27–W60), equipment/nozzle callouts, and 15° incremental orientation.
+- **Sketch-to-ISO Workflow**: Convert field sketches and site measurements directly into structured, dimensioned isometric drawings without manual CAD redrawing or probabilistic AI hallucinations.
+- **Interactive 3D Spatial & Support Visualization**: Instant WebGL 3D orbit (ISO, TOP, FRONT, SIDE) with elevation (+Z) and east (+X) reference axes, color-coded piping spools, pipe stanchions, and concrete foundation pedestals for clearance review.
+- **Automated BOQ / MTO Generation**: Every drawn pipe, fitting, valve, support, and weld joint updates the Bill of Quantities (BOQ / Material Take-Off) and weld log in real time, with CSV and PDF export for tender costing.
+
+## Supported ASME Piping Standards
+- **ASME B31.3 — Process Piping**: Material grouping (Carbon Steel, Low Alloy, Stainless, Duplex, Nickel Alloy), wall thickness validation, and rejection of ambiguous legacy codes.
+- **ASME B31.8 — Gas Transmission and Distribution Piping Systems**: Location class factors, hoop stress limits, and design factor checks for gas gathering, compression, and distribution networks.
+- **ASME B31.12 — Hydrogen Piping and Pipelines**: Material performance factors and hydrogen embrittlement safeguards for clean hydrogen infrastructure.
+- **Audit-Grade Traceability**: Deterministic rules explicitly tag engineering values (`LICENSED_STANDARD`, `VERIFIED_INTERNAL_REFERENCE`, `MANUFACTURER_DATA`) and flag unverified values (`UNVERIFIED`) instead of guessing.
+
+## SaaS Pricing Plans
+- **Student**: $10 / month — Designed for process and mechanical engineering students learning ASME isometric piping and P&ID drafting in the browser.
+- **Starter**: $30 / month — Browser 2D & isometric piping drafting, standard pipe and valve catalogs, and automated BOQ / MTO CSV & PDF export for independent engineers and drafters.
+- **Pro**: $45 / month — Full Sketch-to-ISO conversion, 3D piping and skid spatial modeling, and full deterministic ASME B31.3 / B31.8 / B31.12 validation.
+
+## Key Links
+- [Marketing Homepage](https://orthogonal-pdi-marketing.vercel.app/): Full product overview, live interface captures, ASME standards, pricing, and FAQ.
+- [Studio Walkthrough](https://orthogonal-pdi-marketing.vercel.app/#studio-live): Isometric editor, 3D spatial view, and live BOQ extract.
+- [ASME Compliance](https://orthogonal-pdi-marketing.vercel.app/#compliance): ASME B31.3, B31.8, and B31.12 deterministic validation model.
+- [Pricing & Plans](https://orthogonal-pdi-marketing.vercel.app/#pricing): SaaS subscription plans and access to the SaaS portal.
+- [FAQ](https://orthogonal-pdi-marketing.vercel.app/#faq): Answers on standards, browser execution, BOQ automation, Sketch-to-ISO, and pricing.
+- [Launch Orthogonal PD&I Studio](https://orthogonal-pdi-studio.vercel.app/#auth): Sign in or create a SaaS workspace account.

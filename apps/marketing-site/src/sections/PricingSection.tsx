@@ -38,9 +38,9 @@ export function PricingSection({
               className={`oe-price-card${tier.featured ? " oe-featured" : ""}`}
             >
               <div>
-                <div className="oe-tier-name">
+                <h3 className="oe-tier-name">
                   {pickText(tier.name, language)}
-                </div>
+                </h3>
                 <div className="oe-tier-price">
                   {tier.price}{" "}
                   {tier.unit ? (

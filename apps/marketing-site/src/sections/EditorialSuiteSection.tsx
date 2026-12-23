@@ -23,11 +23,13 @@ export function EditorialSuiteSection({
                 <img
                   src={pdiBadge}
                   alt={pickText(EDITORIAL_SUITE_COPY.iconAlt, language)}
+                  loading="lazy"
+                  decoding="async"
                 />
                 <span>{EDITORIAL_SUITE_COPY.brandLabel}</span>
               </div>
 
-              <h3>{pickText(EDITORIAL_SUITE_COPY.heading, language)}</h3>
+              <h2>{pickText(EDITORIAL_SUITE_COPY.heading, language)}</h2>
 
               <p className="oe-lead-bold">
                 {pickText(EDITORIAL_SUITE_COPY.leadBold, language)}
@@ -69,6 +71,8 @@ export function EditorialSuiteSection({
               <img
                 src={view3dSupports}
                 alt={pickText(EDITORIAL_SUITE_COPY.visualAlt, language)}
+                loading="lazy"
+                decoding="async"
               />
               <div className="oe-editorial-credit">
                 {pickText(EDITORIAL_SUITE_COPY.visualCredit, language)}

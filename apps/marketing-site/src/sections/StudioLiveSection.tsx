@@ -46,6 +46,8 @@ export function StudioLiveSection({
               <img
                 src={isoEditorReal}
                 alt={pickText(row1.imgAlt, language)}
+                loading="lazy"
+                decoding="async"
               />
             </div>
             <div className="oe-media-caption">
@@ -62,6 +64,8 @@ export function StudioLiveSection({
               <img
                 src={view3dSupports}
                 alt={pickText(row2.imgAlt, language)}
+                loading="lazy"
+                decoding="async"
               />
             </div>
             <div className="oe-media-caption">

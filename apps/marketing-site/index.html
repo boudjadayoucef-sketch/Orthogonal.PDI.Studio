@@ -3,19 +3,187 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>OrthogonAI Engineering | Orthogonal PD&amp;I Studio — Cloud CAD &amp; Piping Engineering</title>
+    <title>Orthogonal PD&amp;I Studio — ASME B31.3 Isometric Piping &amp; P&amp;ID CAD</title>
     <meta
       name="description"
-      content="Deterministic Cloud CAD for Piping Engineering: ASME-compliant isometric drawings, 3D piping models, and automated BOQs directly in your browser."
+      content="Design ASME B31.3, B31.8 &amp; B31.12 isometric piping, P&amp;ID diagrams, 3D models, and automated BOQs directly in your browser with Orthogonal PD&amp;I Studio."
     />
-    <meta property="og:title" content="OrthogonAI Engineering | Orthogonal PD&amp;I Studio" />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://orthogonal-pdi-marketing.vercel.app/" />
+
+    <!-- Open Graph (LinkedIn, Facebook, Slack) -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Orthogonal PD&amp;I Studio" />
+    <meta property="og:url" content="https://orthogonal-pdi-marketing.vercel.app/" />
+    <meta
+      property="og:title"
+      content="Orthogonal PD&amp;I Studio — ASME B31.3 Isometric Piping &amp; P&amp;ID CAD"
+    />
     <meta
       property="og:description"
-      content="Deterministic Cloud CAD for Piping Engineering: ASME-compliant isometric drawings, 3D piping models, and automated BOQs in your browser."
+      content="Design ASME B31.3, B31.8 &amp; B31.12 isometric piping, P&amp;ID diagrams, 3D models, and automated BOQs directly in your browser with Orthogonal PD&amp;I Studio."
     />
+    <meta
+      property="og:image"
+      content="https://orthogonal-pdi-marketing.vercel.app/assets/og-image.png"
+    />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Orthogonal PD&amp;I Studio browser-based ASME B31.3 isometric piping and P&amp;ID CAD workspace"
+    />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="fr_FR" />
+
+    <!-- Twitter / X Cards -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="Orthogonal PD&amp;I Studio — ASME B31.3 Isometric Piping &amp; P&amp;ID CAD"
+    />
+    <meta
+      name="twitter:description"
+      content="Design ASME B31.3, B31.8 &amp; B31.12 isometric piping, P&amp;ID diagrams, 3D models, and automated BOQs directly in your browser with Orthogonal PD&amp;I Studio."
+    />
+    <meta
+      name="twitter:image"
+      content="https://orthogonal-pdi-marketing.vercel.app/assets/og-image.png"
+    />
+    <meta
+      name="twitter:image:alt"
+      content="Orthogonal PD&amp;I Studio browser-based ASME B31.3 isometric piping and P&amp;ID CAD workspace"
+    />
+
     <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon-64.png" />
     <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png" />
+
+    <!-- Schema.org JSON-LD: SoftwareApplication -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Orthogonal PD&I Studio",
+        "url": "https://orthogonal-pdi-marketing.vercel.app/",
+        "image": "https://orthogonal-pdi-marketing.vercel.app/assets/og-image.png",
+        "applicationCategory": "DesignApplication",
+        "applicationSubCategory": "Isometric Piping CAD & P&ID Engineering Software",
+        "operatingSystem": "Web Browser",
+        "browserRequirements": "Requires HTML5 and WebGL-enabled modern browser (Chrome, Edge, Firefox, Safari)",
+        "description": "Browser-based isometric piping and P&ID CAD SaaS compliant with ASME B31.3, ASME B31.8, and ASME B31.12, featuring interactive 3D piping models and automated Bill of Quantities (BOQ) generation.",
+        "publisher": {
+          "@type": "Organization",
+          "name": "OrthogonAI Engineering",
+          "url": "https://orthogonal-pdi-marketing.vercel.app/"
+        },
+        "offers": [
+          {
+            "@type": "Offer",
+            "name": "Student",
+            "price": "10",
+            "priceCurrency": "USD",
+            "availability": "https://schema.org/InStock",
+            "url": "https://orthogonal-pdi-studio.vercel.app/#auth",
+            "priceSpecification": {
+              "@type": "UnitPriceSpecification",
+              "price": "10",
+              "priceCurrency": "USD",
+              "billingDuration": 1,
+              "unitCode": "MON"
+            }
+          },
+          {
+            "@type": "Offer",
+            "name": "Starter",
+            "price": "30",
+            "priceCurrency": "USD",
+            "availability": "https://schema.org/InStock",
+            "url": "https://orthogonal-pdi-studio.vercel.app/#auth",
+            "priceSpecification": {
+              "@type": "UnitPriceSpecification",
+              "price": "30",
+              "priceCurrency": "USD",
+              "billingDuration": 1,
+              "unitCode": "MON"
+            }
+          },
+          {
+            "@type": "Offer",
+            "name": "Pro",
+            "price": "45",
+            "priceCurrency": "USD",
+            "availability": "https://schema.org/InStock",
+            "url": "https://orthogonal-pdi-studio.vercel.app/#auth",
+            "priceSpecification": {
+              "@type": "UnitPriceSpecification",
+              "price": "45",
+              "priceCurrency": "USD",
+              "billingDuration": 1,
+              "unitCode": "MON"
+            }
+          }
+        ]
+      }
+    </script>
+
+    <!-- Schema.org JSON-LD: FAQPage (mirrors visible #faq accordion verbatim) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "What is Orthogonal PD&I Studio?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Orthogonal PD&I Studio is a browser-based isometric piping and P&ID CAD software developed by OrthogonAI Engineering. It enables piping engineers, drafters, EPC consultancies, energy companies, and engineering students to create ASME-compliant isometric drawings, 3D piping models, and automated Bills of Quantities (BOQ) without installing desktop CAD software."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Which ASME piping standards does Orthogonal PD&I Studio support?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Orthogonal PD&I Studio enforces deterministic engineering validation for ASME B31.3 (Process Piping), ASME B31.8 (Gas Transmission and Distribution Piping Systems), and ASME B31.12 (Hydrogen Piping and Pipelines). Every engineering parameter carries audit-grade source traceability and flags unverified values instead of relying on probabilistic AI guesswork."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Do I need to install desktop CAD software or a dedicated GPU workstation?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Orthogonal PD&I Studio runs 100% directly inside modern web browsers—including Chrome, Edge, Firefox, and Safari—on Windows, macOS, Linux, and tablets. No local CAD installation, license server, or heavy workstation GPU is required."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does automatic BOQ and MTO generation work?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Every pipe spool, nominal diameter (such as DN80 or DN100), elbow, tee, valve, support pedestal, and butt weld joint placed in the isometric editor automatically updates your Bill of Quantities (BOQ / Material Take-Off) and weld log in real time. You can export verified material lists to CSV or PDF for rapid tender costing."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does the Sketch-to-ISO workflow accelerate piping engineering?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "The Sketch-to-ISO workflow converts field sketches and site measurements directly into oriented, topologically structured isometric drawings with intelligent grid snapping (Snap 0.25), automatic weld indexing, angle calculation, and one-click 3D spatial routing and support clearance review—cutting shop-drawing cycles from days to hours."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What are the SaaS pricing plans for Orthogonal PD&I Studio?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Orthogonal PD&I Studio offers three transparent monthly SaaS plans: Student ($10/month) for process and mechanical engineering students, Starter ($30/month) for independent engineers and drafters needing browser isometric drafting and BOQ exports, and Pro ($45/month) adding full Sketch-to-ISO conversion, 3D spatial modeling, and ASME B31.3, B31.8, and B31.12 validation."
+            }
+          }
+        ]
+      }
+    </script>
   </head>
   <body>
     <div id="marketing-root"></div>

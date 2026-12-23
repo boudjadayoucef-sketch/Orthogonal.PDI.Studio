@@ -1,0 +1,65 @@
+# Orthogonal PD&I Studio — Marketing Site robots.txt
+# Public marketing showcase: https://orthogonal-pdi-marketing.vercel.app
+
+User-agent: *
+Allow: /
+Disallow: /app/
+Disallow: /studio/
+Disallow: /dashboard/
+Disallow: /admin/
+Disallow: /api/
+Disallow: /login
+Disallow: /signup
+
+# Explicitly allow major AI search and retrieval bots on public marketing pages
+User-agent: GPTBot
+Allow: /
+Disallow: /app/
+Disallow: /studio/
+Disallow: /dashboard/
+Disallow: /admin/
+Disallow: /api/
+Disallow: /login
+Disallow: /signup
+
+User-agent: OAI-SearchBot
+Allow: /
+Disallow: /app/
+Disallow: /studio/
+Disallow: /dashboard/
+Disallow: /admin/
+Disallow: /api/
+Disallow: /login
+Disallow: /signup
+
+User-agent: ClaudeBot
+Allow: /
+Disallow: /app/
+Disallow: /studio/
+Disallow: /dashboard/
+Disallow: /admin/
+Disallow: /api/
+Disallow: /login
+Disallow: /signup
+
+User-agent: PerplexityBot
+Allow: /
+Disallow: /app/
+Disallow: /studio/
+Disallow: /dashboard/
+Disallow: /admin/
+Disallow: /api/
+Disallow: /login
+Disallow: /signup
+
+User-agent: Google-Extended
+Allow: /
+Disallow: /app/
+Disallow: /studio/
+Disallow: /dashboard/
+Disallow: /admin/
+Disallow: /api/
+Disallow: /login
+Disallow: /signup
+
+Sitemap: https://orthogonal-pdi-marketing.vercel.app/sitemap.xml

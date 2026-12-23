@@ -91,7 +91,10 @@ export function SiteHeader({
           className="oe-brand-link"
           onClick={(e) => handleAnchorClick(e, "top")}
         >
-          <img src={orthogonaiLogo} alt={SITE_META.brandName} />
+          <img
+            src={orthogonaiLogo}
+            alt={pickText(HEADER_COPY.brandLogoAlt, language)}
+          />
         </a>
 
         <nav
@@ -183,7 +186,10 @@ export function SiteHeader({
       {/* Secondary Product Sub-Bar */}
       <div className="oe-sub-bar">
         <div className="oe-product-identity">
-          <img src={pdiBadge} alt="PD & I Studio Badge" />
+          <img
+            src={pdiBadge}
+            alt={pickText(HEADER_COPY.productBadgeAlt, language)}
+          />
           <div className="oe-product-title-group">
             <span className="oe-product-name">{SITE_META.productName}</span>
             <span className="oe-product-tag">{SITE_META.productTag}</span>

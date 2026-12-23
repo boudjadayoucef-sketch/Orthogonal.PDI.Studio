@@ -9,6 +9,7 @@ export const TRACKED_SECTION_IDS: readonly SectionId[] = [
   "compliance",
   "rd-roadmap",
   "pricing",
+  "faq",
 ];
 
 export function isEditableEventTarget(target: EventTarget | null): boolean {
