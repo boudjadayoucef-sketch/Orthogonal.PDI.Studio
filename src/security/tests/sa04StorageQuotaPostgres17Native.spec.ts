@@ -376,23 +376,33 @@ describe.runIf(Boolean(PG17_URL))(
         await client.query("DELETE FROM public.profiles;");
         await client.query("DELETE FROM auth.users;");
 
+        // pg en mode paramètres préparés refuse plusieurs commandes dans un même statement.
+        // Chaque INSERT est donc exécuté séparément sur la même connexion/transaction de fixture.
         await client.query(
           `
             INSERT INTO auth.users (id, email, email_confirmed_at) VALUES
               ($1, 'owner-a@sa04-fix04.local', now()),
               ($2, 'owner-b@sa04-fix04.local', now()),
               ($3, 'superadmin@sa04-fix04.local', now());
-
+          `,
+          [OWNER_A_ID, OWNER_B_ID, SUPER_ADMIN_ID]
+        );
+        await client.query(
+          `
             INSERT INTO public.profiles (id, email, name, role, status, account_type, subscription_plan, storage_used_kb) VALUES
               ($1, 'owner-a@sa04-fix04.local', 'Owner A', 'client', 'active', 'pro', 'yearly', 0),
               ($2, 'owner-b@sa04-fix04.local', 'Owner B', 'client', 'active', 'pro', 'yearly', 0),
               ($3, 'superadmin@sa04-fix04.local', 'Super Admin', 'super_admin', 'active', 'enterprise', 'lifetime', 0);
-
-            INSERT INTO public.projects (id, owner_id, name, status) VALUES
-              ($4, $1, 'Project Alpha', 'in_progress'),
-              ($5, $2, 'Project Beta', 'in_progress');
           `,
-          [OWNER_A_ID, OWNER_B_ID, SUPER_ADMIN_ID, PROJECT_A_ID, PROJECT_B_ID]
+          [OWNER_A_ID, OWNER_B_ID, SUPER_ADMIN_ID]
+        );
+        await client.query(
+          `
+            INSERT INTO public.projects (id, owner_id, name, status) VALUES
+              ($1, $2, 'Project Alpha', 'in_progress'),
+              ($3, $4, 'Project Beta', 'in_progress');
+          `,
+          [PROJECT_A_ID, OWNER_A_ID, PROJECT_B_ID, OWNER_B_ID]
         );
       } finally {
         await client.query("RESET ROLE;").catch(() => undefined);
@@ -1204,23 +1214,36 @@ describe.runIf(Boolean(PG17_URL))(
         const negClient = await negPool.connect();
         try {
           await setSessionContext(negClient, "postgres", null, "service_role");
+          // Les commandes paramétrées sont séparées : node-postgres n'accepte pas
+          // plusieurs instructions dans un prepared statement.
+          await negClient.query(
+            `INSERT INTO auth.users (id, email, email_confirmed_at) VALUES ($1, 'neg@local', now());`,
+            [OWNER_A_ID]
+          );
           await negClient.query(
             `
-              INSERT INTO auth.users (id, email, email_confirmed_at) VALUES ($1, 'neg@local', now());
               INSERT INTO public.profiles (id, email, name, role, status, account_type, subscription_plan)
               VALUES ($1, 'neg@local', 'Neg User', 'client', 'active', 'pro', 'yearly');
-              INSERT INTO public.projects (id, owner_id, name, status) VALUES ($2, $1, 'Neg Proj', 'in_progress');
+            `,
+            [OWNER_A_ID]
+          );
+          await negClient.query(
+            `INSERT INTO public.projects (id, owner_id, name, status) VALUES ($1, $2, 'Neg Proj', 'in_progress');`,
+            [PROJECT_A_ID, OWNER_A_ID]
+          );
+          await negClient.query(
+            `
               INSERT INTO public.project_files (
                 project_id, owner_id, file_kind, name, mime_type, size_bytes,
                 storage_bucket, storage_path, checksum_sha256, deletion_state, status
               ) VALUES (
-                $2, $1, 'storage_file', 'legacy-null.pdf', 'application/pdf', NULL,
+                $1, $2, 'storage_file', 'legacy-null.pdf', 'application/pdf', NULL,
                 $3, $4, $5, 'active', 'draft'
               );
             `,
             [
-              OWNER_A_ID,
               PROJECT_A_ID,
+              OWNER_A_ID,
               BUCKET,
               `${OWNER_A_ID}/${PROJECT_A_ID}/legacy-null.pdf`,
               SAMPLE_SHA256,
