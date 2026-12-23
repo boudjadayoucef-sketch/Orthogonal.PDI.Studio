@@ -578,6 +578,8 @@ describe("MIG-06 — 3. Serveur Express HTTP réel (100 % Supabase, Protection S
     const createdOrders: any[] = [];
     const savedFeedback: any[] = [];
     const uploadedStorage: any[] = [];
+    const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let directProjectFileInserts = 0;
 
     const mockSupabaseAdmin = {
       from: (table: string) => {
@@ -689,20 +691,130 @@ describe("MIG-06 — 3. Serveur Express HTTP réel (100 % Supabase, Protection S
                 }),
               }),
             }),
-            insert: (row: any) => ({
-              select: () => ({
-                single: async () => {
-                  const rec = { id: crypto.randomUUID(), ...row };
-                  uploadedStorage.push(rec);
-                  return { data: rec, error: null };
-                },
-              }),
-            }),
+            insert: () => {
+              directProjectFileInserts += 1;
+              return {
+                select: () => ({
+                  single: async () => ({
+                    data: null,
+                    error: {
+                      code: "42501",
+                      message:
+                        "Direct project_files.insert is forbidden by FIX-04; use RPC register_project_file_storage_upload.",
+                    },
+                  }),
+                }),
+              };
+            },
           };
         }
         return {
           insert: async () => ({ data: null, error: null }),
         };
+      },
+      rpc: async (name: string, args: Record<string, unknown> = {}) => {
+        rpcCalls.push({ name, args: { ...args } });
+        if (name !== "register_project_file_storage_upload") {
+          return {
+            data: null,
+            error: {
+              code: "42883",
+              message: `Unexpected RPC called in mockSupabaseAdmin: ${name}`,
+            },
+          };
+        }
+
+        const projectId = typeof args.p_project_id === "string" ? args.p_project_id.trim() : "";
+        const ownerId = typeof args.p_owner_id === "string" ? args.p_owner_id.trim() : "";
+        const fileName = typeof args.p_name === "string" ? args.p_name.trim() : "";
+        const mimeType = typeof args.p_mime_type === "string" ? args.p_mime_type.trim() : "";
+        const sizeBytes =
+          typeof args.p_size_bytes === "number" && Number.isInteger(args.p_size_bytes)
+            ? args.p_size_bytes
+            : Number.NaN;
+        const storageBucket =
+          typeof args.p_storage_bucket === "string" ? args.p_storage_bucket.trim() : "";
+        const storagePath =
+          typeof args.p_storage_path === "string" ? args.p_storage_path.trim() : "";
+        const checksumSha256 =
+          typeof args.p_checksum_sha256 === "string" ? args.p_checksum_sha256.trim() : "";
+        const status =
+          typeof args.p_status === "string" && args.p_status.trim()
+            ? args.p_status.trim()
+            : "draft";
+
+        const allowedStatuses = new Set(["draft", "approved", "as_built", "archived"]);
+        if (
+          !projectId ||
+          !ownerId ||
+          !fileName ||
+          fileName.length > 255 ||
+          !mimeType ||
+          mimeType.length > 128 ||
+          !Number.isFinite(sizeBytes) ||
+          sizeBytes <= 0 ||
+          !storageBucket ||
+          storageBucket.length > 128 ||
+          !storagePath ||
+          storagePath.length > 512 ||
+          !/^[0-9a-fA-F]{64}$/.test(checksumSha256) ||
+          !allowedStatuses.has(status)
+        ) {
+          return {
+            data: null,
+            error: {
+              code: "22023",
+              message: "Invalid arguments for register_project_file_storage_upload.",
+            },
+          };
+        }
+
+        const nowIso = new Date().toISOString();
+        const record = {
+          id: crypto.randomUUID(),
+          project_id: projectId,
+          owner_id: ownerId,
+          file_kind: "storage_file",
+          name: fileName,
+          mime_type: mimeType,
+          size_bytes: sizeBytes,
+          storage_bucket: storageBucket,
+          storage_path: storagePath,
+          checksum_sha256: checksumSha256,
+          deletion_state: "active",
+          deletion_requested_at: null,
+          deletion_completed_at: null,
+          deletion_attempts: 0,
+          deletion_last_error: null,
+          deletion_requested_by: null,
+          deletion_lease_token: null,
+          deletion_lease_expires_at: null,
+          status,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+
+        const existingOwnerBytes = uploadedStorage
+          .filter(
+            (row) =>
+              row.owner_id === ownerId &&
+              (row.file_kind === "storage_file" ||
+                (typeof row.storage_path === "string" && row.storage_path.trim().length > 0)) &&
+              (row.deletion_state === "active" || row.deletion_state === "deletion_pending")
+          )
+          .reduce((acc, row) => acc + Number(row.size_bytes ?? 0), 0);
+        const totalStorageBytes = existingOwnerBytes + sizeBytes;
+        const storageUsedKb = totalStorageBytes === 0 ? 0 : Math.ceil(totalStorageBytes / 1024);
+
+        const payload = {
+          ok: true,
+          record,
+          storage_used_kb: storageUsedKb,
+          total_storage_bytes: totalStorageBytes,
+        };
+
+        uploadedStorage.push(record);
+        return { data: payload, error: null };
       },
       storage: {
         from: () => ({
@@ -879,6 +991,14 @@ describe("MIG-06 — 3. Serveur Express HTTP réel (100 % Supabase, Protection S
         }),
       });
       expect(badUploadRes.status).toBe(400);
+      expect(rpcCalls).toHaveLength(0);
+
+      const validUploadPayload = '{"line":"12-P-101"}';
+      const validUploadBuffer = Buffer.from(validUploadPayload);
+      const validUploadChecksum = crypto
+        .createHash("sha256")
+        .update(validUploadBuffer)
+        .digest("hex");
 
       const goodUploadRes = await fetch(`${base}/api/files`, {
         method: "POST",
@@ -890,13 +1010,30 @@ describe("MIG-06 — 3. Serveur Express HTTP réel (100 % Supabase, Protection S
           projectId: CLIENT_B_UUID,
           fileName: "iso-line-01.json",
           mimeType: "application/json",
-          contentBase64: Buffer.from('{"line":"12-P-101"}').toString("base64"),
+          contentBase64: validUploadBuffer.toString("base64"),
         }),
       });
       expect(goodUploadRes.status).toBe(201);
       expect(uploadedStorage).toHaveLength(1);
       expect(uploadedStorage[0].storage_bucket).toBe(PDI_STORAGE_BUCKET);
       expect(uploadedStorage[0].storage_path.startsWith(`${CLIENT_A_UUID}/`)).toBe(true);
+      expect(directProjectFileInserts).toBe(0);
+      expect(rpcCalls).toHaveLength(1);
+      expect(rpcCalls[0].name).toBe("register_project_file_storage_upload");
+      expect(rpcCalls[0].args).toMatchObject({
+        p_project_id: CLIENT_B_UUID,
+        p_owner_id: CLIENT_A_UUID,
+        p_name: "iso-line-01.json",
+        p_mime_type: "application/json",
+        p_size_bytes: validUploadBuffer.byteLength,
+        p_storage_bucket: PDI_STORAGE_BUCKET,
+        p_checksum_sha256: validUploadChecksum,
+        p_status: "draft",
+      });
+      expect(String(rpcCalls[0].args.p_storage_path)).toBe(uploadedStorage[0].storage_path);
+      expect(uploadedStorage[0].file_kind).toBe("storage_file");
+      expect(uploadedStorage[0].deletion_state).toBe("active");
+      expect(uploadedStorage[0].checksum_sha256).toBe(validUploadChecksum);
     } finally {
       await started.close();
     }
