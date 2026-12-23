@@ -1009,7 +1009,7 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
     expect(errorHtml).toContain('data-testid="sa04-storage-retry"');
   });
 
-  it("9. marque explicitement `NOT_VERIFIABLE` pour le bucket physique, les RLS/privilèges live et la parité de quota (API + UI)", async () => {
+  it("9. marque explicitement `NOT_VERIFIABLE` pour le bucket physique et les RLS live, et évalue la parité quota FIX-03.4 (API + UI)", async () => {
     const res = await fetch(`${baseUrl}/api/admin/supabase/storage`, {
       headers: { Authorization: `Bearer ${superAdminJwt}` },
     });
@@ -1024,7 +1024,12 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
     const byId = new Map(body.diagnostics.map((d) => [d.id, d]));
     expect(byId.get("physical_bucket_objects_audit")?.verdict).toBe("NOT_VERIFIABLE");
     expect(byId.get("storage_rls_and_privileges_live")?.verdict).toBe("NOT_VERIFIABLE");
-    expect(byId.get("profiles_storage_quota_sync")?.verdict).toBe("NOT_VERIFIABLE");
+    // FIX-03.4 : SUPER_ADMIN_UUID déclare 200 KB alors que son unique fichier est `deleted` (0 KB attendu) -> FAIL confirmé,
+    // tout en conservant `physicalParityVerdict === "NOT_VERIFIABLE"` car le bucket physique n'est pas listable dans ce harnais.
+    expect(byId.get("profiles_storage_quota_sync")?.verdict).toBe("FAIL");
+    expect(body.quotaParityAudit?.metadataVsProfileVerdict).toBe("FAIL");
+    expect(body.quotaParityAudit?.physicalParityVerdict).toBe("NOT_VERIFIABLE");
+    expect(body.quotaParityAudit?.inconsistentProfilesCount).toBe(1);
 
     const html = renderToStaticMarkup(
       React.createElement(Sa04StorageSection, {
@@ -1040,6 +1045,9 @@ describe("SA-04 LOT 05 FIX-01 — Storage Admin strictement READ-ONLY (12 scéna
     );
     expect(html).toContain(
       'data-testid="sa04-storage-diagnostic-storage_rls_and_privileges_live" data-diagnostic-verdict="NOT_VERIFIABLE"'
+    );
+    expect(html).toContain(
+      'data-testid="sa04-storage-diagnostic-profiles_storage_quota_sync" data-diagnostic-verdict="FAIL"'
     );
   });
 

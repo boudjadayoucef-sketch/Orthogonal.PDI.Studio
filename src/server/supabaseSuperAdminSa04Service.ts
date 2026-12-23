@@ -58,6 +58,12 @@ import {
   type Sa04StorageSortBy,
   type Sa04StorageSortDir,
 } from "../pdi/superadmin/sa04StorageFoundation.js";
+import {
+  evaluateStorageQuotaParityReadOnly,
+  parseStrictNonNegativeStorageUsedKb,
+  type Sa04StorageAccountingRowInput,
+  type Sa04StorageProfilesReadSnapshot,
+} from "../pdi/superadmin/sa04StorageAccounting.js";
 import { sanitizeSupabaseAdminError } from "./supabaseAdmin.js";
 import {
   recordSupabaseAdminAuditEvent,
@@ -976,6 +982,7 @@ interface ExhaustiveProjectFilesAggregation {
   readonly activeStorageFilesCount: number;
   readonly activeStorageWithChecksumCount: number;
   readonly storageMetadataRows: readonly Sa04StorageMetadataComparisonRow[];
+  readonly accountingRows: readonly Sa04StorageAccountingRowInput[];
 }
 
 function resolveBoundedSummaryConfig(options: Sa04ServiceOptions): {
@@ -1701,6 +1708,7 @@ async function aggregateProjectFilesExhaustivelyReadOnly(
   let expectedTotalCount: number | null = null;
   const seenRowIds = new Set<string>();
   const storageMetadataRows: Sa04StorageMetadataComparisonRow[] = [];
+  const accountingRows: Sa04StorageAccountingRowInput[] = [];
 
   while (pagesFetched < bounds.maxPages) {
     pagesFetched += 1;
@@ -1881,6 +1889,16 @@ async function aggregateProjectFilesExhaustivelyReadOnly(
         });
       }
 
+      accountingRows.push({
+        id: typeof row.id === "string" ? row.id : "",
+        ownerId: typeof row.owner_id === "string" ? row.owner_id : null,
+        fileKind: typeof row.file_kind === "string" ? row.file_kind : null,
+        storagePath: typeof row.storage_path === "string" ? row.storage_path : null,
+        sizeBytes: row.size_bytes,
+        deletionState:
+          typeof row.deletion_state === "string" ? row.deletion_state : null,
+      });
+
       rowsProcessed += 1;
     }
 
@@ -1925,15 +1943,34 @@ async function aggregateProjectFilesExhaustivelyReadOnly(
     activeStorageFilesCount,
     activeStorageWithChecksumCount,
     storageMetadataRows,
+    accountingRows,
   };
 }
 
-async function resolveProfilesReportedStorageUsedKb(
+/**
+ * Lecture strictement READ-ONLY, exhaustive, déterministe et bornée de
+ * `public.profiles (id, storage_used_kb)` pour le diagnostic de parité FIX-03.4.
+ *
+ * Fail-closed : toute erreur, page tronquée, dérive de `count`, doublon d'ID ou
+ * dépassement de borne retourne `complete: false` avec une raison explicite,
+ * empêchant toute production d'un faux verdict `PASS`.
+ */
+export async function readProfilesStorageUsedKbExhaustivelyReadOnly(
   adminClient: SupabaseClient,
   bounds: { readonly pageSize: number; readonly maxPages: number; readonly maxRows: number }
-): Promise<number | null> {
+): Promise<Sa04StorageProfilesReadSnapshot> {
+  const fail = (
+    failureReason: string,
+    pagesFetched: number
+  ): Sa04StorageProfilesReadSnapshot => ({
+    complete: false,
+    failureReason,
+    pagesFetched,
+    profiles: [],
+  });
+
   try {
-    let totalKb = 0;
+    const profiles: Array<{ readonly id: string; readonly rawStorageUsedKb: unknown }> = [];
     let offset = 0;
     let pagesFetched = 0;
     let rowsProcessed = 0;
@@ -1955,59 +1992,91 @@ async function resolveProfilesReportedStorageUsedKb(
               from: number,
               to: number
             ) => Promise<{
-              data: Array<{ id?: string; storage_used_kb?: number | string | null }> | null;
+              data: Array<{ id?: unknown; storage_used_kb?: unknown }> | null;
               error: unknown;
               count?: number | null;
             }>;
           };
         };
       };
-      if (!table || typeof table.select !== "function") return null;
+      if (!table || typeof table.select !== "function") {
+        return fail("profiles_table_unavailable", pagesFetched);
+      }
       const selectCall = table.select("id, storage_used_kb", { count: "exact" });
-      if (!selectCall || typeof selectCall.order !== "function") return null;
+      if (!selectCall || typeof selectCall.order !== "function") {
+        return fail("profiles_table_unavailable", pagesFetched);
+      }
       const orderCall = selectCall.order("id", { ascending: true });
-      if (!orderCall || typeof orderCall.range !== "function") return null;
+      if (!orderCall || typeof orderCall.range !== "function") {
+        return fail("profiles_table_unavailable", pagesFetched);
+      }
 
       const res = await orderCall.range(offset, offset + bounds.pageSize - 1);
-      if (!res || res.error || !Array.isArray(res.data)) return null;
+      if (!res || res.error) {
+        return fail("profiles_read_error", pagesFetched);
+      }
+      if (!Array.isArray(res.data)) {
+        return fail("profiles_invalid_payload", pagesFetched);
+      }
       if (
         typeof res.count !== "number" ||
         !Number.isInteger(res.count) ||
         res.count < 0
       ) {
-        return null;
+        return fail("profiles_missing_exact_count", pagesFetched);
       }
 
       if (expectedTotalCount === null) {
         expectedTotalCount = res.count;
-        if (expectedTotalCount > bounds.maxRows) return null;
+        if (expectedTotalCount > bounds.maxRows) {
+          return fail("profiles_exceeds_max_rows", pagesFetched);
+        }
       } else if (res.count !== expectedTotalCount) {
-        return null;
+        return fail("profiles_count_drift_detected", pagesFetched);
       }
 
       if (expectedTotalCount === 0) {
-        return res.data.length === 0 ? 0 : null;
+        return res.data.length === 0
+          ? { complete: true, failureReason: null, pagesFetched, profiles: [] }
+          : fail("profiles_inconsistent_zero_count", pagesFetched);
       }
-      if (res.data.length === 0) return null;
+      if (res.data.length === 0) {
+        return fail("profiles_empty_page_before_total", pagesFetched);
+      }
 
       for (const row of res.data) {
-        if (typeof row?.id === "string" && row.id.trim().length > 0) {
-          if (seenIds.has(row.id.trim())) return null;
-          seenIds.add(row.id.trim());
+        if (typeof row?.id !== "string" || row.id.trim().length === 0) {
+          return fail("profiles_missing_id", pagesFetched);
         }
-        const kb = parseFiniteNonNegativeNumber(row?.storage_used_kb);
-        if (kb !== null) totalKb += kb;
+        const cleanId = row.id.trim();
+        if (seenIds.has(cleanId)) {
+          return fail("profiles_duplicate_id_detected", pagesFetched);
+        }
+        seenIds.add(cleanId);
+        profiles.push({
+          id: cleanId,
+          rawStorageUsedKb: row.storage_used_kb,
+        });
         rowsProcessed += 1;
       }
 
       offset += res.data.length;
-      if (rowsProcessed > expectedTotalCount) return null;
-      if (rowsProcessed === expectedTotalCount) return totalKb;
+      if (rowsProcessed > expectedTotalCount) {
+        return fail("profiles_row_count_overflow", pagesFetched);
+      }
+      if (rowsProcessed === expectedTotalCount) {
+        return {
+          complete: true,
+          failureReason: null,
+          pagesFetched,
+          profiles,
+        };
+      }
     }
 
-    return null;
+    return fail("profiles_max_pages_exceeded", pagesFetched);
   } catch {
-    return null;
+    return fail("profiles_read_exception", 0);
   }
 }
 
@@ -2131,18 +2200,32 @@ export function createSupabaseSuperAdminSa04Service(
       const [
         projectNameMap,
         profileDetailsMap,
-        profilesReportedStorageUsedKb,
+        profilesSnapshot,
         physicalBucketAudit,
       ] = await Promise.all([
         resolveProjectNamesByIds(adminClient, projectIds),
         resolveProfileDetailsByIds(adminClient, ownerIds),
-        resolveProfilesReportedStorageUsedKb(adminClient, summaryBounds),
+        readProfilesStorageUsedKbExhaustivelyReadOnly(adminClient, summaryBounds),
         inspectPhysicalStorageOrphansReadOnly(
           adminClient,
           aggregated.storageMetadataRows,
           options.storagePhysicalAuditBounds
         ),
       ]);
+
+      const profilesReportedStorageUsedKb: number | null = profilesSnapshot.complete
+        ? profilesSnapshot.profiles.reduce((sum, profile) => {
+            const kb = parseStrictNonNegativeStorageUsedKb(profile.rawStorageUsedKb);
+            return kb !== null ? sum + kb : sum;
+          }, 0)
+        : null;
+
+      const quotaParityAudit = evaluateStorageQuotaParityReadOnly({
+        metadataRows: aggregated.accountingRows,
+        profilesSnapshot,
+        physicalBucketAudit,
+        toleranceKb: 0,
+      });
 
       const runtime = resolveStorageRuntimeSummary(options.storageRuntime);
 
@@ -2252,14 +2335,12 @@ export function createSupabaseSuperAdminSa04Service(
         },
         {
           id: "profiles_storage_quota_sync",
-          labelEn: "Quota parity (profiles.storage_used_kb vs physical bucket)",
-          labelFr: "Parité de quota (profiles.storage_used_kb vs bucket physique)",
-          verdict: "NOT_VERIFIABLE",
-          source: "public.profiles.storage_used_kb vs public.project_files.size_bytes",
-          detail:
-            profilesReportedStorageUsedKb !== null
-              ? `Profiles report ${profilesReportedStorageUsedKb} KB total; active metadata records total ${aggregated.recordedActiveBytes} bytes. Quota reconciliation is out of scope (FIX-03) and remains NOT_VERIFIABLE.`
-              : "Unable to read public.profiles.storage_used_kb or compare against physical bucket objects.",
+          labelEn: "Quota parity (profiles.storage_used_kb vs metadata & physical bucket)",
+          labelFr: "Parité de quota (profiles.storage_used_kb vs métadonnées et bucket physique)",
+          verdict: quotaParityAudit.verdict,
+          source:
+            "public.profiles.storage_used_kb vs public.project_files.size_bytes (+ FIX-02 physical bucket)",
+          detail: quotaParityAudit.detail,
         },
       ];
 
@@ -2379,6 +2460,7 @@ export function createSupabaseSuperAdminSa04Service(
         runtime,
         summary,
         physicalBucketAudit,
+        quotaParityAudit,
         diagnostics,
         items,
         pagination,

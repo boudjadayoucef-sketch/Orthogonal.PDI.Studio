@@ -1342,7 +1342,10 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
             resourceType: "project_files",
             resourceId: PDI_STORAGE_BUCKET,
             severity:
-              payload.physicalBucketAudit?.verdict === "FAIL" ? "warning" : "info",
+              payload.physicalBucketAudit?.verdict === "FAIL" ||
+              payload.quotaParityAudit?.verdict === "FAIL"
+                ? "warning"
+                : "info",
             outcome: "success",
             capability: "admin.storage.read",
             context: {
@@ -1359,6 +1362,11 @@ export function createPdiExpressApp(options: CreatePdiExpressAppOptions = {}): e
               missingPhysicalObjectsCount:
                 payload.physicalBucketAudit?.missingPhysicalObjectsCount ?? null,
               truncated: payload.physicalBucketAudit?.truncated ?? false,
+              quotaParityVerdict: payload.quotaParityAudit?.verdict ?? null,
+              metadataVsProfileVerdict:
+                payload.quotaParityAudit?.metadataVsProfileVerdict ?? null,
+              inconsistentProfilesCount:
+                payload.quotaParityAudit?.inconsistentProfilesCount ?? null,
             },
           });
         } catch (auditErr) {

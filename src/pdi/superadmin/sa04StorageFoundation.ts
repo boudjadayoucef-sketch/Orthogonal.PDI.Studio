@@ -9,6 +9,18 @@
  * ============================================================================
  */
 
+import type {
+  Sa04StorageQuotaParityAnomalyKind,
+  Sa04StorageQuotaParityAnomalySample,
+  Sa04StorageQuotaParityReport,
+} from "./sa04StorageAccounting.js";
+
+export type {
+  Sa04StorageQuotaParityAnomalyKind,
+  Sa04StorageQuotaParityAnomalySample,
+  Sa04StorageQuotaParityReport,
+};
+
 export const SA04_STORAGE_DELETION_STATES = [
   "active",
   "deletion_pending",
@@ -210,6 +222,7 @@ export interface Sa04StorageReadOnlyPayload {
   readonly runtime: Sa04StorageRuntimeSummary;
   readonly summary: Sa04StorageConsumptionSummary;
   readonly physicalBucketAudit?: Sa04StoragePhysicalBucketAuditReport;
+  readonly quotaParityAudit?: Sa04StorageQuotaParityReport;
   readonly diagnostics: readonly Sa04StorageDiagnosticCheck[];
   readonly items: readonly Sa04StorageFileRecordItem[];
   readonly pagination: Sa04StoragePagination;
@@ -330,6 +343,36 @@ export function validateSa04StorageReadOnlyPayload(
       typeof audit.unverifiableCasesCount !== "number" ||
       typeof audit.truncated !== "boolean" ||
       (audit.truncated === true && audit.verdict === "PASS")
+    ) {
+      return null;
+    }
+  }
+  if (obj.quotaParityAudit !== undefined) {
+    const parity = obj.quotaParityAudit as Record<string, unknown> | null;
+    if (
+      !parity ||
+      typeof parity !== "object" ||
+      Array.isArray(parity) ||
+      !isValidSa04StorageDiagnosticVerdict(parity.verdict) ||
+      !isValidSa04StorageDiagnosticVerdict(parity.metadataVsProfileVerdict) ||
+      !isValidSa04StorageDiagnosticVerdict(parity.physicalParityVerdict) ||
+      parity.bytesPerKb !== 1024 ||
+      typeof parity.profilesSourceComplete !== "boolean" ||
+      typeof parity.profilesComparedCount !== "number" ||
+      typeof parity.inconsistentProfilesCount !== "number" ||
+      typeof parity.missingProfilesForOwnersCount !== "number" ||
+      typeof parity.totalMetadataActiveBytes !== "number" ||
+      typeof parity.totalMetadataPendingBytes !== "number" ||
+      typeof parity.totalMetadataAccountedBytes !== "number" ||
+      typeof parity.totalMetadataExpectedKb !== "number" ||
+      !Array.isArray(parity.anomaliesSample) ||
+      (parity.profilesSourceComplete === false &&
+        parity.metadataVsProfileVerdict === "PASS") ||
+      (parity.metadataVsProfileVerdict !== "PASS" && parity.verdict === "PASS") ||
+      (parity.physicalParityVerdict !== "PASS" && parity.verdict === "PASS") ||
+      ((parity.metadataVsProfileVerdict === "FAIL" ||
+        parity.physicalParityVerdict === "FAIL") &&
+        parity.verdict !== "FAIL")
     ) {
       return null;
     }
