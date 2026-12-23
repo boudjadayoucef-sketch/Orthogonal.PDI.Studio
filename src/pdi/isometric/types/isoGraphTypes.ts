@@ -8,8 +8,9 @@
 import { TriangleType, ArcCreationMode } from "./../engine/CadAutocadEngine";
 import type { IsoPipingSupport } from "../supports/pdiMssSupportEngine";
 import type { PdiSpoolEntry, PdiWeldEntry } from "../../welding/isoWeldSpoolEngine";
+import type { PdiProjectSetup } from "../engine/pdiTagging";
 
-export type { IsoPipingSupport };
+export type { IsoPipingSupport, PdiProjectSetup };
 
 export type IsoNodeType =
   | "normal" | "entree_poste" | "sortie_poste"
@@ -293,6 +294,27 @@ export interface IsoDimension {
   locked?: boolean;
 }
 
+export interface IsoEnvelope3D {
+  active: boolean;
+  length: number;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  z: number;
+  wireframe?: boolean;
+  opacity?: number;
+  preset?: string;
+}
+
+export interface IsoWorkspaceVisualStyle {
+  pipeStrokeScale: number;
+  cad2dStrokeScale: number;
+  defaultPipeColor: string;
+  defaultCadColor: string;
+  colorByService: boolean;
+}
+
 export interface IsoProjectFileV474 {
   schemaVersion: "4.7.4";
   exportedAt: string;
@@ -307,6 +329,8 @@ export interface IsoProjectFileV474 {
     createdAt: string;
     updatedAt: string;
     unitSystem?: "metric" | "imperial";
+    projectSetup?: PdiProjectSetup;
+    [key: string]: unknown;
   };
   model: {
     lines: PipingLine[];
@@ -316,10 +340,13 @@ export interface IsoProjectFileV474 {
     supports?: IsoPipingSupport[];
     spools?: PdiSpoolEntry[];
     welds?: PdiWeldEntry[];
+    weldOverrides?: Record<string, Partial<PdiWeldEntry>>;
     cad2d?: {
       layers: Cad2dLayer[];
       entities: Cad2dEntity[];
     };
+    envelope?: IsoEnvelope3D;
+    [key: string]: unknown;
   };
   workspace: {
     showGrid: boolean;
@@ -328,7 +355,17 @@ export interface IsoProjectFileV474 {
     showLabels: boolean;
     showWelds: boolean;
     isoSnapStep: number;
-    viewport: { zoom: number; panX: number; panY: number };
+    viewport: {
+      zoom: number;
+      panX: number;
+      panY: number;
+      viewMode?: string;
+      yaw?: number;
+      pitch?: number;
+    };
+    workspaceVisualStyle?: IsoWorkspaceVisualStyle;
+    tagDisplay?: boolean;
+    [key: string]: unknown;
   };
 }
 

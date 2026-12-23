@@ -188,6 +188,8 @@ import {
   type GraphIssue,
   type IsoDimensionAnchor,
   type IsoDimension,
+  type IsoEnvelope3D,
+  type IsoWorkspaceVisualStyle,
   type IsoProjectFileV474,
   type IsoEquipmentType,
   type IsoPortRole,
@@ -247,6 +249,8 @@ export type {
   GraphIssue,
   IsoDimensionAnchor,
   IsoDimension,
+  IsoEnvelope3D,
+  IsoWorkspaceVisualStyle,
   IsoProjectFileV474,
   IsoEquipmentType,
   IsoPortRole,
@@ -372,48 +376,683 @@ function lineSegmentIntersectsBox(
 
 
 
-// V4.7.4_PERSISTENCE_ENGINE — format stable et migrations héritées.
+// V4.7.4_PERSISTENCE_ENGINE — format stable et migrations héritées (LOT P0-1 R1).
 // Anciennes clés globales : conservées mais jamais chargées automatiquement.
 const UNSCOPED_AUTOSAVE_CURRENT_KEY = "isometrie.autosave.v474.current";
 const UNSCOPED_AUTOSAVE_PREVIOUS_KEY = "isometrie.autosave.v474.previous";
 const UNSCOPED_AUTOSAVE_V47_KEY = "isometrie.autosave.v47";
 const UNSCOPED_AUTOSAVE_CORRUPT_KEY = "isometrie.autosave.v474.corrupt";
 
-export function migrateProjectFileV474(value:unknown, fallbackOwnerUid = ""):IsoProjectFileV474 {
-  if(!value||typeof value!=="object")throw new Error("Fichier projet vide ou invalide");
-  const raw=value as any,sourceModel=raw.model||raw;
-  if(!Array.isArray(sourceModel.nodes)||!Array.isArray(sourceModel.segments))throw new Error("Le projet ne contient pas de graphe valide");
-  let sourceNodes:IsoNode[]=sourceModel.nodes.map((node:IsoNode)=>{
-    const ports=node.ports?.length?node.ports:(node.equipmentType?defaultEquipmentPorts(node.equipmentType):defaultFreeNodePorts());
-    return {...node,ports:ports.map(port=>node.equipmentType?{...port,connectionType:port.connectionType||equipmentPortConnectionType(node.equipmentType!,port.index)}:{...port})};
+export const DEFAULT_CAD2D_LAYERS: Cad2dLayer[] = [
+  { id: "axes_tuyauterie", name: "Axes tuyauterie", color: "#9CA3AF", visible: true, locked: false },
+  { id: "annotations", name: "Annotations", color: "#9CA3AF", visible: true, locked: false },
+  { id: "import_cad", name: "Import CAD / fond plan", color: "#888888", visible: true, locked: false },
+];
+
+export const DEFAULT_ENVELOPE_3D: IsoEnvelope3D = {
+  active: true,
+  length: 6.0,
+  width: 4.0,
+  height: 3.0,
+  x: -1.0,
+  y: -1.0,
+  z: 0.0,
+  wireframe: false,
+  opacity: 0.12,
+  preset: "skid_filtration",
+};
+
+export const DEFAULT_WORKSPACE_VISUAL_STYLE: IsoWorkspaceVisualStyle = {
+  pipeStrokeScale: 1,
+  cad2dStrokeScale: 1,
+  defaultPipeColor: "#0EA5E9",
+  defaultCadColor: "#E5E7EB",
+  colorByService: false,
+};
+
+export function cloneProjectSetup(setup?: Partial<PdiProjectSetup> | null): PdiProjectSetup {
+  const base = PDI_DEFAULT_PROJECT_SETUP;
+  const merged = setup && typeof setup === "object" ? { ...base, ...setup } : { ...base };
+  return {
+    ...merged,
+    formats: Array.isArray(merged.formats) ? merged.formats.map((f) => ({ ...f })) : base.formats.map((f) => ({ ...f })),
+    services: Array.isArray(merged.services) ? merged.services.map((s) => ({ ...s })) : base.services.map((s) => ({ ...s })),
+    specs: Array.isArray(merged.specs) ? merged.specs.map((sp) => ({ ...sp })) : base.specs.map((sp) => ({ ...sp })),
+  };
+}
+
+export function hasCustomProjectSetup(setup?: Partial<PdiProjectSetup> | null): boolean {
+  if (!setup || typeof setup !== "object") return false;
+  try {
+    return JSON.stringify(cloneProjectSetup(setup)) !== JSON.stringify(cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP));
+  } catch {
+    return false;
+  }
+}
+
+export function buildScopedProjectSetupKey(
+  userUid: string | null | undefined,
+  projectId?: string,
+  env?: Record<string, unknown>,
+): string {
+  const normalizedUid = typeof userUid === "string" ? userUid.trim() : "";
+  if (!normalizedUid) return "";
+  const normalizedProject = projectId && projectId.trim() ? projectId.trim() : "default";
+  return resolveScopedStorageKey(
+    `pdi.projectSetup.v2.user.${normalizedUid}.project.${normalizedProject}`,
+    env,
+  );
+}
+
+export function readScopedProjectSetup(
+  userUid: string | null | undefined,
+  projectId?: string,
+  storage?: Storage | null,
+  env?: Record<string, unknown>,
+): PdiProjectSetup {
+  const targetStorage = storage !== undefined ? storage : (typeof window !== "undefined" ? window.localStorage : null);
+  const scopedKey = buildScopedProjectSetupKey(userUid, projectId, env);
+  if (!targetStorage || !scopedKey) return cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP);
+  try {
+    const raw = targetStorage.getItem(scopedKey);
+    if (!raw) return cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP);
+    const parsed = JSON.parse(raw);
+    return cloneProjectSetup(parsed);
+  } catch {
+    return cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP);
+  }
+}
+
+export function writeScopedProjectSetup(
+  userUid: string | null | undefined,
+  projectId: string | undefined,
+  setup: PdiProjectSetup,
+  storage?: Storage | null,
+  env?: Record<string, unknown>,
+): { ok: boolean; key: string; error?: string; isQuotaError?: boolean } {
+  const targetStorage = storage !== undefined ? storage : (typeof window !== "undefined" ? window.localStorage : null);
+  const scopedKey = buildScopedProjectSetupKey(userUid, projectId, env);
+  if (!targetStorage || !scopedKey) {
+    return { ok: false, key: scopedKey, error: "Stockage indisponible ou identité manquante" };
+  }
+  try {
+    const serialized = JSON.stringify(cloneProjectSetup(setup));
+    targetStorage.setItem(scopedKey, serialized);
+    if (targetStorage.getItem(scopedKey) !== serialized) {
+      return { ok: false, key: scopedKey, error: "Échec de vérification d'écriture projectSetup" };
+    }
+    return { ok: true, key: scopedKey };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isQuotaError = /quota|exceeded|storage/i.test(msg);
+    return { ok: false, key: scopedKey, error: msg, isQuotaError };
+  }
+}
+
+export function isLegacyRectangleEntity(entity: Record<string, any>): boolean {
+  if (!entity || typeof entity !== "object") return false;
+  if (entity.type === "rectangle") return true;
+  if (entity.type !== "polygon") return false;
+  const source = typeof entity.metadata?.source === "string" ? entity.metadata.source : "";
+  const subType =
+    typeof entity.subType === "string"
+      ? entity.subType
+      : typeof entity.metadata?.subType === "string"
+        ? entity.metadata.subType
+        : "";
+  return (
+    source === "rectangle" ||
+    source === "autocad_rect" ||
+    subType === "rectangle_trig" ||
+    subType === "carre_trig"
+  );
+}
+
+export function normalizeCad2dEntityForPersistence(rawEntity: Cad2dEntity): Cad2dEntity {
+  const ent = rawEntity as Record<string, any>;
+  const normalizedType: Cad2dEntityType = isLegacyRectangleEntity(ent)
+    ? "rectangle"
+    : (ent.type || "polyline");
+  return {
+    ...ent,
+    id: typeof ent.id === "string" && ent.id.trim() ? ent.id : uid(normalizedType),
+    type: normalizedType,
+    layerId: typeof ent.layerId === "string" && ent.layerId.trim() ? ent.layerId : "axes_tuyauterie",
+    color: typeof ent.color === "string" && ent.color.trim() ? ent.color : "#9CA3AF",
+    visible: ent.visible !== false,
+    locked: ent.locked === true,
+    ...(normalizedType === "rectangle" && ent.closed === undefined ? { closed: true } : {}),
+    ...(Array.isArray(ent.points)
+      ? { points: ent.points.map((p: any) => ({ x: Number(p?.x) || 0, y: Number(p?.y) || 0 })) }
+      : {}),
+    ...(ent.center && typeof ent.center === "object"
+      ? { center: { x: Number(ent.center.x) || 0, y: Number(ent.center.y) || 0 } }
+      : {}),
+    ...(ent.metadata && typeof ent.metadata === "object"
+      ? { metadata: { ...ent.metadata } }
+      : {}),
+  } as Cad2dEntity;
+}
+
+function isValidDimensionAnchor(anchor: unknown): boolean {
+  if (!anchor || typeof anchor !== "object") return false;
+  const a = anchor as Record<string, unknown>;
+  return Boolean(
+    (typeof a.nodeId === "string" && a.nodeId.trim()) ||
+    (typeof a.entityId === "string" && a.entityId.trim()) ||
+    (typeof a.portId === "string" && a.portId.trim())
+  );
+}
+
+function cloneEnvelope3D(raw: unknown): IsoEnvelope3D | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const e = raw as Record<string, unknown>;
+  const finiteOr = (val: unknown, fallback: number) =>
+    typeof val === "number" && Number.isFinite(val) ? val : (Number.isFinite(Number(val)) && val !== "" && val !== null && val !== undefined ? Number(val) : fallback);
+  return {
+    active: typeof e.active === "boolean" ? e.active : DEFAULT_ENVELOPE_3D.active,
+    length: finiteOr(e.length, DEFAULT_ENVELOPE_3D.length),
+    width: finiteOr(e.width, DEFAULT_ENVELOPE_3D.width),
+    height: finiteOr(e.height, DEFAULT_ENVELOPE_3D.height),
+    x: finiteOr(e.x, DEFAULT_ENVELOPE_3D.x),
+    y: finiteOr(e.y, DEFAULT_ENVELOPE_3D.y),
+    z: finiteOr(e.z, DEFAULT_ENVELOPE_3D.z),
+    wireframe: typeof e.wireframe === "boolean" ? e.wireframe : DEFAULT_ENVELOPE_3D.wireframe,
+    opacity: finiteOr(e.opacity, DEFAULT_ENVELOPE_3D.opacity ?? 0.12),
+    preset: typeof e.preset === "string" && e.preset.trim() ? e.preset : DEFAULT_ENVELOPE_3D.preset,
+  };
+}
+
+function cloneWorkspaceVisualStyle(raw: unknown): IsoWorkspaceVisualStyle | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const s = raw as Record<string, unknown>;
+  return {
+    pipeStrokeScale: Number.isFinite(Number(s.pipeStrokeScale)) ? Math.min(3, Math.max(0.35, Number(s.pipeStrokeScale))) : 1,
+    cad2dStrokeScale: Number.isFinite(Number(s.cad2dStrokeScale)) ? Math.min(3, Math.max(0.35, Number(s.cad2dStrokeScale))) : 1,
+    defaultPipeColor: typeof s.defaultPipeColor === "string" ? s.defaultPipeColor : "#0EA5E9",
+    defaultCadColor: typeof s.defaultCadColor === "string" ? s.defaultCadColor : "#E5E7EB",
+    colorByService: Boolean(s.colorByService),
+  };
+}
+
+export function migrateProjectFileV474(value: unknown, fallbackOwnerUid = ""): IsoProjectFileV474 {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Fichier projet vide ou invalide");
+  }
+  const raw = value as Record<string, any>;
+  const sourceModel = raw.model && typeof raw.model === "object" ? raw.model : raw;
+  if (!Array.isArray(sourceModel.nodes) || !Array.isArray(sourceModel.segments)) {
+    throw new Error("Le projet ne contient pas de graphe valide");
+  }
+  const sourceNodes: IsoNode[] = sourceModel.nodes.map((node: IsoNode) => {
+    const ports = node.ports?.length
+      ? node.ports
+      : node.equipmentType
+        ? defaultEquipmentPorts(node.equipmentType)
+        : defaultFreeNodePorts();
+    return {
+      ...node,
+      ports: ports.map((port) =>
+        node.equipmentType
+          ? { ...port, connectionType: port.connectionType || equipmentPortConnectionType(node.equipmentType!, port.index) }
+          : { ...port }
+      ),
+    };
   });
-  let sourceSegments:IsoSegment[]=sourceModel.segments.map((segment:IsoSegment)=>({...segment,fittings:Array.isArray(segment.fittings)?segment.fittings:[]}));
+  const sourceSegments: IsoSegment[] = sourceModel.segments.map((segment: IsoSegment) => ({
+    ...segment,
+    fittings: Array.isArray(segment.fittings) ? segment.fittings.map((f) => ({ ...f })) : [],
+  }));
   const sourceDimensions: IsoDimension[] = Array.isArray(sourceModel.dimensions)
     ? sourceModel.dimensions
-        .filter((dimension: any) => dimension?.a?.nodeId && dimension?.b?.nodeId)
+        .filter((dimension: any) => isValidDimensionAnchor(dimension?.a) && isValidDimensionAnchor(dimension?.b))
         .map((dimension: any) => ({
+          ...dimension,
           id: dimension.id || uid("dim"),
           type: dimension.type || "distance",
-          a: dimension.a,
-          b: dimension.b,
+          a: { ...dimension.a },
+          b: { ...dimension.b },
           label: dimension.label,
-          offset: dimension.offset || { x: 0, y: -24 },
+          offset: dimension.offset ? { ...dimension.offset } : { x: 0, y: -24 },
           unit: dimension.unit || "m",
-          locked: !dimension.locked,
+          // FIX P0-1.1 : préservation exacte de dimension.locked (zéro inversion true/false).
+          locked: typeof dimension.locked === "boolean" ? dimension.locked : false,
         }))
     : [];
-  const legacy=migrateLegacyFittings(sourceNodes,sourceSegments);
-  const normalized=normalizedGraphPorts(legacy.nodes,legacy.segments);
-  const fallbackLine:PipingLine={id:DEFAULT_LINE_ID,lineNumber:"",service:"",dn:100,nps:'4"',material:"",pressureClass:PDI_CLASSE_PAR_DEFAUT_017K3,schedule:"40",designPressure:40,color:"#9CA3AF"};
-  let sourceLines:Array<PipingLine>=Array.isArray(sourceModel.lines)&&sourceModel.lines.length?sourceModel.lines:[fallbackLine];
-  if(normalized.segments.some(segment=>(segment.lineId||DEFAULT_LINE_ID)===DEFAULT_LINE_ID)&&!sourceLines.some(line=>line.id===DEFAULT_LINE_ID))sourceLines=[...sourceLines,fallbackLine];
-  const sourceWorkspace=raw.workspace||raw.settings||{};
-  const now=new Date().toISOString();
+
+  const legacy = migrateLegacyFittings(sourceNodes, sourceSegments);
+  const normalized = normalizedGraphPorts(legacy.nodes, legacy.segments);
+  const fallbackLine: PipingLine = {
+    id: DEFAULT_LINE_ID,
+    lineNumber: "",
+    service: "",
+    dn: 100,
+    nps: '4"',
+    material: "",
+    pressureClass: PDI_CLASSE_PAR_DEFAUT_017K3,
+    schedule: "40",
+    designPressure: 40,
+    color: "#9CA3AF",
+  };
+  let sourceLines: Array<PipingLine> =
+    Array.isArray(sourceModel.lines) && sourceModel.lines.length ? sourceModel.lines : [fallbackLine];
+  if (
+    normalized.segments.some((segment) => (segment.lineId || DEFAULT_LINE_ID) === DEFAULT_LINE_ID) &&
+    !sourceLines.some((line) => line.id === DEFAULT_LINE_ID)
+  ) {
+    sourceLines = [...sourceLines, fallbackLine];
+  }
+
+  // Préservation non destructive de cad2d (format canonique model.cad2d ET formats historiques cad2dEntities/cad2dLayers)
+  const rawCad2dLayers = Array.isArray(sourceModel.cad2d?.layers)
+    ? sourceModel.cad2d.layers
+    : Array.isArray(sourceModel.cad2dLayers)
+      ? sourceModel.cad2dLayers
+      : null;
+  const rawCad2dEntities = Array.isArray(sourceModel.cad2d?.entities)
+    ? sourceModel.cad2d.entities
+    : Array.isArray(sourceModel.cad2dEntities)
+      ? sourceModel.cad2dEntities
+      : null;
+
+  const migratedCad2d =
+    rawCad2dLayers !== null || rawCad2dEntities !== null
+      ? {
+          layers: (rawCad2dLayers && rawCad2dLayers.length ? rawCad2dLayers : DEFAULT_CAD2D_LAYERS).map((l: Cad2dLayer) => ({ ...l })),
+          entities: (rawCad2dEntities || []).map((ent: Cad2dEntity) => normalizeCad2dEntityForPersistence(ent)),
+        }
+      : undefined;
+
+  const migratedSupports: IsoPipingSupport[] | undefined = Array.isArray(sourceModel.supports)
+    ? sourceModel.supports.map((sup: IsoPipingSupport) => ({
+        ...sup,
+        worldPos: sup.worldPos ? { ...sup.worldPos } : sup.worldPos,
+        civilSpec: sup.civilSpec ? { ...sup.civilSpec } : sup.civilSpec,
+        customLoads: sup.customLoads ? { ...sup.customLoads } : undefined,
+      }))
+    : undefined;
+
+  const migratedSpools = Array.isArray(sourceModel.spools)
+    ? sourceModel.spools.map((sp: any) => ({ ...sp }))
+    : undefined;
+
+  const migratedWelds = Array.isArray(sourceModel.welds)
+    ? sourceModel.welds.map((w: any) => ({ ...w }))
+    : undefined;
+
+  const migratedWeldOverrides: Record<string, Partial<PdiWeldEntry>> | undefined =
+    sourceModel.weldOverrides && typeof sourceModel.weldOverrides === "object" && !Array.isArray(sourceModel.weldOverrides)
+      ? Object.fromEntries(
+          Object.entries(sourceModel.weldOverrides).map(([k, v]) => [
+            k,
+            v && typeof v === "object" ? { ...(v as Partial<PdiWeldEntry>) } : {},
+          ])
+        )
+      : undefined;
+
+  const migratedEnvelope = cloneEnvelope3D(sourceModel.envelope);
+
+  const sourceProject = raw.project && typeof raw.project === "object" ? raw.project : {};
+  const sourceWorkspace = raw.workspace || raw.settings || {};
+  const now = new Date().toISOString();
+
+  // Préserver les clés métier additionnelles présentes dans le schéma source (non destructif)
+  const {
+    lines: _ml,
+    nodes: _mn,
+    segments: _ms,
+    dimensions: _md,
+    supports: _msup,
+    spools: _msp,
+    welds: _mw,
+    weldOverrides: _mwo,
+    cad2d: _mc,
+    cad2dEntities: _mce,
+    cad2dLayers: _mcl,
+    envelope: _me,
+    ...extraModelFields
+  } = sourceModel;
+
+  const {
+    id: _pid,
+    ownerUid: _pou,
+    name: _pn,
+    wilaya: _pw,
+    pressDesign: _ppd,
+    createdAt: _pca,
+    updatedAt: _pua,
+    unitSystem: _pus,
+    projectSetup: _pps,
+    ...extraProjectFields
+  } = sourceProject;
+
+  const {
+    showGrid: _wg,
+    showDimensions: _wd,
+    showPipeLabels: _wpl,
+    showLabels: _wl,
+    showWelds: _ww,
+    isoSnapStep: _wss,
+    viewport: _wv,
+    workspaceVisualStyle: _wvs,
+    tagDisplay: _wtd,
+    ...extraWorkspaceFields
+  } = sourceWorkspace;
+
+  const finiteNum = (val: unknown, fallback: number) =>
+    typeof val === "number" && Number.isFinite(val)
+      ? val
+      : val !== undefined && val !== null && val !== "" && Number.isFinite(Number(val))
+        ? Number(val)
+        : fallback;
+
+  const rawViewport = sourceWorkspace.viewport && typeof sourceWorkspace.viewport === "object" ? sourceWorkspace.viewport : {};
+  const migratedViewport: IsoProjectFileV474["workspace"]["viewport"] = {
+    zoom: finiteNum(rawViewport.zoom, 1),
+    panX: finiteNum(rawViewport.panX, 0),
+    panY: finiteNum(rawViewport.panY, 0),
+    ...(typeof rawViewport.viewMode === "string" ? { viewMode: rawViewport.viewMode } : {}),
+    ...(rawViewport.yaw !== undefined ? { yaw: finiteNum(rawViewport.yaw, -Math.PI / 4) } : {}),
+    ...(rawViewport.pitch !== undefined ? { pitch: finiteNum(rawViewport.pitch, Math.PI / 6) } : {}),
+  };
+
+  const migratedProjectSetup =
+    sourceProject.projectSetup && typeof sourceProject.projectSetup === "object"
+      ? cloneProjectSetup(sourceProject.projectSetup)
+      : undefined;
+
+  const migratedVisualStyle = cloneWorkspaceVisualStyle(sourceWorkspace.workspaceVisualStyle);
+
   return {
-    schemaVersion:"4.7.4",exportedAt:raw.exportedAt||now,
-    project:{id:raw.project?.id||uid("project"),ownerUid:String(raw.project?.ownerUid||fallbackOwnerUid||""),name:raw.project?.name||"Projet isométrique",wilaya:raw.project?.wilaya||"",pressDesign:Number(raw.project?.pressDesign)||40,createdAt:raw.project?.createdAt||now,updatedAt:now,unitSystem:raw.project?.unitSystem==="imperial"?"imperial":"metric"},
-    model:{lines:sourceLines.map(line=>({...line})),nodes: normalized.nodes, segments: normalized.segments, dimensions: sourceDimensions },
-    workspace:{showGrid:sourceWorkspace.showGrid!==false,showDimensions:sourceWorkspace.showDimensions!==false,showPipeLabels:sourceWorkspace.showPipeLabels!==false,showLabels:sourceWorkspace.showLabels!==false,showWelds:sourceWorkspace.showWelds!==false,isoSnapStep:Number(sourceWorkspace.isoSnapStep)||.5,viewport:{zoom:Number(sourceWorkspace.viewport?.zoom)||1,panX:Number(sourceWorkspace.viewport?.panX)||0,panY:Number(sourceWorkspace.viewport?.panY)||0}}
+    schemaVersion: "4.7.4",
+    exportedAt: typeof raw.exportedAt === "string" && raw.exportedAt ? raw.exportedAt : now,
+    project: {
+      ...extraProjectFields,
+      id: typeof sourceProject.id === "string" && sourceProject.id ? sourceProject.id : uid("project"),
+      ownerUid: String(sourceProject.ownerUid || fallbackOwnerUid || ""),
+      name: typeof sourceProject.name === "string" && sourceProject.name ? sourceProject.name : "Projet isométrique",
+      wilaya: typeof sourceProject.wilaya === "string" ? sourceProject.wilaya : "",
+      pressDesign: finiteNum(sourceProject.pressDesign, 40),
+      createdAt: typeof sourceProject.createdAt === "string" && sourceProject.createdAt ? sourceProject.createdAt : now,
+      updatedAt: typeof sourceProject.updatedAt === "string" && sourceProject.updatedAt ? sourceProject.updatedAt : now,
+      unitSystem: sourceProject.unitSystem === "imperial" ? "imperial" : "metric",
+      ...(migratedProjectSetup ? { projectSetup: migratedProjectSetup } : {}),
+    },
+    model: {
+      ...extraModelFields,
+      lines: sourceLines.map((line) => ({ ...line })),
+      nodes: normalized.nodes,
+      segments: normalized.segments,
+      dimensions: sourceDimensions,
+      ...(migratedSupports !== undefined ? { supports: migratedSupports } : {}),
+      ...(migratedSpools !== undefined ? { spools: migratedSpools } : {}),
+      ...(migratedWelds !== undefined ? { welds: migratedWelds } : {}),
+      ...(migratedWeldOverrides !== undefined ? { weldOverrides: migratedWeldOverrides } : {}),
+      ...(migratedCad2d !== undefined ? { cad2d: migratedCad2d } : {}),
+      ...(migratedEnvelope !== undefined ? { envelope: migratedEnvelope } : {}),
+    },
+    workspace: {
+      ...extraWorkspaceFields,
+      showGrid: sourceWorkspace.showGrid !== false,
+      showDimensions: sourceWorkspace.showDimensions !== false,
+      showPipeLabels: sourceWorkspace.showPipeLabels !== false,
+      showLabels: sourceWorkspace.showLabels !== false,
+      showWelds: sourceWorkspace.showWelds !== false,
+      isoSnapStep: finiteNum(sourceWorkspace.isoSnapStep, 0.5),
+      viewport: migratedViewport,
+      ...(migratedVisualStyle ? { workspaceVisualStyle: migratedVisualStyle } : {}),
+      ...(typeof sourceWorkspace.tagDisplay === "boolean" ? { tagDisplay: sourceWorkspace.tagDisplay } : {}),
+    },
+  };
+}
+
+export interface IsoPersistableEditorState {
+  projectId: string;
+  ownerUid: string;
+  projectName: string;
+  wilaya: string;
+  pressDesign: number;
+  createdAt: string;
+  updatedAt?: string;
+  unitSystem: UnitSystem;
+  projectSetup: PdiProjectSetup;
+  lines: PipingLine[];
+  nodes: IsoNode[];
+  segments: IsoSegment[];
+  dimensions: IsoDimension[];
+  supports: IsoPipingSupport[];
+  spools: IsoProjectFileV474["model"]["spools"];
+  welds: IsoProjectFileV474["model"]["welds"];
+  weldOverrides: Record<string, Partial<PdiWeldEntry>>;
+  cad2dLayers: Cad2dLayer[];
+  cad2dEntities: Cad2dEntity[];
+  envelope: IsoEnvelope3D;
+  showGrid: boolean;
+  showDimensions: boolean;
+  showPipeLabels: boolean;
+  showLabels: boolean;
+  showWelds: boolean;
+  isoSnapStep: number;
+  viewport: IsoProjectFileV474["workspace"]["viewport"];
+  workspaceVisualStyle: IsoWorkspaceVisualStyle;
+  tagDisplay: boolean;
+}
+
+export function buildProjectFileV474FromState(state: IsoPersistableEditorState): IsoProjectFileV474 {
+  const now = state.updatedAt || new Date().toISOString();
+  return {
+    schemaVersion: "4.7.4",
+    exportedAt: now,
+    project: {
+      id: state.projectId,
+      ownerUid: state.ownerUid || "",
+      name: state.projectName,
+      wilaya: state.wilaya,
+      pressDesign: state.pressDesign,
+      createdAt: state.createdAt,
+      updatedAt: now,
+      unitSystem: state.unitSystem === "imperial" ? "imperial" : "metric",
+      projectSetup: cloneProjectSetup(state.projectSetup),
+    },
+    model: {
+      lines: state.lines.map((l) => ({ ...l })),
+      nodes: state.nodes.map((n) => ({
+        ...n,
+        ports: n.ports?.map((p) => ({
+          ...p,
+          connectedSegmentIds: p.connectedSegmentIds ? [...p.connectedSegmentIds] : undefined,
+        })),
+      })),
+      segments: state.segments.map((s) => ({
+        ...s,
+        fittings: Array.isArray(s.fittings) ? s.fittings.map((f) => ({ ...f })) : [],
+      })),
+      dimensions: state.dimensions.map((d) => ({
+        ...d,
+        a: { ...d.a },
+        b: { ...d.b },
+        offset: d.offset ? { ...d.offset } : undefined,
+        locked: typeof d.locked === "boolean" ? d.locked : false,
+      })),
+      supports: state.supports.map((sup) => ({
+        ...sup,
+        worldPos: { ...sup.worldPos },
+        civilSpec: { ...sup.civilSpec },
+        customLoads: sup.customLoads ? { ...sup.customLoads } : undefined,
+      })),
+      spools: Array.isArray(state.spools) ? state.spools.map((sp) => ({ ...sp })) : [],
+      welds: Array.isArray(state.welds) ? state.welds.map((w) => ({ ...w })) : [],
+      weldOverrides: Object.fromEntries(
+        Object.entries(state.weldOverrides || {}).map(([k, v]) => [k, { ...v }])
+      ),
+      cad2d: {
+        layers: state.cad2dLayers.map((l) => ({ ...l })),
+        entities: state.cad2dEntities.map((ent) => normalizeCad2dEntityForPersistence(ent)),
+      },
+      envelope: { ...state.envelope },
+    },
+    workspace: {
+      showGrid: state.showGrid,
+      showDimensions: state.showDimensions,
+      showPipeLabels: state.showPipeLabels,
+      showLabels: state.showLabels,
+      showWelds: state.showWelds,
+      isoSnapStep: state.isoSnapStep,
+      viewport: { ...state.viewport },
+      workspaceVisualStyle: { ...state.workspaceVisualStyle },
+      tagDisplay: state.tagDisplay,
+    },
+  };
+}
+
+export function computeProjectPersistenceFingerprint(snapshot: IsoProjectFileV474): string {
+  const { updatedAt: _u, ...stableProject } = snapshot.project;
+  return JSON.stringify({
+    project: stableProject,
+    model: snapshot.model,
+    workspace: snapshot.workspace,
+  });
+}
+
+export function hasPersistableProjectContent(snapshot: IsoProjectFileV474 | null | undefined): boolean {
+  if (!snapshot || typeof snapshot !== "object") return false;
+  const model = snapshot.model;
+  if (!model || typeof model !== "object") return false;
+  const hasNodes = Array.isArray(model.nodes) && model.nodes.length > 0;
+  const hasSegments = Array.isArray(model.segments) && model.segments.length > 0;
+  const hasCad2d = Array.isArray(model.cad2d?.entities) && model.cad2d.entities.length > 0;
+  const hasSupports = Array.isArray(model.supports) && model.supports.length > 0;
+  const hasDimensions = Array.isArray(model.dimensions) && model.dimensions.length > 0;
+  const hasWeldOverrides =
+    Boolean(model.weldOverrides) &&
+    typeof model.weldOverrides === "object" &&
+    Object.keys(model.weldOverrides).length > 0;
+  const hasCustomSetup = hasCustomProjectSetup(snapshot.project?.projectSetup);
+  return hasNodes || hasSegments || hasCad2d || hasSupports || hasDimensions || hasWeldOverrides || hasCustomSetup;
+}
+
+export interface SnapshotFlushResult {
+  ok: boolean;
+  skipped?: boolean;
+  fingerprint: string;
+  error?: string;
+  isQuotaError?: boolean;
+}
+
+export function flushProjectSnapshotToStorage(params: {
+  snapshot: IsoProjectFileV474;
+  currentKey: string;
+  previousKey?: string;
+  storage?: Storage | null;
+  lastWrittenFingerprint?: string | null;
+  forceEvenIfEmpty?: boolean;
+}): SnapshotFlushResult {
+  const { snapshot, currentKey, previousKey, lastWrittenFingerprint, forceEvenIfEmpty } = params;
+  const fingerprint = computeProjectPersistenceFingerprint(snapshot);
+  const storage = params.storage !== undefined ? params.storage : (typeof window !== "undefined" ? window.localStorage : null);
+
+  if (!storage || !currentKey) {
+    return { ok: false, fingerprint, error: "Stockage local indisponible ou clé de projet vide" };
+  }
+
+  if (!forceEvenIfEmpty && !hasPersistableProjectContent(snapshot)) {
+    return { ok: true, skipped: true, fingerprint };
+  }
+
+  if (lastWrittenFingerprint && lastWrittenFingerprint === fingerprint) {
+    try {
+      const existing = storage.getItem(currentKey);
+      if (existing) {
+        return { ok: true, skipped: true, fingerprint };
+      }
+    } catch {
+      // Poursuit vers la tentative d'écriture explicite pour remonter une vraie erreur
+    }
+  }
+
+  try {
+    const serialized = JSON.stringify(snapshot);
+    const previous = storage.getItem(currentKey);
+    if (previous && previous !== serialized && previousKey) {
+      try {
+        storage.setItem(previousKey, previous);
+      } catch {
+        // Ne bloque pas la sauvegarde courante si seule l'archive précédente échoue
+      }
+    }
+    storage.setItem(currentKey, serialized);
+    const readBack = storage.getItem(currentKey);
+    if (readBack !== serialized) {
+      return {
+        ok: false,
+        fingerprint,
+        error: "Échec de vérification de persistance : contenu relu différent.",
+      };
+    }
+    return { ok: true, fingerprint };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isQuotaError = /quota|exceeded|storage/i.test(msg);
+    return { ok: false, fingerprint, error: msg, isQuotaError };
+  }
+}
+
+export function extractEditorStateFromSnapshot(snapshot: IsoProjectFileV474) {
+  const issues = validateProjectGraph(snapshot.model.nodes, snapshot.model.segments, snapshot.model.lines);
+  const blocking = issues.filter((issue) => issue.severity === "error");
+  if (blocking.length) {
+    throw new Error(`${blocking.length} erreur(s) bloquante(s): ${blocking.slice(0, 3).map((issue) => issue.code).join(", ")}`);
+  }
+  return {
+    projectId: snapshot.project.id,
+    createdAt: snapshot.project.createdAt,
+    projectName: snapshot.project.name,
+    wilaya: snapshot.project.wilaya,
+    pressDesign: typeof snapshot.project.pressDesign === "number" && Number.isFinite(snapshot.project.pressDesign) ? snapshot.project.pressDesign : 40,
+    unitSystem: (snapshot.project.unitSystem === "imperial" ? "imperial" : "metric") as UnitSystem,
+    projectSetup: snapshot.project.projectSetup ? cloneProjectSetup(snapshot.project.projectSetup) : null,
+    lines: snapshot.model.lines.map((l) => ({ ...l })),
+    nodes: snapshot.model.nodes.map((n) => ({ ...n })),
+    segments: snapshot.model.segments.map((s) => ({ ...s, fittings: Array.isArray(s.fittings) ? s.fittings.map((f) => ({ ...f })) : [] })),
+    dimensions: (snapshot.model.dimensions || []).map((d) => ({
+      ...d,
+      a: { ...d.a },
+      b: { ...d.b },
+      offset: d.offset ? { ...d.offset } : undefined,
+      locked: typeof d.locked === "boolean" ? d.locked : false,
+    })),
+    supports: (snapshot.model.supports || []).map((sup) => ({
+      ...sup,
+      worldPos: { ...sup.worldPos },
+      civilSpec: { ...sup.civilSpec },
+      customLoads: sup.customLoads ? { ...sup.customLoads } : undefined,
+    })),
+    weldOverrides:
+      snapshot.model.weldOverrides && typeof snapshot.model.weldOverrides === "object"
+        ? Object.fromEntries(Object.entries(snapshot.model.weldOverrides).map(([k, v]) => [k, { ...v }]))
+        : {},
+    cad2dLayers:
+      snapshot.model.cad2d?.layers && snapshot.model.cad2d.layers.length
+        ? snapshot.model.cad2d.layers.map((l) => ({ ...l }))
+        : DEFAULT_CAD2D_LAYERS.map((l) => ({ ...l })),
+    cad2dEntities: (snapshot.model.cad2d?.entities || []).map((ent) => normalizeCad2dEntityForPersistence(ent)),
+    envelope: snapshot.model.envelope ? { ...DEFAULT_ENVELOPE_3D, ...snapshot.model.envelope } : null,
+    showGrid: snapshot.workspace.showGrid,
+    showDimensions: snapshot.workspace.showDimensions,
+    showPipeLabels: snapshot.workspace.showPipeLabels,
+    showLabels: snapshot.workspace.showLabels,
+    showWelds: snapshot.workspace.showWelds,
+    isoSnapStep: snapshot.workspace.isoSnapStep,
+    viewport: {
+      zoom: snapshot.workspace.viewport.zoom,
+      panX: snapshot.workspace.viewport.panX,
+      panY: snapshot.workspace.viewport.panY,
+      viewMode: snapshot.workspace.viewport.viewMode || "iso",
+      yaw: snapshot.workspace.viewport.yaw ?? -Math.PI / 4,
+      pitch: snapshot.workspace.viewport.pitch ?? Math.PI / 6,
+    },
+    workspaceVisualStyle: snapshot.workspace.workspaceVisualStyle ? { ...snapshot.workspace.workspaceVisualStyle } : null,
+    tagDisplay: typeof snapshot.workspace.tagDisplay === "boolean" ? snapshot.workspace.tagDisplay : null,
   };
 }
 
@@ -429,6 +1068,8 @@ function IsometrieModule(props: { projectId?: string }) {
   const initialAuthUidRef = useRef<string | null>(resolveStableUid());
   const [authReady, setAuthReady] = useState(true);
   const [userUid, setUserUid] = useState<string | null>(resolveStableUid());
+  const flushLatestSnapshotRef = useRef<() => void>(() => {});
+  const resetInMemoryProjectStateRef = useRef<() => void>(() => {});
   useEffect(() => {
     const syncIdentity = () => {
       const nextUid = resolveStableUid();
@@ -437,13 +1078,13 @@ function IsometrieModule(props: { projectId?: string }) {
         setAuthReady(true);
         return;
       }
-      initialAuthUidRef.current = nextUid;
       if (transition.requiresInMemoryReset) {
-        // Isolation stricte entre utilisateurs A et B sans rechargement intempestif de la page.
-        setNodesRaw([]);
-        setSegmentsRaw([]);
-        setDimensionsRaw([]);
+        // FIX P0-1.5 : sauvegarder d'abord les données du compte sortant dans SON propre namespace,
+        // puis purger intégralement l'état en mémoire (sans supprimer le stockage local légitime).
+        flushLatestSnapshotRef.current();
+        resetInMemoryProjectStateRef.current();
       }
+      initialAuthUidRef.current = nextUid;
       setUserUid(nextUid);
       setAuthReady(true);
     };
@@ -544,8 +1185,13 @@ function IsometrieModule(props: { projectId?: string }) {
   const [envelopeOpacity, setEnvelopeOpacity] = useState<number>(0.12);
   const [envelopePreset, setEnvelopePreset] = useState<string>("skid_filtration");
 
-  // Effect to apply presets
+  const skipNextEnvelopePresetEffectRef = useRef<boolean>(true);
+  // Effect to apply presets (ignoré lors du montage initial ou d'une restauration de snapshot)
   useEffect(() => {
+    if (skipNextEnvelopePresetEffectRef.current) {
+      skipNextEnvelopePresetEffectRef.current = false;
+      return;
+    }
     if (envelopePreset === "skid_filtration") {
       setEnvelopeLength(6.0); setEnvelopeWidth(4.0); setEnvelopeHeight(3.0);
       setEnvelopeX(-1.0); setEnvelopeY(-1.0); setEnvelopeZ(0.0);
@@ -638,14 +1284,11 @@ function IsometrieModule(props: { projectId?: string }) {
     try { window.localStorage.setItem("pdi.workspaceVisualStyle.v1", JSON.stringify(workspaceVisualStyle)); } catch {}
   }, [workspaceVisualStyle]);
 
-  // PATCH 017A : Project Setup PD&I persistant (projet, format de tag, services, specs).
-  const [projectSetup, setProjectSetup] = useState<PdiProjectSetup>(() => {
-    try {
-      const raw = window.localStorage.getItem("pdi.projectSetup.v1");
-      if (raw) return { ...PDI_DEFAULT_PROJECT_SETUP, ...JSON.parse(raw) };
-    } catch {}
-    return PDI_DEFAULT_PROJECT_SETUP;
-  });
+  // FIX P0-1.5 : Project Setup PD&I strictement scopé par (userUid, activeProjectKey),
+  // jamais partagé dans une clé globale `pdi.projectSetup.v1`.
+  const [projectSetup, setProjectSetup] = useState<PdiProjectSetup>(() =>
+    readScopedProjectSetup(userUid, activeProjectKey)
+  );
   const [projectSetupOpen, setProjectSetupOpen] = useState(false);
   // PATCH 017C : affichage des tags sur le plan + gestionnaire de donnees.
   const [tagDisplay, setTagDisplay] = useState<boolean>(() => {
@@ -656,8 +1299,12 @@ function IsometrieModule(props: { projectId?: string }) {
     try { window.localStorage.setItem("pdi.tagDisplay.v1", tagDisplay ? "1" : "0"); } catch {}
   }, [tagDisplay]);
   useEffect(() => {
-    try { window.localStorage.setItem("pdi.projectSetup.v1", JSON.stringify(projectSetup)); } catch {}
-  }, [projectSetup]);
+    setProjectSetup(readScopedProjectSetup(userUid, activeProjectKey));
+  }, [userUid, activeProjectKey]);
+  useEffect(() => {
+    if (!userUid) return;
+    writeScopedProjectSetup(userUid, activeProjectKey, projectSetup);
+  }, [userUid, activeProjectKey, projectSetup]);
 
   // PATCH 017Q4-A: Saisie native intégrée au Dispatcher Clavier Central Unifié (voir onGlobalKeyDown)
   const setPipeStrokeScale = (value: number) => setWorkspaceVisualStyle((prev) => ({ ...prev, pipeStrokeScale: Math.min(3, Math.max(0.35, Number(value) || 1)) }));
@@ -764,11 +1411,16 @@ function IsometrieModule(props: { projectId?: string }) {
         if (val2 !== undefined && val2 > 0) {
           const rect = buildAutocadRectangle(p1, p2, val1, undefined, val2);
           addCad2dEntity({
-            type: "polygon",
+            type: "rectangle",
             layerId: "axes_tuyauterie",
             color: "#9CA3AF",
             points: rect.points,
+            length: rect.length,
+            width: rect.width,
+            height: rect.width,
             closed: true,
+            visible: true,
+            locked: false,
             lineWeight: 1.5,
             metadata: { intent: "draft", source: "autocad_rect", length: rect.length, width: rect.width },
           });
@@ -790,11 +1442,16 @@ function IsometrieModule(props: { projectId?: string }) {
         const p2 = sess.points[1];
         const rect = buildAutocadRectangle(p1, p2, sess.length || cadDist(p1, p2), sess.mouseWorld, val1);
         addCad2dEntity({
-          type: "polygon",
+          type: "rectangle",
           layerId: "axes_tuyauterie",
           color: "#9CA3AF",
           points: rect.points,
+          length: rect.length,
+          width: rect.width,
+          height: rect.width,
           closed: true,
+          visible: true,
+          locked: false,
           lineWeight: 1.5,
           metadata: { intent: "draft", source: "autocad_rect", length: rect.length, width: rect.width },
         });
@@ -4066,23 +4723,32 @@ function IsometrieModule(props: { projectId?: string }) {
       setRightPanelTab("properties");
       setAutocadPrompt("COMMANDE [PROPRIETES] : Inspecteur de propriétés ouvert.");
     } else if (cmdId === "save") {
-      // PATCH 017I : sauvegarde locale immediate, sans attendre l autosauvegarde.
-      try {
-        const snapshot017I = buildProjectFileV474();
-        if (AUTOSAVE_CURRENT_KEY) {
-          const previous017I = localStorage.getItem(AUTOSAVE_CURRENT_KEY);
-          if (previous017I && AUTOSAVE_PREVIOUS_KEY) localStorage.setItem(AUTOSAVE_PREVIOUS_KEY, previous017I);
-          localStorage.setItem(AUTOSAVE_CURRENT_KEY, JSON.stringify(snapshot017I));
-        }
-        autosaveBaselineRef.current = persistenceFingerprint(snapshot017I);
+      // PATCH 017I & FIX P0-1.3 : sauvegarde locale immédiate avec vérification d'écriture et détection d'erreur quota.
+      const snapshot017I = buildProjectFileV474();
+      const flushRes = flushProjectSnapshotToStorage({
+        snapshot: snapshot017I,
+        currentKey: AUTOSAVE_CURRENT_KEY,
+        previousKey: AUTOSAVE_PREVIOUS_KEY,
+        forceEvenIfEmpty: true,
+      });
+      const setupRes = userUid
+        ? writeScopedProjectSetup(userUid, activeProjectKey, projectSetup)
+        : { ok: true };
+      if (!flushRes.ok || !setupRes.ok) {
+        setSaveState("error");
+        setAutocadPrompt(
+          flushRes.isQuotaError
+            ? "COMMANDE [SAUVER] : échec — quota de stockage navigateur saturé."
+            : "COMMANDE [SAUVER] : échec de la sauvegarde locale."
+        );
+        setStatusMessage("Erreur de sauvegarde locale (écriture non confirmée)");
+      } else {
+        autosaveBaselineRef.current = flushRes.fingerprint;
         const hh017I = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
         setLastSavedAt(hh017I);
         setSaveState("autosaved");
-        setAutocadPrompt("COMMANDE [SAUVER] : projet enregistre localement a " + hh017I + ".");
-        setStatusMessage("Sauvegarde locale effectuee a " + hh017I);
-      } catch (err017I) {
-        setSaveState("error");
-        setAutocadPrompt("COMMANDE [SAUVER] : echec de la sauvegarde locale. Espace de stockage sature ?");
+        setAutocadPrompt("COMMANDE [SAUVER] : projet enregistré localement à " + hh017I + ".");
+        setStatusMessage("Sauvegarde locale effectuée à " + hh017I);
       }
     } else if (cmdId === "restore") {
       // PATCH 017I : reutilise la modale de recuperation existante.
@@ -5176,13 +5842,16 @@ function IsometrieModule(props: { projectId?: string }) {
           const p2 = sess.points[1];
           const rect = buildAutocadRectangle(p1, p2, sess.length || cadDist(p1, p2), pt);
           addCad2dEntity({
-            type: "polygon",
+            type: "rectangle",
             layerId: "axes_tuyauterie",
             color: "#9CA3AF",
             points: rect.points,
             length: rect.length,
             width: rect.width,
+            height: rect.width,
             closed: true,
+            visible: true,
+            locked: false,
             metadata: { intent: "draft", source: "rectangle", length: rect.length, width: rect.width },
           });
           setCadDraftSession(null);
@@ -5500,6 +6169,20 @@ function IsometrieModule(props: { projectId?: string }) {
       const point = { x: snapIsoV4(w.x, isoSnapStep), y: snapIsoV4(w.y, isoSnapStep) };
       if (cad2dDraftTool === "line") {
         addCad2dEntity({ type: "line", layerId: "axes_tuyauterie", color: "#9CA3AF", points: [point, { x: point.x + 2, y: point.y }] });
+      } else if (cad2dDraftTool === "rectangle") {
+        addCad2dEntity({
+          type: "rectangle",
+          layerId: "axes_tuyauterie",
+          color: "#9CA3AF",
+          points: [point, { x: point.x + 2, y: point.y }, { x: point.x + 2, y: point.y + 1 }, { x: point.x, y: point.y + 1 }],
+          length: 2,
+          width: 2,
+          height: 1,
+          closed: true,
+          visible: true,
+          locked: false,
+          metadata: { intent: "draft", source: "rectangle", length: 2, width: 1 },
+        });
       } else if (cad2dDraftTool === "polyline") {
         addCad2dEntity({ type: "polyline", layerId: "axes_tuyauterie", color: "#9CA3AF", points: [point, { x: point.x + 1, y: point.y + 1 }, { x: point.x + 2, y: point.y }] });
       } else if (cad2dDraftTool === "circle") {
@@ -7213,32 +7896,134 @@ function IsometrieModule(props: { projectId?: string }) {
   }, [nodes, segments, supports, weldSpoolData, printBomRows, projectName, projectId, unitSystem, recoveryChecked]);
 
 
-  const buildProjectFileV474=():IsoProjectFileV474=>{
-    const now=new Date().toISOString();
-    return {schemaVersion:"4.7.4",exportedAt:now,project:{id:projectIdRef.current,ownerUid:userUid||"",name:projectName,wilaya,pressDesign,createdAt:projectCreatedAtRef.current,updatedAt:now,unitSystem},model:{lines,nodes,segments,dimensions,supports,spools:weldSpoolData.spools,welds:weldSpoolData.welds,cad2d:{layers:cad2dLayers,entities:cad2dEntities}},workspace:{showGrid,showDimensions,showPipeLabels,showLabels,showWelds,isoSnapStep,viewport}};
+  const buildProjectFileV474 = (): IsoProjectFileV474 =>
+    buildProjectFileV474FromState({
+      projectId: projectIdRef.current,
+      ownerUid: userUid || "",
+      projectName,
+      wilaya,
+      pressDesign,
+      createdAt: projectCreatedAtRef.current,
+      unitSystem,
+      projectSetup,
+      lines,
+      nodes,
+      segments,
+      dimensions,
+      supports,
+      spools: weldSpoolData.spools,
+      welds: weldSpoolData.welds,
+      weldOverrides,
+      cad2dLayers,
+      cad2dEntities,
+      envelope: {
+        active: envelopeActive,
+        length: envelopeLength,
+        width: envelopeWidth,
+        height: envelopeHeight,
+        x: envelopeX,
+        y: envelopeY,
+        z: envelopeZ,
+        wireframe: envelopeWireframe,
+        opacity: envelopeOpacity,
+        preset: envelopePreset,
+      },
+      showGrid,
+      showDimensions,
+      showPipeLabels,
+      showLabels,
+      showWelds,
+      isoSnapStep,
+      viewport,
+      workspaceVisualStyle,
+      tagDisplay,
+    });
+
+  const applyProjectSnapshot = (snapshot: IsoProjectFileV474, label: string) => {
+    const restored = extractEditorStateFromSnapshot(snapshot);
+    historyBusyRef.current = true;
+    setNodesRaw(restored.nodes);
+    setSegmentsRaw(restored.segments);
+    setLinesRaw(restored.lines);
+    setDimensionsRaw(restored.dimensions);
+    setSupportsRaw(restored.supports);
+    setWeldOverrides(restored.weldOverrides);
+    setSelectedSupportId(null);
+    setCad2dLayersRaw(restored.cad2dLayers);
+    setCad2dEntitiesRaw(restored.cad2dEntities);
+    setSelectedCad2dIds([]);
+    projectIdRef.current = restored.projectId;
+    projectCreatedAtRef.current = restored.createdAt;
+    setProjectName(restored.projectName);
+    setWilaya(restored.wilaya);
+    setPressDesign(restored.pressDesign);
+    setUnitSystem(restored.unitSystem);
+    if (restored.projectSetup) {
+      setProjectSetup(restored.projectSetup);
+      if (userUid) {
+        writeScopedProjectSetup(userUid, activeProjectKey, restored.projectSetup);
+      }
+    }
+    if (restored.envelope) {
+      skipNextEnvelopePresetEffectRef.current = true;
+      setEnvelopeActive(restored.envelope.active);
+      setEnvelopeLength(restored.envelope.length);
+      setEnvelopeWidth(restored.envelope.width);
+      setEnvelopeHeight(restored.envelope.height);
+      setEnvelopeX(restored.envelope.x);
+      setEnvelopeY(restored.envelope.y);
+      setEnvelopeZ(restored.envelope.z);
+      if (typeof restored.envelope.wireframe === "boolean") setEnvelopeWireframe(restored.envelope.wireframe);
+      if (typeof restored.envelope.opacity === "number") setEnvelopeOpacity(restored.envelope.opacity);
+      if (typeof restored.envelope.preset === "string") setEnvelopePreset(restored.envelope.preset);
+    }
+    setShowGrid(restored.showGrid);
+    setShowDimensions(restored.showDimensions);
+    setShowPipeLabels(restored.showPipeLabels);
+    setShowLabels(restored.showLabels);
+    setShowWelds(restored.showWelds);
+    setIsoSnapStep(restored.isoSnapStep);
+    setViewport(restored.viewport);
+    if (restored.workspaceVisualStyle) setWorkspaceVisualStyle(restored.workspaceVisualStyle);
+    if (restored.tagDisplay !== null) setTagDisplay(restored.tagDisplay);
+    clearSelection();
+    setTimeout(() => { historyBusyRef.current = false; }, 0);
+    setStatusMessage(label);
   };
 
-  const applyProjectSnapshot=(snapshot:IsoProjectFileV474,label:string)=>{
-    const issues=validateProjectGraph(snapshot.model.nodes,snapshot.model.segments,snapshot.model.lines);
-    const blocking=issues.filter(issue=>issue.severity==="error");
-    if(blocking.length)throw new Error(`${blocking.length} erreur(s) bloquante(s): ${blocking.slice(0,3).map(issue=>issue.code).join(", ")}`);
-    historyBusyRef.current=true;
-    setNodesRaw(snapshot.model.nodes);setSegmentsRaw(snapshot.model.segments);setLinesRaw(snapshot.model.lines);
-    setDimensionsRaw(snapshot.model.dimensions || []);
-    setSupportsRaw(snapshot.model.supports || []);
-    setSelectedSupportId(null);
-    setCad2dLayers(snapshot.model.cad2d?.layers || [
-      { id: "axes_tuyauterie", name: "Axes tuyauterie", color: "#9CA3AF", visible: true, locked: false },
-      { id: "annotations", name: "Annotations", color: "#9CA3AF", visible: true, locked: false },
-      { id: "import_cad", name: "Import CAD / fond plan", color: "#888888", visible: true, locked: false },
-    ]);
-    setCad2dEntities(snapshot.model.cad2d?.entities || []);
+  resetInMemoryProjectStateRef.current = () => {
+    historyBusyRef.current = true;
+    historyRef.current = [];
+    redoRef.current = [];
+    setNodesRaw([]);
+    setSegmentsRaw([]);
+    setLinesRaw([{ id: DEFAULT_LINE_ID, lineNumber: "", service: "", dn: 100, nps: '4"', material: "", pressureClass: PDI_CLASSE_PAR_DEFAUT_017K3, schedule: "40", designPressure: 40, color: "#9CA3AF" }]);
+    setDimensionsRaw([]);
+    setCad2dEntitiesRaw([]);
+    setCad2dLayersRaw(DEFAULT_CAD2D_LAYERS.map((l) => ({ ...l })));
+    setSupportsRaw([]);
+    setWeldOverrides({});
     setSelectedCad2dIds([]);
-    projectIdRef.current=snapshot.project.id;projectCreatedAtRef.current=snapshot.project.createdAt;
-    setProjectName(snapshot.project.name);setWilaya(snapshot.project.wilaya);setPressDesign(snapshot.project.pressDesign);
-    if (snapshot.project.unitSystem) setUnitSystem(snapshot.project.unitSystem);
-    setShowGrid(snapshot.workspace.showGrid);setShowDimensions(snapshot.workspace.showDimensions);setShowPipeLabels(snapshot.workspace.showPipeLabels);setShowLabels(snapshot.workspace.showLabels);setShowWelds(snapshot.workspace.showWelds);setIsoSnapStep(snapshot.workspace.isoSnapStep);setViewport(snapshot.workspace.viewport);
-    clearSelection();setTimeout(()=>{historyBusyRef.current=false;},0);setStatusMessage(label);
+    setSelectedSupportId(null);
+    setProjectSetup(cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP));
+    setProjectName("Schéma isométrique tuyauterie gaz");
+    setWilaya("Site Central / Région Industrielle");
+    setPressDesign(40);
+    setUnitSystem("metric");
+    skipNextEnvelopePresetEffectRef.current = true;
+    setEnvelopeActive(DEFAULT_ENVELOPE_3D.active);
+    setEnvelopeLength(DEFAULT_ENVELOPE_3D.length);
+    setEnvelopeWidth(DEFAULT_ENVELOPE_3D.width);
+    setEnvelopeHeight(DEFAULT_ENVELOPE_3D.height);
+    setEnvelopeX(DEFAULT_ENVELOPE_3D.x);
+    setEnvelopeY(DEFAULT_ENVELOPE_3D.y);
+    setEnvelopeZ(DEFAULT_ENVELOPE_3D.z);
+    setEnvelopeWireframe(Boolean(DEFAULT_ENVELOPE_3D.wireframe));
+    setEnvelopeOpacity(DEFAULT_ENVELOPE_3D.opacity ?? 0.12);
+    setEnvelopePreset(DEFAULT_ENVELOPE_3D.preset || "skid_filtration");
+    autosaveBaselineRef.current = null;
+    clearSelection();
+    setTimeout(() => { historyBusyRef.current = false; }, 0);
   };
 
   const exportCivilMtoCsv=()=>{
@@ -7375,7 +8160,9 @@ function IsometrieModule(props: { projectId?: string }) {
           },
         };
         applyProjectSnapshot(snapshot, `Projet ${snapshot.schemaVersion} chargé`);
-        void pdiAlert(`Import terminé\n\n${snapshot.model.nodes.length} nœuds\n${snapshot.model.segments.length} tronçons\n${snapshot.model.lines.length} ligne(s)\n\nMigration et validation réussies.`);
+        const cad2dCount = snapshot.model.cad2d?.entities?.length || 0;
+        const supportsCount = snapshot.model.supports?.length || 0;
+        void pdiAlert(`Import terminé\n\n${snapshot.model.nodes.length} nœuds\n${snapshot.model.segments.length} tronçons\n${snapshot.model.lines.length} ligne(s)\n${cad2dCount} objet(s) 2D\n${supportsCount} support(s)\n\nMigration et validation réussies.`);
       } catch(error) {
         // En cas d'erreur ou d'invalidation, le projet courant reste STRICTEMENT intact. Aucune démo n'est chargée.
         void pdiAlert(`Import impossible: ${error instanceof Error ? error.message : "fichier invalide"}`);
@@ -7384,11 +8171,7 @@ function IsometrieModule(props: { projectId?: string }) {
     reader.readAsText(file);
   };
 
-  const persistenceFingerprint=(snapshot:IsoProjectFileV474)=>JSON.stringify({
-    project:{id:snapshot.project.id,ownerUid:snapshot.project.ownerUid,name:snapshot.project.name,wilaya:snapshot.project.wilaya,pressDesign:snapshot.project.pressDesign,createdAt:snapshot.project.createdAt},
-    model:snapshot.model,
-    workspace:snapshot.workspace,
-  });
+  const persistenceFingerprint = computeProjectPersistenceFingerprint;
 
   useEffect(()=>{
     if(!authReady)return;
@@ -7420,15 +8203,17 @@ function IsometrieModule(props: { projectId?: string }) {
       try{
         const snapshot=migrateProjectFileV474(JSON.parse(raw),userUid);
         if(snapshot.project.ownerUid!==userUid)throw new Error("Archive appartenant à un autre profil");
-        // Un snapshot 0/0 créé automatiquement n'est pas une session récupérable.
-        if(snapshot.model.nodes.length===0&&snapshot.model.segments.length===0){
+        // FIX P0-1.2 & P0-1.3 : un projet 2D-only (rectangle, entités 2D, supports, etc.) est valide et récupérable.
+        if(!hasPersistableProjectContent(snapshot)){
           localStorage.removeItem(storageKey);
           return null;
         }
         return {snapshot,source};
       }catch{
         invalidFound=true;
-        if(source==="current")localStorage.setItem(AUTOSAVE_CORRUPT_KEY,raw);
+        try {
+          if(source==="current" && AUTOSAVE_CORRUPT_KEY) localStorage.setItem(AUTOSAVE_CORRUPT_KEY,raw);
+        } catch {}
         return null;
       }
     };
@@ -7438,10 +8223,8 @@ function IsometrieModule(props: { projectId?: string }) {
     if(!recovered)recovered=tryLoad(localStorage.getItem(AUTOSAVE_PREVIOUS_KEY),"previous",AUTOSAVE_PREVIOUS_KEY);
     if(recovered&&recovered.source==="current"){
       // PATCH 017E : la session courante est restauree silencieusement.
-      // Auparavant il fallait confirmer une fenetre de recuperation, donc un
-      // simple F5 affichait un plan vide.
       try{
-        applyProjectSnapshot(recovered.snapshot,"Session restauree automatiquement");
+        applyProjectSnapshot(recovered.snapshot,"Session restaurée automatiquement");
         autosaveBaselineRef.current=persistenceFingerprint(recovered.snapshot);
         setSaveState("autosaved");
       }catch{
@@ -7459,7 +8242,31 @@ function IsometrieModule(props: { projectId?: string }) {
       setStatusMessage(legacyExists?"Nouvelle session prête · archive globale ignorée":"Nouvelle session prête");
     }
     setRecoveryChecked(true);
-  },[authReady,userUid]);
+  },[authReady,userUid,activeProjectKey]);
+
+  // Ref toujours à jour pour flush synchrone fiable (beforeunload, pagehide, changement d'onglet, démontage React, switch compte)
+  flushLatestSnapshotRef.current = () => {
+    if (!authReady || !userUid || !recoveryChecked || recoveryCandidate || recoveryFailure) return;
+    if (!AUTOSAVE_CURRENT_KEY) return;
+    const snapshot = buildProjectFileV474();
+    const res = flushProjectSnapshotToStorage({
+      snapshot,
+      currentKey: AUTOSAVE_CURRENT_KEY,
+      previousKey: AUTOSAVE_PREVIOUS_KEY,
+      lastWrittenFingerprint: autosaveBaselineRef.current,
+    });
+    if (res.ok && !res.skipped) {
+      autosaveBaselineRef.current = res.fingerprint;
+    } else if (!res.ok) {
+      setSaveState("error");
+      setStatusMessage(
+        res.isQuotaError
+          ? "Erreur de sauvegarde : quota de stockage local saturé"
+          : "Erreur de sauvegarde locale"
+      );
+    }
+    writeScopedProjectSetup(userUid, activeProjectKey, projectSetup);
+  };
 
   useEffect(()=>{
     if(!authReady||!userUid||!recoveryChecked||recoveryCandidate||recoveryFailure)return;
@@ -7471,41 +8278,60 @@ function IsometrieModule(props: { projectId?: string }) {
       return;
     }
     setSaveState("modified");
-    const timer=setTimeout(()=>{try{
-      const serialized=JSON.stringify(snapshot),previous=localStorage.getItem(AUTOSAVE_CURRENT_KEY);
-      if(previous&&previous!==serialized)localStorage.setItem(AUTOSAVE_PREVIOUS_KEY,previous);
-      localStorage.setItem(AUTOSAVE_CURRENT_KEY,serialized);
-      autosaveBaselineRef.current=fingerprint;
-      const time=new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
-      setLastSavedAt(time);setSaveState("autosaved");
-    }catch{setSaveState("error");}},700);
+    const timer=setTimeout(()=>{
+      const res = flushProjectSnapshotToStorage({
+        snapshot,
+        currentKey: AUTOSAVE_CURRENT_KEY,
+        previousKey: AUTOSAVE_PREVIOUS_KEY,
+        lastWrittenFingerprint: autosaveBaselineRef.current,
+      });
+      if (res.ok) {
+        if (!res.skipped) {
+          autosaveBaselineRef.current = res.fingerprint;
+          const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          setLastSavedAt(time);
+          setSaveState("autosaved");
+        }
+      } else {
+        setSaveState("error");
+        setStatusMessage(
+          res.isQuotaError
+            ? "Autosauvegarde échouée : quota de stockage navigateur saturé"
+            : "Autosauvegarde échouée : erreur d'écriture locale"
+        );
+      }
+    },700);
     return()=>clearTimeout(timer);
-  }, [authReady, userUid, recoveryChecked, recoveryCandidate, recoveryFailure, projectName, wilaya, pressDesign, lines, nodes, segments, dimensions, cad2dEntities, cad2dLayers, projectSetup, showGrid, showDimensions, showPipeLabels, showLabels, showWelds, isoSnapStep, viewport, workspaceVisualStyle]);
+  }, [
+    authReady, userUid, activeProjectKey, recoveryChecked, recoveryCandidate, recoveryFailure,
+    projectName, wilaya, pressDesign, unitSystem,
+    lines, nodes, segments, dimensions, supports, weldSpoolData, weldOverrides,
+    cad2dEntities, cad2dLayers, projectSetup,
+    envelopeActive, envelopeLength, envelopeWidth, envelopeHeight, envelopeX, envelopeY, envelopeZ, envelopeWireframe, envelopeOpacity, envelopePreset,
+    showGrid, showDimensions, showPipeLabels, showLabels, showWelds, isoSnapStep, viewport, workspaceVisualStyle, tagDisplay,
+  ]);
 
-  // PATCH 017E : sauvegarde immediate avant fermeture ou rechargement (F5).
-  // L autosauvegarde differee de 700 ms pouvait perdre les dernieres actions.
+  // FIX P0-1.3 : flush synchrone fiable sur beforeunload, pagehide, visibilitychange,
+  // transitions contrôlées (pdi:flush-active-project) et démontage du composant React (changement d'onglet).
   useEffect(()=>{
-    if(!authReady||!userUid||!recoveryChecked||recoveryCandidate||recoveryFailure)return;
-    const flush=()=>{
-      try{
-        const snapshot=buildProjectFileV474();
-        if(snapshot.model.nodes.length===0&&snapshot.model.segments.length===0)return;
-        const serialized=JSON.stringify(snapshot);
-        const previous=localStorage.getItem(AUTOSAVE_CURRENT_KEY);
-        if(previous&&previous!==serialized)localStorage.setItem(AUTOSAVE_PREVIOUS_KEY,previous);
-        localStorage.setItem(AUTOSAVE_CURRENT_KEY,serialized);
-      }catch{}
+    const flush = () => {
+      flushLatestSnapshotRef.current();
     };
-    const onVisibility=()=>{if(document.visibilityState==="hidden")flush();};
-    window.addEventListener("beforeunload",flush);
-    window.addEventListener("pagehide",flush);
-    document.addEventListener("visibilitychange",onVisibility);
-    return()=>{
-      window.removeEventListener("beforeunload",flush);
-      window.removeEventListener("pagehide",flush);
-      document.removeEventListener("visibilitychange",onVisibility);
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flush();
     };
-  },[authReady,userUid,recoveryChecked,recoveryCandidate,recoveryFailure,projectName,lines,nodes,segments,dimensions,cad2dEntities,cad2dLayers,projectSetup,viewport]);
+    window.addEventListener("beforeunload", flush);
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("pdi:flush-active-project", flush);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      flush();
+      window.removeEventListener("beforeunload", flush);
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("pdi:flush-active-project", flush);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   // ÉTAPE 5 : Passerelle d'injection Croquis/Scan A4-A3 -> Éditeur ISO via useIsoInjection
   useIsoInjection({
@@ -12178,12 +13004,16 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                             const h = 2.0;
                             const x = snapIsoV4(world.x, isoSnapStep);
                             const y = snapIsoV4(world.y, isoSnapStep);
-                            const polyEntity: Cad2dEntity = {
+                            const rectEntity: Cad2dEntity = {
                               id: `cad_carre_${Date.now()}`,
-                              type: "polygon",
+                              type: "rectangle",
+                              subType: "square",
                               layerId: "GENIE_CIVIL",
                               color: "#F43F5E",
                               lineWeight: 2,
+                              closed: true,
+                              visible: true,
+                              locked: false,
                               points: [
                                 { x, y },
                                 { x: x + w, y },
@@ -12191,12 +13021,13 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                                 { x, y: y + h },
                               ],
                               center: { x: x + w / 2, y: y + h / 2 },
+                              length: w,
                               width: w,
                               height: h,
-                              metadata: { intent: "draft", subType: "carre_trig", elevationZ: nodeZ || 0 },
+                              metadata: { intent: "draft", source: "rectangle", subType: "carre_trig", elevationZ: nodeZ || 0 },
                             };
-                            setCad2dEntitiesRaw(prev => [...prev, polyEntity]);
-                            setSelectedCad2dIds([polyEntity.id]);
+                            setCad2dEntities(prev => [...prev, rectEntity]);
+                            setSelectedCad2dIds([rectEntity.id]);
                             setStatusMessage("Carré 2D inséré avec 4 ancrages de coins");
                           }}
                           className="p-2 rounded-lg bg-slate-900 border border-slate-700/80 hover:border-rose-400 text-left flex flex-col justify-between transition-all group"
@@ -12214,12 +13045,15 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                             const h = 1.5;
                             const x = snapIsoV4(world.x, isoSnapStep);
                             const y = snapIsoV4(world.y, isoSnapStep);
-                            const polyEntity: Cad2dEntity = {
+                            const rectEntity: Cad2dEntity = {
                               id: `cad_rect_${Date.now()}`,
-                              type: "polygon",
+                              type: "rectangle",
                               layerId: "GENIE_CIVIL",
                               color: "#F43F5E",
                               lineWeight: 2,
+                              closed: true,
+                              visible: true,
+                              locked: false,
                               points: [
                                 { x, y },
                                 { x: x + w, y },
@@ -12227,12 +13061,13 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                                 { x, y: y + h },
                               ],
                               center: { x: x + w / 2, y: y + h / 2 },
+                              length: w,
                               width: w,
                               height: h,
-                              metadata: { intent: "draft", subType: "rectangle_trig", elevationZ: nodeZ || 0 },
+                              metadata: { intent: "draft", source: "rectangle", subType: "rectangle_trig", elevationZ: nodeZ || 0 },
                             };
-                            setCad2dEntitiesRaw(prev => [...prev, polyEntity]);
-                            setSelectedCad2dIds([polyEntity.id]);
+                            setCad2dEntities(prev => [...prev, rectEntity]);
+                            setSelectedCad2dIds([rectEntity.id]);
                             setStatusMessage("Rectangle 2D inséré avec 4 ancrages de coins");
                           }}
                           className="p-2 rounded-lg bg-slate-900 border border-slate-700/80 hover:border-rose-400 text-left flex flex-col justify-between transition-all group"
@@ -12252,10 +13087,13 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                             const y = snapIsoV4(world.y, isoSnapStep);
                             const triEntity: Cad2dEntity = {
                               id: `cad_tri_${Date.now()}`,
-                              type: "polygon",
+                              type: "triangle",
                               layerId: "GENIE_CIVIL",
                               color: "#F43F5E",
                               lineWeight: 2,
+                              closed: true,
+                              visible: true,
+                              locked: false,
                               points: [
                                 { x, y },
                                 { x: x + base, y },
@@ -12266,7 +13104,7 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                               height: height,
                               metadata: { intent: "draft", subType: "triangle_trig", elevationZ: nodeZ || 0 },
                             };
-                            setCad2dEntitiesRaw(prev => [...prev, triEntity]);
+                            setCad2dEntities(prev => [...prev, triEntity]);
                             setSelectedCad2dIds([triEntity.id]);
                             setStatusMessage("Triangle 2D inséré avec 3 sommets ancrables");
                           }}
@@ -12289,12 +13127,14 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                               layerId: "GENIE_CIVIL",
                               color: "#F43F5E",
                               lineWeight: 2,
+                              visible: true,
+                              locked: false,
                               center: { x, y },
                               radius: 1.0,
                               points: [{ x, y }],
                               metadata: { intent: "draft", subType: "cercle_trig", elevationZ: nodeZ || 0 },
                             };
-                            setCad2dEntitiesRaw(prev => [...prev, circleEntity]);
+                            setCad2dEntities(prev => [...prev, circleEntity]);
                             setSelectedCad2dIds([circleEntity.id]);
                             setStatusMessage("Cercle 2D inséré avec centre et quadrants ancrables");
                           }}

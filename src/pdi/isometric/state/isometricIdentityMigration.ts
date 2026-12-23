@@ -218,6 +218,10 @@ function hasNonEmptyCadContent(snapshot: Record<string, any>): boolean {
 
   const nodesCount = Array.isArray(model.nodes) ? model.nodes.length : 0;
   const segmentsCount = Array.isArray(model.segments) ? model.segments.length : 0;
+  const cad2dNestedCount =
+    model.cad2d && typeof model.cad2d === "object" && Array.isArray(model.cad2d.entities)
+      ? model.cad2d.entities.length
+      : 0;
   const cad2dInModel = Array.isArray(model.cad2dEntities) ? model.cad2dEntities.length : 0;
   const cad2dAtRoot = Array.isArray(snapshot.cad2dEntities) ? snapshot.cad2dEntities.length : 0;
   const cad2dInWorkspace =
@@ -226,8 +230,24 @@ function hasNonEmptyCadContent(snapshot: Record<string, any>): boolean {
     Array.isArray(snapshot.workspace.cad2dEntities)
       ? snapshot.workspace.cad2dEntities.length
       : 0;
+  const supportsCount = Array.isArray(model.supports) ? model.supports.length : 0;
+  const dimensionsCount = Array.isArray(model.dimensions) ? model.dimensions.length : 0;
+  const weldOverridesCount =
+    model.weldOverrides && typeof model.weldOverrides === "object" && !Array.isArray(model.weldOverrides)
+      ? Object.keys(model.weldOverrides).length
+      : 0;
 
-  return nodesCount > 0 || segmentsCount > 0 || cad2dInModel > 0 || cad2dAtRoot > 0 || cad2dInWorkspace > 0;
+  return (
+    nodesCount > 0 ||
+    segmentsCount > 0 ||
+    cad2dNestedCount > 0 ||
+    cad2dInModel > 0 ||
+    cad2dAtRoot > 0 ||
+    cad2dInWorkspace > 0 ||
+    supportsCount > 0 ||
+    dimensionsCount > 0 ||
+    weldOverridesCount > 0
+  );
 }
 
 function isValidIsometricSnapshotStructure(value: unknown): value is Record<string, any> {

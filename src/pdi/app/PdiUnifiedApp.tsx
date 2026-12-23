@@ -6,6 +6,7 @@
 // PATCH 007e — compact floating props landing restore
 import React, { useEffect, useMemo, useState } from "react";
 import { PDI_PATCH_VERSION } from "../pdiVersion";
+import { PDI_DEFAULT_PROJECT_SETUP } from "../isometric/engine/pdiTagging";
 
 // PATCH 017B : filet de securite. Une erreur d execution dans l editeur ISO
 // affichait une page totalement vide apres rechargement. On affiche desormais
@@ -250,11 +251,52 @@ const PDI_RENDERABLE_MODULES: PdiModule[] = [
 // l ecran Mes projets, avec sa propre sauvegarde locale.
 const PDI_PROJECT_INDEX_KEY = "pdi.projects.index.v1";
 
+/**
+ * LOT P0-1.3 — Déclenche un flush synchrone immédiat du projet actif avant tout changement d'onglet,
+ * démontage, navigation ou changement de compte afin d'éviter la perte des modifications < 700 ms.
+ */
+export function pdiFlushActiveProject(): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("pdi:flush-active-project"));
+    }
+  } catch {}
+}
+
+export function resolveScopedTabsStorageKeys(
+  ownerUid?: string | null,
+  explicitEnv?: Record<string, unknown>
+): { tabsKey: string; activeTabKey: string } {
+  const normalizedUid = typeof ownerUid === "string" ? ownerUid.trim() : "";
+  return {
+    tabsKey: resolveScopedStorageKey(
+      normalizedUid ? `${PDI_TABS_KEY}.user.${normalizedUid}` : PDI_TABS_KEY,
+      explicitEnv
+    ),
+    activeTabKey: resolveScopedStorageKey(
+      normalizedUid ? `${PDI_ACTIVE_TAB_KEY}.user.${normalizedUid}` : PDI_ACTIVE_TAB_KEY,
+      explicitEnv
+    ),
+  };
+}
+
+function resolveProjectIndexStorageKey(
+  explicitEnv?: Record<string, unknown>,
+  ownerUid?: string | null
+): string {
+  const normalizedUid = typeof ownerUid === "string" ? ownerUid.trim() : "";
+  const baseKey = normalizedUid ? `${PDI_PROJECT_INDEX_KEY}.user.${normalizedUid}` : PDI_PROJECT_INDEX_KEY;
+  return resolveScopedStorageKey(baseKey, explicitEnv);
+}
+
 type PdiProjectIndexEntry = { projectId: string; title: string; module: PdiModule; updatedAt: string };
 
-export function pdiReadProjectIndex(explicitEnv?: Record<string, unknown>): PdiProjectIndexEntry[] {
+export function pdiReadProjectIndex(
+  explicitEnv?: Record<string, unknown>,
+  ownerUid?: string | null
+): PdiProjectIndexEntry[] {
   try {
-    const scopedKey = resolveScopedStorageKey(PDI_PROJECT_INDEX_KEY, explicitEnv);
+    const scopedKey = resolveProjectIndexStorageKey(explicitEnv, ownerUid);
     const raw = window.localStorage.getItem(scopedKey);
     const parsed = raw ? JSON.parse(raw) : [];
     if (!Array.isArray(parsed)) return [];
@@ -262,66 +304,104 @@ export function pdiReadProjectIndex(explicitEnv?: Record<string, unknown>): PdiP
   } catch { return []; }
 }
 
-export function pdiWriteProjectIndex(entries: PdiProjectIndexEntry[], explicitEnv?: Record<string, unknown>) {
+export function pdiWriteProjectIndex(
+  entries: PdiProjectIndexEntry[],
+  explicitEnv?: Record<string, unknown>,
+  ownerUid?: string | null
+) {
   try {
-    const scopedKey = resolveScopedStorageKey(PDI_PROJECT_INDEX_KEY, explicitEnv);
+    const scopedKey = resolveProjectIndexStorageKey(explicitEnv, ownerUid);
     window.localStorage.setItem(scopedKey, JSON.stringify(entries));
   } catch {}
 }
 
 export function pdiUpsertProject(
   entry: { projectId: string; title: string; module: PdiModule },
-  explicitEnv?: Record<string, unknown>
+  explicitEnv?: Record<string, unknown>,
+  ownerUid?: string | null
 ) {
-  const list = pdiReadProjectIndex(explicitEnv);
+  const list = pdiReadProjectIndex(explicitEnv, ownerUid);
   const now = new Date().toISOString();
   const found = list.find((item) => item.projectId === entry.projectId);
   if (found) { found.title = entry.title; found.module = entry.module; found.updatedAt = now; }
   else list.push({ projectId: entry.projectId, title: entry.title, module: entry.module, updatedAt: now });
-  pdiWriteProjectIndex(list, explicitEnv);
+  pdiWriteProjectIndex(list, explicitEnv, ownerUid);
 }
 
-export function pdiRemoveProject(projectId: string, explicitEnv?: Record<string, unknown>) {
+export function pdiRemoveProject(
+  projectId: string,
+  explicitEnv?: Record<string, unknown>,
+  ownerUid?: string | null
+) {
   const inSandbox = isStagingSandboxMode(explicitEnv);
+  const normalizedUid = typeof ownerUid === "string" ? ownerUid.trim() : "";
   pdiWriteProjectIndex(
-    pdiReadProjectIndex(explicitEnv).filter((item) => item.projectId !== projectId),
-    explicitEnv
+    pdiReadProjectIndex(explicitEnv, ownerUid).filter((item) => item.projectId !== projectId),
+    explicitEnv,
+    ownerUid
   );
   try {
     const doomed: string[] = [];
+    const scopedSetupKey = normalizedUid
+      ? resolveScopedStorageKey(`pdi.projectSetup.v2.user.${normalizedUid}.project.${projectId}`, explicitEnv)
+      : null;
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
       if (!key) continue;
       if (inSandbox && !key.startsWith(SANDBOX_STORAGE_PREFIX)) continue;
       if (!inSandbox && key.startsWith(SANDBOX_STORAGE_PREFIX)) continue;
-      if (key.indexOf(".project." + projectId + ".") !== -1) doomed.push(key);
+      if (normalizedUid) {
+        if (
+          key.includes(`.user.${normalizedUid}.project.${projectId}.`) ||
+          (scopedSetupKey && key === scopedSetupKey)
+        ) {
+          doomed.push(key);
+        }
+      } else {
+        if (
+          key.indexOf(".project." + projectId + ".") !== -1 ||
+          key.endsWith(`.project.${projectId}`)
+        ) {
+          doomed.push(key);
+        }
+      }
     }
     doomed.forEach((key) => window.localStorage.removeItem(key));
   } catch {}
 }
 
-// PATCH 017E : sessions locales autosauvegardees par l editeur ISO.
-// Sert d ecran "Mes projets" reel au lieu d un espace vide.
-type PdiLocalSession = {
+// PATCH 017E & LOT P0-1 : sessions locales autosauvegardees par l editeur ISO/2D.
+// Inclut les projets purement 2D (rectangles, formes 2D, annotations, supports, cotes, fiche projet)
+// et isole strictement les sessions par ownerUid lorsque renseigne.
+export type PdiLocalSession = {
   key: string;
   name: string;
   nodes: number;
   segments: number;
+  cad2dEntities: number;
+  supports: number;
+  dimensions: number;
+  ownerUid?: string;
   updatedAt: string;
   // PATCH 017F2 : chaque sauvegarde sait a quel projet elle appartient.
   projectId: string;
   archive: boolean;
 };
 
-export function pdiListLocalSessions(explicitEnv?: Record<string, unknown>): PdiLocalSession[] {
+export function pdiListLocalSessions(
+  explicitEnv?: Record<string, unknown>,
+  ownerUid?: string | null
+): PdiLocalSession[] {
   const out: PdiLocalSession[] = [];
   const inSandbox = isStagingSandboxMode(explicitEnv);
+  const normalizedUid = typeof ownerUid === "string" ? ownerUid.trim() : "";
   const expectedPrefix = resolveScopedStorageKey("isometrie.autosave.", explicitEnv);
   try {
     for (let i = 0; i < window.localStorage.length; i++) {
       const key = window.localStorage.key(i);
       if (!key || key.indexOf(expectedPrefix) !== 0) continue;
       if (!inSandbox && key.startsWith(SANDBOX_STORAGE_PREFIX)) continue;
+      if (normalizedUid && !key.includes(`.user.${normalizedUid}.project.`)) continue;
       // PATCH 017F2 : les archives ".previous" ne sont plus listees. Elles
       // dupliquaient chaque projet et rendaient l ouverture ambigue.
       const isCurrent = key.slice(-8) === ".current";
@@ -331,9 +411,49 @@ export function pdiListLocalSessions(explicitEnv?: Record<string, unknown>): Pdi
       if (!raw) continue;
       try {
         const snap = JSON.parse(raw);
+        const snapOwnerUid =
+          typeof snap?.project?.ownerUid === "string" ? snap.project.ownerUid.trim() : "";
+        if (normalizedUid && snapOwnerUid && snapOwnerUid !== normalizedUid) continue;
+
         const nodes = Array.isArray(snap?.model?.nodes) ? snap.model.nodes.length : 0;
         const segments = Array.isArray(snap?.model?.segments) ? snap.model.segments.length : 0;
-        if (nodes === 0 && segments === 0) continue;
+        const cad2dEntities = Array.isArray(snap?.model?.cad2d?.entities)
+          ? snap.model.cad2d.entities.length
+          : Array.isArray(snap?.model?.cad2dEntities)
+            ? snap.model.cad2dEntities.length
+            : 0;
+        const supports = Array.isArray(snap?.model?.supports) ? snap.model.supports.length : 0;
+        const dimensions = Array.isArray(snap?.model?.dimensions) ? snap.model.dimensions.length : 0;
+        const weldOverridesCount =
+          snap?.model?.weldOverrides &&
+          typeof snap.model.weldOverrides === "object" &&
+          !Array.isArray(snap.model.weldOverrides)
+            ? Object.keys(snap.model.weldOverrides).length
+            : 0;
+        const rawSetup =
+          snap?.project?.projectSetup && typeof snap.project.projectSetup === "object"
+            ? snap.project.projectSetup
+            : null;
+        const hasCustomSetup = Boolean(
+          rawSetup &&
+            (rawSetup.projectName !== PDI_DEFAULT_PROJECT_SETUP.projectName ||
+              rawSetup.projectCode !== PDI_DEFAULT_PROJECT_SETUP.projectCode ||
+              rawSetup.client !== PDI_DEFAULT_PROJECT_SETUP.client ||
+              rawSetup.unit !== PDI_DEFAULT_PROJECT_SETUP.unit ||
+              rawSetup.standard !== PDI_DEFAULT_PROJECT_SETUP.standard ||
+              rawSetup.tagFormatName !== PDI_DEFAULT_PROJECT_SETUP.tagFormatName)
+        );
+        if (
+          nodes === 0 &&
+          segments === 0 &&
+          cad2dEntities === 0 &&
+          supports === 0 &&
+          dimensions === 0 &&
+          weldOverridesCount === 0 &&
+          !hasCustomSetup
+        ) {
+          continue;
+        }
         // PATCH 017F2 : identification du projet porteur de la sauvegarde.
         const marker = ".project.";
         const at = key.indexOf(marker);
@@ -344,6 +464,10 @@ export function pdiListLocalSessions(explicitEnv?: Record<string, unknown>): Pdi
           name: String(snap?.project?.name || "Projet isometrique"),
           nodes,
           segments,
+          cad2dEntities,
+          supports,
+          dimensions,
+          ownerUid: snapOwnerUid || undefined,
           updatedAt: String(snap?.project?.updatedAt || "").slice(0, 16).replace("T", " "),
           archive: isPrevious,
         });
@@ -362,17 +486,24 @@ export function pdiListLocalSessions(explicitEnv?: Record<string, unknown>): Pdi
 
 // PATCH 017F2 : une sauvegarde locale sans entree d index (plan dessine avant
 // 017F1, ou projet supprime de l index par erreur) devient un projet visible.
-function pdiAdoptOrphanSessions(): number {
+export function pdiAdoptOrphanSessions(
+  explicitEnv?: Record<string, unknown>,
+  ownerUid?: string | null
+): number {
   let added = 0;
   try {
-    const index = pdiReadProjectIndex();
-    pdiListLocalSessions().forEach((session) => {
+    const index = pdiReadProjectIndex(explicitEnv, ownerUid);
+    pdiListLocalSessions(explicitEnv, ownerUid).forEach((session) => {
       if (index.some((entry) => entry.projectId === session.projectId)) return;
-      pdiUpsertProject({
-        projectId: session.projectId,
-        title: session.name || "Projet isometrique",
-        module: "isometric",
-      });
+      pdiUpsertProject(
+        {
+          projectId: session.projectId,
+          title: session.name || "Projet isometrique",
+          module: "isometric",
+        },
+        explicitEnv,
+        ownerUid
+      );
       added += 1;
     });
   } catch {}
@@ -873,8 +1004,27 @@ export default function PdiUnifiedApp() {
   };
   const revokeLicenseKey = (id:string) => persistLicenseKeys(licenseKeys.map(k=>k.id===id?{...k,status:"revoked"}:k));
 
-  const [workspaceTabs, setWorkspaceTabs] = useState<PdiWorkspaceTab[]>(() => { try { return JSON.parse(window.localStorage.getItem(resolveScopedStorageKey(PDI_TABS_KEY)) || "[]"); } catch { return []; } });
-  const [activeTabId, setActiveTabId] = useState<string | null>(() => { try { return window.localStorage.getItem(resolveScopedStorageKey(PDI_ACTIVE_TAB_KEY)); } catch { return null; } });
+  const currentOwnerUid: string | null =
+    verifiedSession?.profile?.uid ||
+    supabaseAuthUserRef.current?.uid ||
+    (sandboxActive ? getSandboxSyntheticProfile().uid : null);
+  const currentOwnerUidRef = React.useRef<string | null>(currentOwnerUid);
+  currentOwnerUidRef.current = currentOwnerUid;
+
+  const [workspaceTabs, setWorkspaceTabs] = useState<PdiWorkspaceTab[]>(() => {
+    if (!currentOwnerUid) return [];
+    try {
+      const { tabsKey } = resolveScopedTabsStorageKeys(currentOwnerUid);
+      return JSON.parse(window.localStorage.getItem(tabsKey) || "[]");
+    } catch { return []; }
+  });
+  const [activeTabId, setActiveTabId] = useState<string | null>(() => {
+    if (!currentOwnerUid) return null;
+    try {
+      const { activeTabKey } = resolveScopedTabsStorageKeys(currentOwnerUid);
+      return window.localStorage.getItem(activeTabKey);
+    } catch { return null; }
+  });
   // PATCH 017E : dock d onglets de l editeur ISO.
   const [isoTabDockOpen, setIsoTabDockOpen] = useState(true);
   // Synchronisation de l'état du rail latéral gauche avec l'éditeur ISO
@@ -907,6 +1057,42 @@ export default function PdiUnifiedApp() {
   const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
   const activeWorkspaceTab = workspaceTabs.find((t) => t.id === activeTabId) || null;
   const activeProjectId = activeWorkspaceTab?.projectId || "default";
+
+  // LOT P0-1.5 : Isolation stricte entre comptes A et B en mémoire (sans supprimer les données stockées du compte sortant).
+  const lastScopedOwnerUidRef = React.useRef<string | null>(currentOwnerUid);
+  useEffect(() => {
+    if (lastScopedOwnerUidRef.current === currentOwnerUid) return;
+    lastScopedOwnerUidRef.current = currentOwnerUid;
+    setSelectedProjectIds([]);
+    setProjectSearchQuery("");
+    setRenamingTabId(null);
+    setRenameDraft("");
+    if (!currentOwnerUid) {
+      setWorkspaceTabs([]);
+      setActiveTabId(null);
+      return;
+    }
+    try {
+      const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(currentOwnerUid);
+      const rawTabs = window.localStorage.getItem(tabsKey);
+      const parsedTabs = rawTabs ? JSON.parse(rawTabs) : [];
+      const validTabs: PdiWorkspaceTab[] = Array.isArray(parsedTabs) ? parsedTabs : [];
+      const savedActiveId = window.localStorage.getItem(activeTabKey);
+      const validActiveId =
+        savedActiveId && validTabs.some((t) => t.id === savedActiveId)
+          ? savedActiveId
+          : validTabs[validTabs.length - 1]?.id || null;
+      setWorkspaceTabs(validTabs);
+      setActiveTabId(validActiveId);
+      // Adopte les sessions locales légitimes appartenant exclusivement à cet utilisateur
+      pdiAdoptOrphanSessions(undefined, currentOwnerUid);
+      setProjectsRefresh((v) => v + 1);
+    } catch {
+      setWorkspaceTabs([]);
+      setActiveTabId(null);
+    }
+  }, [currentOwnerUid]);
+
   const beginRenameTab = (tab: PdiWorkspaceTab) => { setRenamingTabId(tab.id); setRenameDraft(tab.title); };
   const commitRenameTab = (id: string) => {
     const cleaned = renameDraft.trim();
@@ -916,7 +1102,13 @@ export default function PdiUnifiedApp() {
     setWorkspaceTabs(tabs);
     persistTabs(tabs, activeTabId);
     const target = tabs.find((t) => t.id === id);
-    if (target) pdiUpsertProject({ projectId: target.projectId, title: cleaned, module: target.module });
+    if (target) {
+      pdiUpsertProject(
+        { projectId: target.projectId, title: cleaned, module: target.module },
+        undefined,
+        currentOwnerUidRef.current
+      );
+    }
     setProjectsRefresh((v) => v + 1);
   };
   // PATCH 017F1B : supprimer un projet doit aussi fermer ses onglets, sinon le
@@ -924,6 +1116,9 @@ export default function PdiUnifiedApp() {
   const closeTabsForProject = (projectId: string) => {
     const tabs = workspaceTabs.filter((t) => t.projectId !== projectId);
     if (tabs.length === workspaceTabs.length) return;
+    if (activeWorkspaceTab?.projectId !== projectId) {
+      pdiFlushActiveProject();
+    }
     const next = tabs[tabs.length - 1] || null;
     setWorkspaceTabs(tabs);
     setActiveTabId(next?.id || null);
@@ -1141,13 +1336,24 @@ export default function PdiUnifiedApp() {
   };
 
   const openProjectInTab = (entry: { projectId: string; title: string; module: PdiModule }) => {
+    pdiFlushActiveProject();
     const existing = workspaceTabs.find((t) => t.projectId === entry.projectId);
     if (existing) { switchTab(existing.id); return; }
     openModuleInTab(entry.module || "isometric", entry.title, entry.projectId);
   };
-  const persistTabs = (tabs: PdiWorkspaceTab[], id: string | null) => { try { window.localStorage.setItem(resolveScopedStorageKey(PDI_TABS_KEY), JSON.stringify(tabs)); if(id) window.localStorage.setItem(resolveScopedStorageKey(PDI_ACTIVE_TAB_KEY),id); } catch {} };
+  const persistTabs = (tabs: PdiWorkspaceTab[], id: string | null, explicitOwnerUid?: string | null) => {
+    try {
+      const owner = explicitOwnerUid !== undefined ? explicitOwnerUid : currentOwnerUidRef.current;
+      if (!owner) return;
+      const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(owner);
+      window.localStorage.setItem(tabsKey, JSON.stringify(tabs));
+      if (id) window.localStorage.setItem(activeTabKey, id);
+      else window.localStorage.removeItem(activeTabKey);
+    } catch {}
+  };
 
   const openModuleInTab = (module: PdiModule, title?: string, projectId?: string) => {
+    pdiFlushActiveProject();
     if (!tryEnterWorkspace(module)) {
       return;
     }
@@ -1161,19 +1367,33 @@ export default function PdiUnifiedApp() {
     const resolvedProjectId = projectId || `project-${Date.now().toString(36)}`;
     const next: PdiWorkspaceTab = { id, title: resolvedTitle, module: safeModule, projectId: resolvedProjectId, dirty: false, createdAt: new Date().toISOString() };
     const tabs = [...workspaceTabs, next]; setWorkspaceTabs(tabs); setActiveTabId(id); setActiveModule(safeModule); persistTabs(tabs,id);
-    pdiUpsertProject({ projectId: resolvedProjectId, title: resolvedTitle, module: safeModule });
+    pdiUpsertProject(
+      { projectId: resolvedProjectId, title: resolvedTitle, module: safeModule },
+      undefined,
+      currentOwnerUidRef.current
+    );
     setProjectsRefresh((v) => v + 1);
   };
   const switchTab = (id: string) => {
     const tab = workspaceTabs.find(t=>t.id===id);
     if(!tab) return;
+    pdiFlushActiveProject();
     if (!tryEnterWorkspace(tab.module)) return;
     const safeModule = getAuthorizedView(tab.module, authMode === "super_admin", "isometric") as PdiModule;
     setActiveTabId(id);
     setActiveModule(safeModule);
     persistTabs(workspaceTabs,id);
   };
-  const closeTab = (id: string) => { const tabs = workspaceTabs.filter(t=>t.id!==id); const next = tabs[tabs.length-1] || null; const safeModule = getAuthorizedView(next?.module || "home", authMode === "super_admin", "isometric") as PdiModule; setWorkspaceTabs(tabs); setActiveTabId(next?.id || null); setActiveModule(safeModule); persistTabs(tabs,next?.id || null); };
+  const closeTab = (id: string) => {
+    pdiFlushActiveProject();
+    const tabs = workspaceTabs.filter(t=>t.id!==id);
+    const next = tabs[tabs.length-1] || null;
+    const safeModule = getAuthorizedView(next?.module || "home", authMode === "super_admin", "isometric") as PdiModule;
+    setWorkspaceTabs(tabs);
+    setActiveTabId(next?.id || null);
+    setActiveModule(safeModule);
+    persistTabs(tabs,next?.id || null);
+  };
 
   // ÉTAPE 5 : Modal Nouveau Projet & Raccordement ISO
   const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
@@ -1234,12 +1454,19 @@ export default function PdiUnifiedApp() {
 
   // BLOC A4 & MIG-04-AUTH-01-FIX-02 : Déconnexion exclusive Supabase Auth verrouillant immédiatement le workspace
   const handleLogoutToHome = React.useCallback(async () => {
+    // LOT P0-1.3 & P0-1.5 : Flush synchrone du compte sortant avant réinitialisation en mémoire
+    pdiFlushActiveProject();
     neutralizeClarityOnLogoutOrExit({ stage: "auth", activeModule: "home" });
     verifiedSessionRef.current = null;
     supabaseAuthUserRef.current = null;
     authProviderRef.current = null;
     setAuthProvider(null);
     setVerifiedSession(null);
+    setWorkspaceTabs([]);
+    setActiveTabId(null);
+    setSelectedProjectIds([]);
+    setProjectSearchQuery("");
+    setRenamingTabId(null);
     purgeLocalAuthCaches();
     setAuthMode("guest");
     setAuthPageTab("login");
@@ -1259,11 +1486,13 @@ export default function PdiUnifiedApp() {
     const onNavigate = (event: Event) => {
       const detail = (event as CustomEvent<PdiModule | "landing" | "launcher" | "logout" | "landing_home" | string>).detail;
       if (detail === "landing" || detail === "portal" || detail === "commercial" || detail === "landing_home") {
+        pdiFlushActiveProject();
         setStage("landing");
         try { window.location.hash = "landing"; } catch {}
         return;
       }
       if (detail === "auth" || detail === "login") {
+        pdiFlushActiveProject();
         const effectiveUser = getEffectiveAuthUser();
         const isPending =
           verifiedSessionRef.current?.status === "pending_activation" &&
@@ -1277,6 +1506,7 @@ export default function PdiUnifiedApp() {
         void handleLogoutToHome();
         return;
       }
+      pdiFlushActiveProject();
       tryEnterWorkspace(typeof detail === "string" ? detail : "home");
     };
     window.addEventListener("pdi:navigate", onNavigate as EventListener);
@@ -1316,11 +1546,17 @@ export default function PdiUnifiedApp() {
     }
 
     const clearToGuestUnauthenticated = (alertMessage?: string) => {
+      pdiFlushActiveProject();
       supabaseAuthUserRef.current = null;
       authProviderRef.current = null;
       setAuthProvider(null);
       verifiedSessionRef.current = null;
       setVerifiedSession(null);
+      setWorkspaceTabs([]);
+      setActiveTabId(null);
+      setSelectedProjectIds([]);
+      setProjectSearchQuery("");
+      setRenamingTabId(null);
       authReadyRef.current = true;
       setAuthReady(true);
       purgeLocalAuthCaches();
@@ -1366,6 +1602,12 @@ export default function PdiUnifiedApp() {
       onSessionVerified: (verified, event) => {
         if (passwordRecoveryActiveRef.current) {
           return;
+        }
+        if (
+          verifiedSessionRef.current?.profile?.uid &&
+          verifiedSessionRef.current.profile.uid !== verified.profile.uid
+        ) {
+          pdiFlushActiveProject();
         }
         authProviderRef.current = "supabase";
         setAuthProvider("supabase");
@@ -1504,6 +1746,7 @@ export default function PdiUnifiedApp() {
     pdiPrevModule017K = activeModule;
   }, [activeModule]);
   const pdiGoBack017K = () => {
+    pdiFlushActiveProject();
     const prev = PDI_NAV_STACK_017K.pop();
     setActiveModule((prev && prev !== activeModule ? prev : "home") as PdiModule);
   };
@@ -1514,6 +1757,12 @@ export default function PdiUnifiedApp() {
     isSuper: boolean,
     meta?: { provider: "supabase"; emailVerified: boolean; authUser: SupabaseClientAuthUser }
   ) => {
+    if (
+      verifiedSessionRef.current?.profile?.uid &&
+      verifiedSessionRef.current.profile.uid !== profile.uid
+    ) {
+      pdiFlushActiveProject();
+    }
     if (!isStagingSandboxMode()) {
       if (meta?.provider !== "supabase") {
         setAuthMode("guest");
@@ -1900,6 +2149,7 @@ export default function PdiUnifiedApp() {
                 transition: "all 0.15s ease",
               }}
               onClick={() => {
+                pdiFlushActiveProject();
                 setActiveModule("projects");
                 setIsoTabDockOpen(false);
               }}
@@ -1925,6 +2175,7 @@ export default function PdiUnifiedApp() {
                 }}
                 onClick={() => {
                   if (window.confirm("Fermer tous les plans ouverts ?")) {
+                    pdiFlushActiveProject();
                     setWorkspaceTabs([]);
                     setActiveTabId(null);
                     setActiveModule("home");
@@ -2038,8 +2289,8 @@ export default function PdiUnifiedApp() {
           +
         </button>
       </div>
-      {/* PATCH 017F1 : remontage propre du moteur a chaque changement de projet. */}
-      <div key={activeProjectId} style={{ width: "100%", height: "100%" }}>
+      {/* PATCH 017F1 & LOT P0-1.5 : remontage propre du moteur a chaque changement de compte ou de projet. */}
+      <div key={`${currentOwnerUid || "anon"}::${activeProjectId}`} style={{ width: "100%", height: "100%" }}>
         <PdiIsometricEditor projectId={activeProjectId} />
       </div>
     </PdiModuleErrorBoundary>
@@ -2185,17 +2436,17 @@ export default function PdiUnifiedApp() {
                 </div>
                 <div style={{ color: '#A1A1AA', fontSize: 10, fontFamily: 'monospace', marginTop: 2 }}>{pdiUserProfile.email} • Version active • Tout implémenté</div>
               </div>
-              <button onClick={()=>{setActiveModule("home"); setAccountMenuOpen(false);}}>Accueil Application</button>
-              <button onClick={()=>{setStage("landing"); try { window.location.hash = "landing"; } catch {} setAccountMenuOpen(false);}} style={{ color: "#FB923C", fontWeight: 800 }}>🌐 Page Commerciale (Vitrine)</button>
+              <button onClick={()=>{pdiFlushActiveProject(); setActiveModule("home"); setAccountMenuOpen(false);}}>Accueil Application</button>
+              <button onClick={()=>{pdiFlushActiveProject(); setStage("landing"); try { window.location.hash = "landing"; } catch {} setAccountMenuOpen(false);}} style={{ color: "#FB923C", fontWeight: 800 }}>🌐 Page Commerciale (Vitrine)</button>
               {authMode === "super_admin" && (
-                <button onClick={()=>{setActiveModule("super_admin_console"); setAccountMenuOpen(false);}} style={{ color: "#FFFFFF", fontWeight: 900 }}>⚡ Super Admin Console</button>
+                <button onClick={()=>{pdiFlushActiveProject(); setActiveModule("super_admin_console"); setAccountMenuOpen(false);}} style={{ color: "#FFFFFF", fontWeight: 900 }}>⚡ Super Admin Console</button>
               )}
-              <button onClick={()=>{setActiveModule("profile"); setAccountMenuOpen(false);}}>Voir profil</button>
-              <button onClick={()=>{setActiveModule("projects"); setAccountMenuOpen(false);}}>Mes projets</button>
-              <button onClick={()=>{setActiveModule("subscription"); setAccountMenuOpen(false);}}>Abonnement</button>
+              <button onClick={()=>{pdiFlushActiveProject(); setActiveModule("profile"); setAccountMenuOpen(false);}}>Voir profil</button>
+              <button onClick={()=>{pdiFlushActiveProject(); setActiveModule("projects"); setAccountMenuOpen(false);}}>Mes projets</button>
+              <button onClick={()=>{pdiFlushActiveProject(); setActiveModule("subscription"); setAccountMenuOpen(false);}}>Abonnement</button>
               <button onClick={()=>{setFeedbackModalOpen(true); setAccountMenuOpen(false);}}>★ Retour Expérience</button>
               {authMode === "super_admin" && (
-                <button onClick={()=>{setActiveModule("license_keys"); setAccountMenuOpen(false);}}>Clés SaaS</button>
+                <button onClick={()=>{pdiFlushActiveProject(); setActiveModule("license_keys"); setAccountMenuOpen(false);}}>Clés SaaS</button>
               )}
               <button className="pdi-menu-logout" onClick={handleLogoutToHome} style={{ color: "#f87171", borderTop: "1px solid rgba(248,113,113,0.2)", marginTop: "4px", paddingTop: "6px" }}>⎋ Déconnexion</button>
             </div>
@@ -2292,7 +2543,10 @@ export default function PdiUnifiedApp() {
           >
             <button
               type="button"
-              onClick={() => setActiveModule("home")}
+              onClick={() => {
+                pdiFlushActiveProject();
+                setActiveModule("home");
+              }}
               style={{
                 background: "none",
                 border: "none",
@@ -2357,11 +2611,14 @@ export default function PdiUnifiedApp() {
               <button
                 key={item.id}
                 className={isActive ? "active" : ""}
-                onClick={() =>
-                  item.id === "home"
-                    ? setActiveModule("home")
-                    : openModuleInTab(item.id, item.title)
-                }
+                onClick={() => {
+                  if (item.id === "home") {
+                    pdiFlushActiveProject();
+                    setActiveModule("home");
+                  } else {
+                    openModuleInTab(item.id, item.title);
+                  }
+                }}
                 title={item.title}
                 style={{
                   borderColor: isActive ? theme.color : "rgba(255,255,255,0.08)",
@@ -2568,7 +2825,8 @@ export default function PdiUnifiedApp() {
 
         {/* Écran "Mes projets" avec barre de recherche, sélection multiple & suppression groupée */}
         {activeModule === "projects" && (() => {
-          const allProjects = pdiReadProjectIndex();
+          const allProjects = pdiReadProjectIndex(undefined, currentOwnerUid);
+          const localSessions = pdiListLocalSessions(undefined, currentOwnerUid);
           const filteredProjects = allProjects.filter((entry) => {
             if (!projectSearchQuery.trim()) return true;
             const q = projectSearchQuery.toLowerCase().trim();
@@ -2685,7 +2943,7 @@ export default function PdiUnifiedApp() {
                       }).then((ok) => {
                         if (!ok) return;
                         selectedProjectIds.forEach((id) => {
-                          pdiRemoveProject(id);
+                          pdiRemoveProject(id, undefined, currentOwnerUid);
                           closeTabsForProject(id);
                         });
                         setSelectedProjectIds([]);
@@ -2800,7 +3058,7 @@ export default function PdiUnifiedApp() {
                             destructive: true,
                           }).then((ok) => {
                             if (!ok) return;
-                            pdiRemoveProject(entry.projectId);
+                            pdiRemoveProject(entry.projectId, undefined, currentOwnerUid);
                             closeTabsForProject(entry.projectId);
                             setSelectedProjectIds((prev) => prev.filter((id) => id !== entry.projectId));
                             setProjectsRefresh((v) => v + 1);
@@ -2816,12 +3074,12 @@ export default function PdiUnifiedApp() {
 
               <p style={{ marginTop: 20 }}>Sauvegardes locales détectées sur ce poste :</p>
               <div style={{ display: "grid", gap: 8, marginTop: 14 }}>
-                {pdiListLocalSessions().length === 0 && (
+                {localSessions.length === 0 && (
                   <span style={{ color: "#71717A", fontWeight: 800 }}>
-                    Aucune session enregistrée pour le moment. Dessinez un tronçon dans l'éditeur ISO : la sauvegarde locale est automatique.
+                    Aucune session enregistrée pour le moment. Dessinez un élément 2D ou un tronçon dans l'éditeur : la sauvegarde locale est automatique.
                   </span>
                 )}
-                {pdiListLocalSessions().map((session) => (
+                {localSessions.map((session) => (
                   <div
                     key={session.key}
                     style={{
@@ -2838,6 +3096,8 @@ export default function PdiUnifiedApp() {
                     <b style={{ color: "#FFFFFF" }}>{session.name}</b>
                     <span style={{ color: "#E4E4E7", fontWeight: 900, fontSize: 11 }}>
                       {session.nodes} noeuds · {session.segments} tronçons
+                      {session.cad2dEntities > 0 ? ` · ${session.cad2dEntities} entités 2D` : ""}
+                      {session.supports > 0 ? ` · ${session.supports} supports` : ""}
                     </span>
                     <span style={{ color: "#A1A1AA", fontSize: 11, fontWeight: 800 }}>{session.updatedAt}</span>
                     <span style={{ color: "#71717A", fontSize: 10, fontWeight: 800, textTransform: "uppercase" }}>
@@ -2868,7 +3128,7 @@ export default function PdiUnifiedApp() {
                   type="button"
                   className="pdi-start-primary"
                   onClick={() => {
-                    const added = pdiAdoptOrphanSessions();
+                    const added = pdiAdoptOrphanSessions(undefined, currentOwnerUid);
                     setProjectsRefresh((v) => v + 1);
                     void pdiAlert(
                       added > 0
