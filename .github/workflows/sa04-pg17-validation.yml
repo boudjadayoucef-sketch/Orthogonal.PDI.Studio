@@ -1,4 +1,4 @@
-name: SA-04 Lot 02 FIX-01 — PostgreSQL 17 Native Validation
+name: SA-04 Lot 05 FIX-04 — PostgreSQL 17 Native Validation
 
 on:
   workflow_dispatch:
@@ -8,6 +8,9 @@ on:
       - 'docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql'
       - 'src/security/tests/sa04SettingsAndCountries.spec.ts'
       - 'src/security/tests/sa04Postgres17Native.spec.ts'
+      - 'supabase/migrations/20261223000100_sa04_lot05_fix04_atomic_storage_quota_accounting.sql'
+      - 'src/security/tests/sa04StorageQuotaPostgres17Native.spec.ts'
+      - 'src/db/supabaseSchema.ts'
       - '.github/workflows/sa04-pg17-validation.yml'
   pull_request:
     branches: [ main ]
@@ -15,6 +18,9 @@ on:
       - 'docs/migrations/SA-04_LOT02_FIX01_ATOMIC_SETTINGS_AND_CONCURRENCY.sql'
       - 'src/security/tests/sa04SettingsAndCountries.spec.ts'
       - 'src/security/tests/sa04Postgres17Native.spec.ts'
+      - 'supabase/migrations/20261223000100_sa04_lot05_fix04_atomic_storage_quota_accounting.sql'
+      - 'src/security/tests/sa04StorageQuotaPostgres17Native.spec.ts'
+      - 'src/db/supabaseSchema.ts'
       - '.github/workflows/sa04-pg17-validation.yml'
 
 permissions:
@@ -176,6 +182,33 @@ jobs:
           } >> artifacts/sa04-pg17-validation.log
 
           npx vitest run src/security/tests/sa04Postgres17Native.spec.ts --reporter=verbose 2>&1 | \
+            sed -E 's#postgres://[^@[:space:]]+@#postgres://[REDACTED]@#g' | \
+            tee -a artifacts/sa04-pg17-validation.log
+
+      - name: Verify SA-04 LOT05 FIX-04 migration and native test wiring
+        run: |
+          set -euo pipefail
+          FIX04_SQL="supabase/migrations/20261223000100_sa04_lot05_fix04_atomic_storage_quota_accounting.sql"
+          FIX04_TEST="src/security/tests/sa04StorageQuotaPostgres17Native.spec.ts"
+          test -s "${FIX04_SQL}"
+          test -s "${FIX04_TEST}"
+          grep -Fq 'SA04_LOT05_FIX04_MIGRATION_FILE' src/db/supabaseSchema.ts
+          grep -Fq '20261223000100_sa04_lot05_fix04_atomic_storage_quota_accounting.sql' src/db/supabaseSchema.ts
+          grep -Fq 'ALL_SUPABASE_MIGRATION_FILES' "${FIX04_TEST}"
+          grep -Fq 'SA04_PG17_STRICT' "${FIX04_TEST}"
+          echo "FIX-04 migration, ordered migration registry, and strict native PostgreSQL 17 suite are present."
+
+      - name: Run SA-04 LOT05 FIX-04 native PostgreSQL 17 multi-session suite (20 scenarios)
+        env:
+          SA04_PG17_STRICT: "1"
+        run: |
+          set -euo pipefail
+          {
+            echo ""
+            echo "=== SA-04 LOT05 FIX-04 NATIVE POSTGRESQL 17 MULTI-SESSION SUITE ==="
+          } >> artifacts/sa04-pg17-validation.log
+
+          npx vitest run src/security/tests/sa04StorageQuotaPostgres17Native.spec.ts --reporter=verbose 2>&1 | \
             sed -E 's#postgres://[^@[:space:]]+@#postgres://[REDACTED]@#g' | \
             tee -a artifacts/sa04-pg17-validation.log
 
