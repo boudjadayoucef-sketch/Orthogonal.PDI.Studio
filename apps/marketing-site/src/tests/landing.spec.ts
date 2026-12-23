@@ -64,9 +64,10 @@ describe("LP-03 — Portail Landing React Orthogonal PD&I Studio", () => {
     expect(BOQ_ROWS).toHaveLength(4);
     expect(ASME_CARDS).toHaveLength(3);
     expect(PRICING_TIERS.map((t) => t.price)).toEqual([
-      "€19–29",
-      "€49–79",
-      "€129–249",
+      "$10",
+      "$20",
+      "$65",
+      "$149",
       "Custom",
     ]);
   });
@@ -270,7 +271,7 @@ describe("LP-03 — Portail Landing React Orthogonal PD&I Studio", () => {
       })
     );
     expect(noticeHtml).toContain('id="commercialNoticeModal"');
-    expect(noticeHtml).toContain("Pro Plan (€49–79 / user / mo)");
+    expect(noticeHtml).toContain("Pro Plan ($65 / month)");
     expect(noticeHtml).toContain('data-integration-status="placeholder_unwired"');
   });
 });

@@ -567,44 +567,65 @@ export const PRICING_COPY = {
 
 export const PRICING_TIERS: readonly PricingTier[] = [
   {
-    id: "starter",
-    name: { en: "Starter", fr: "Starter" },
-    price: "€19–29",
-    unit: "/ user / mo",
+    id: "student",
+    name: { en: "Student", fr: "Student" },
+    price: "$10",
+    unit: "/ month",
     features: [
       {
-        en: "Browser 2D & Isometric drafting",
-        fr: "Dessin 2D & Isométrique sur navigateur",
+        en: "Built for process & mechanical engineering students",
+        fr: "Conçu pour les étudiants en génie des procédés & mécanique",
       },
       {
-        en: "Standard pipe & valve catalogs",
-        fr: "Catalogues standards tubes & vannes",
+        en: "Browser 2D & ASME isometric piping drafting",
+        fr: "Dessin 2D & isométrique ASME sur navigateur",
       },
       {
-        en: "Basic MTO / BOQ CSV & PDF export",
-        fr: "Export MTO / BOQ de base (CSV & PDF)",
+        en: "P&ID schematics & standard pipe catalogs",
+        fr: "Schémas P&ID & catalogues standards de tubes",
+      },
+    ],
+    ctaLabel: { en: "Get Started", fr: "Démarrer" },
+  },
+  {
+    id: "starter",
+    name: { en: "Starter", fr: "Starter" },
+    price: "$20",
+    unit: "/ month",
+    features: [
+      {
+        en: "For independent engineers and piping drafters",
+        fr: "Pour ingénieurs indépendants et projeteurs tuyauterie",
+      },
+      {
+        en: "Browser isometric piping & P&ID drafting",
+        fr: "Dessin isométrique tuyauterie & P&ID sur navigateur",
+      },
+      {
+        en: "Automated BOQ / MTO CSV & PDF exports",
+        fr: "Exports BOQ / MTO automatisés (CSV & PDF)",
       },
     ],
     ctaLabel: { en: "Get Started", fr: "Démarrer" },
   },
   {
     id: "pro",
-    name: { en: "Pro • Recommended", fr: "Pro • Recommended" },
-    price: "€49–79",
-    unit: "/ user / mo",
+    name: { en: "Pro • Recommended", fr: "Pro • Recommandé" },
+    price: "$65",
+    unit: "/ month",
     featured: true,
     features: [
       {
-        en: "Full Sketch-to-Iso conversion",
-        fr: "Conversion complète Croquis → Iso",
+        en: "Full Sketch-to-ISO conversion",
+        fr: "Conversion complète Sketch-to-ISO",
       },
       {
-        en: "3D Piping & Skid spatial modeling",
-        fr: "Modélisation 3D tuyauterie & skids",
+        en: "3D spatial piping & support modeling",
+        fr: "Modélisation 3D spatiale tuyauterie & supports",
       },
       {
-        en: "ASME B31.3 / B31.8 / B31.12 validation",
-        fr: "Validation ASME B31.3 / B31.8 / B31.12",
+        en: "ASME B31.3, B31.8 & B31.12 validation",
+        fr: "Validation ASME B31.3, B31.8 & B31.12",
       },
     ],
     ctaLabel: { en: "Choose Plan", fr: "Choisir l'offre" },
@@ -612,40 +633,40 @@ export const PRICING_TIERS: readonly PricingTier[] = [
   {
     id: "team",
     name: { en: "Team", fr: "Team" },
-    price: "€129–249",
-    unit: "/ team / mo",
+    price: "$149",
+    unit: "/ month",
     features: [
       {
-        en: "Multi-user project workspaces",
-        fr: "Espaces projets multi-utilisateurs",
+        en: "Multi-user project workspaces for engineering offices",
+        fr: "Espaces projets multi-utilisateurs pour bureaux d'études",
       },
       {
-        en: "Shared corporate BPU / Price Books",
-        fr: "Bordereaux de prix (BPU) partagés",
+        en: "Shared corporate BPU / Price Books & catalogs",
+        fr: "Bordereaux de prix (BPU) et catalogues partagés",
       },
       {
-        en: "Integrated tender cost estimation",
-        fr: "Chiffrage intégré des appels d'offres",
+        en: "Integrated tender BOQ & cost estimation",
+        fr: "Chiffrage intégré des appels d'offres et métrés",
       },
     ],
     ctaLabel: { en: "Subscribe", fr: "Accéder au Studio" },
   },
   {
     id: "enterprise",
-    name: { en: "Enterprise", fr: "Enterprise" },
+    name: { en: "EPC / Enterprise", fr: "EPC / Entreprise" },
     price: "Custom",
     features: [
       {
-        en: "Dedicated multi-tenant isolation",
-        fr: "Isolation multi-tenant dédiée",
+        en: "Dedicated multi-tenant isolation & security",
+        fr: "Isolation multi-tenant dédiée & sécurité avancée",
       },
       {
-        en: "Custom company normative libraries",
-        fr: "Bibliothèques normatives sur mesure",
+        en: "Custom company normative libraries & ERP integration",
+        fr: "Bibliothèques normatives sur mesure & intégration ERP",
       },
       {
-        en: "Full audit trail & priority SLA",
-        fr: "Journal d'audit complet & support SLA",
+        en: "Full audit trail & priority enterprise SLA",
+        fr: "Journal d'audit complet & support SLA prioritaire",
       },
     ],
     ctaLabel: { en: "Access SaaS Portal", fr: "Accéder au Portail" },
@@ -731,8 +752,8 @@ export const FAQ_ITEMS: readonly FaqItem[] = [
       fr: "Quels sont les tarifs des abonnements SaaS d'Orthogonal PD&I Studio ?",
     },
     answer: {
-      en: "Orthogonal PD&I Studio offers three transparent monthly SaaS plans: Student ($10/month) for process and mechanical engineering students, Starter ($30/month) for independent engineers and drafters needing browser isometric drafting and BOQ exports, and Pro ($45/month) adding full Sketch-to-ISO conversion, 3D spatial modeling, and ASME B31.3, B31.8, and B31.12 validation.",
-      fr: "Orthogonal PD&I Studio propose trois formules SaaS mensuelles transparentes : Student (10 $/mois) pour les étudiants en génie des procédés et mécanique, Starter (30 $/mois) pour les ingénieurs indépendants et projeteurs (tracé isométrique navigateur et exports BOQ), et Pro (45 $/mois) incluant la conversion Sketch-to-ISO complète, la modélisation 3D spatiale et la validation ASME B31.3, B31.8 et B31.12.",
+      en: "Orthogonal PD&I Studio offers five transparent SaaS plans: Student ($10/month) for process and mechanical engineering students, Starter ($20/month) for independent engineers and drafters needing browser isometric drafting and BOQ exports, Pro ($65/month) adding full Sketch-to-ISO conversion, 3D spatial modeling, and ASME B31.3, B31.8, and B31.12 validation, Team ($149/month) for collaborative engineering offices, and EPC / Enterprise (custom quote) for large industrial deployments.",
+      fr: "Orthogonal PD&I Studio propose cinq formules SaaS transparentes : Student (10 $/mois) pour les étudiants en génie des procédés et mécanique, Starter (20 $/mois) pour les ingénieurs indépendants et projeteurs (tracé isométrique navigateur et exports BOQ), Pro (65 $/mois) incluant la conversion Sketch-to-ISO complète, la modélisation 3D spatiale et la validation ASME B31.3, B31.8 et B31.12, Team (149 $/mois) pour les bureaux d'études collaboratifs, et EPC / Entreprise (sur devis) pour les grands déploiements industriels.",
     },
   },
 ];
@@ -830,10 +851,22 @@ export const NOTICE_MODAL_COPY: Record<
   NoticeTopic,
   { title: LocalizedText; body: LocalizedText; targetSection?: SectionId; targetLabel?: LocalizedText }
 > = {
+  student: {
+    title: {
+      en: "Student Plan ($10 / month)",
+      fr: "Offre Student (10 $ / mois)",
+    },
+    body: {
+      en: "SaaS authentication handoff is currently disabled by environment configuration (VITE_SAAS_HANDOFF_ENABLED or VITE_SAAS_APP_URL). Enable a validated SaaS URL to connect this action.",
+      fr: "Le raccordement vers l'authentification SaaS est actuellement désactivé par configuration (VITE_SAAS_HANDOFF_ENABLED ou VITE_SAAS_APP_URL). Activez une URL SaaS validée pour activer cet accès.",
+    },
+    targetSection: "studio-live",
+    targetLabel: { en: "Review Studio Capabilities", fr: "Revoir les capacités du Studio" },
+  },
   starter: {
     title: {
-      en: "Starter Plan (€19–29 / user / mo)",
-      fr: "Offre Starter (€19–29 / user / mo)",
+      en: "Starter Plan ($20 / month)",
+      fr: "Offre Starter (20 $ / mois)",
     },
     body: {
       en: "SaaS authentication handoff is currently disabled by environment configuration (VITE_SAAS_HANDOFF_ENABLED or VITE_SAAS_APP_URL). Enable a validated SaaS URL to connect this action.",
@@ -844,8 +877,8 @@ export const NOTICE_MODAL_COPY: Record<
   },
   pro: {
     title: {
-      en: "Pro Plan (€49–79 / user / mo)",
-      fr: "Offre Pro (€49–79 / user / mo)",
+      en: "Pro Plan ($65 / month)",
+      fr: "Offre Pro (65 $ / mois)",
     },
     body: {
       en: "SaaS authentication handoff is currently disabled by environment configuration (VITE_SAAS_HANDOFF_ENABLED or VITE_SAAS_APP_URL). Explore the ASME deterministic specifications below in the meantime.",
@@ -856,8 +889,8 @@ export const NOTICE_MODAL_COPY: Record<
   },
   team: {
     title: {
-      en: "Team Plan (€129–249 / team / mo)",
-      fr: "Offre Team (€129–249 / team / mo)",
+      en: "Team Plan ($149 / month)",
+      fr: "Offre Team (149 $ / mois)",
     },
     body: {
       en: "SaaS authentication handoff is currently disabled by environment configuration (VITE_SAAS_HANDOFF_ENABLED or VITE_SAAS_APP_URL). No payment or form submission runs on this static site.",
@@ -868,8 +901,8 @@ export const NOTICE_MODAL_COPY: Record<
   },
   enterprise: {
     title: {
-      en: "Enterprise Architecture (Custom)",
-      fr: "Architecture Enterprise (Custom)",
+      en: "EPC / Enterprise (Custom Quote)",
+      fr: "EPC / Entreprise (Sur devis)",
     },
     body: {
       en: "SaaS authentication handoff is currently disabled by environment configuration (VITE_SAAS_HANDOFF_ENABLED or VITE_SAAS_APP_URL).",

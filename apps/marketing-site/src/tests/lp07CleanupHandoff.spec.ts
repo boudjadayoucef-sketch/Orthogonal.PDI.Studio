@@ -130,11 +130,12 @@ describe("LP-07 — Functional Cleanup, Footer Simplification & SaaS Handoff", (
     expect(pricingHtml).not.toContain("returnTo=");
     expect(pricingHtml).not.toContain(".invalid");
 
-    // Tarifs inchangés
+    // Tarifs alignés Student / Starter / Pro / Team / EPC Enterprise
     expect(PRICING_TIERS.map((t) => t.price)).toEqual([
-      "€19–29",
-      "€49–79",
-      "€129–249",
+      "$10",
+      "$20",
+      "$65",
+      "$149",
       "Custom",
     ]);
   });

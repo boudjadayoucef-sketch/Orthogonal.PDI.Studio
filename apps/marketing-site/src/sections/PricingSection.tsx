@@ -42,7 +42,9 @@ export function PricingSection({
                   {pickText(tier.name, language)}
                 </h3>
                 <div className="oe-tier-price">
-                  {tier.price}{" "}
+                  {tier.price === "Custom" && language === "fr"
+                    ? "Sur devis"
+                    : tier.price}{" "}
                   {tier.unit ? (
                     <span className="oe-tier-unit">{tier.unit}</span>
                   ) : null}

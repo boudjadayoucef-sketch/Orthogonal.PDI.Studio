@@ -1376,15 +1376,15 @@
 
 .oe-marketing-root .oe-pricing-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 20px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 16px;
 }
 
 .oe-marketing-root .oe-price-card {
   background-color: var(--oe-white);
   border: 1px solid var(--oe-slate-300);
   border-radius: 8px;
-  padding: 28px 22px;
+  padding: 24px 18px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -1719,6 +1719,13 @@
 /* =====================================================================
  * RESPONSIVE BREAKPOINTS (TABLET, LAPTOP, MOBILE)
  * ===================================================================== */
+@media (max-width: 1320px) {
+  .oe-marketing-root .oe-pricing-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+  }
+}
+
 @media (max-width: 1120px) {
   .oe-marketing-root .oe-container {
     padding-left: 0;

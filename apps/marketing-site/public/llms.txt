@@ -30,8 +30,10 @@
 
 ## SaaS Pricing Plans
 - **Student**: $10 / month — Designed for process and mechanical engineering students learning ASME isometric piping and P&ID drafting in the browser.
-- **Starter**: $30 / month — Browser 2D & isometric piping drafting, standard pipe and valve catalogs, and automated BOQ / MTO CSV & PDF export for independent engineers and drafters.
-- **Pro**: $45 / month — Full Sketch-to-ISO conversion, 3D piping and skid spatial modeling, and full deterministic ASME B31.3 / B31.8 / B31.12 validation.
+- **Starter**: $20 / month — Browser 2D & isometric piping drafting, standard pipe and valve catalogs, and automated BOQ / MTO CSV & PDF export for independent engineers and drafters.
+- **Pro**: $65 / month — Full Sketch-to-ISO conversion, 3D piping and skid spatial modeling, and full deterministic ASME B31.3 / B31.8 / B31.12 validation.
+- **Team**: $149 / month — Multi-user project workspaces, shared corporate BPU / price books, and integrated tender cost estimation for collaborative engineering offices.
+- **EPC / Enterprise**: Custom quote — Dedicated multi-tenant isolation, custom company normative libraries, full audit trail, and priority SLA for large EPC contractors and industrial enterprises.
 
 ## Key Links
 - [Marketing Homepage](https://orthogonal-pdi-marketing.vercel.app/): Full product overview, live interface captures, ASME standards, pricing, and FAQ.

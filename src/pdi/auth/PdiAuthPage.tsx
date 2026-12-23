@@ -143,95 +143,142 @@ export async function executeSupabaseExclusivePasswordRecoveryUpdate(
 
 export const LOGIN_EMAIL_PLACEHOLDER = "Adresse e-mail" as const;
 
+export const EUROPEAN_COUNTRY_CODES = new Set<string>([
+  "AD", "AL", "AT", "BA", "BE", "BG", "BY", "CH", "CY", "CZ",
+  "DE", "DK", "EE", "ES", "FI", "FR", "GB", "GR", "HR", "HU",
+  "IE", "IS", "IT", "LI", "LT", "LU", "LV", "MC", "MD", "ME",
+  "MK", "MT", "NL", "NO", "PL", "PT", "RO", "RS", "SE", "SI",
+  "SK", "SM", "UA", "VA", "XK",
+]);
+
+export type PdiAuthOfferCurrency = "DZD" | "EUR" | "USD";
+
+export function resolveAuthOfferCurrency(countryCode?: string | null): PdiAuthOfferCurrency {
+  const normalized = (countryCode || "").trim().toUpperCase();
+  if (normalized === "DZ") return "DZD";
+  if (EUROPEAN_COUNTRY_CODES.has(normalized)) return "EUR";
+  return "USD";
+}
+
 export const PDI_OFFERS = [
   {
-    id: "trial",
-    name: "Essai Gratuit 30 Jours (Trial Pro)",
-    badge: "🎁 30 Jours Offerts",
-    priceDZ: "0 DZD",
-    priceIntl: "0 €",
-    subtext: "0 DZD / 0 € débité aujourd'hui",
-    popular: true,
-    desc: "Testez l'intégralité du moteur de tuyauterie et vision IA sans engagement.",
+    id: "student",
+    accountType: "basic" as const,
+    shortLabel: "Student",
+    name: "Student (Étudiants)",
+    badge: "Étudiant",
+    priceDZ: "1 000 DZD",
+    priceEUR: "10 €",
+    priceUSD: "$10",
+    isCustom: false,
+    popular: false,
+    desc: "Pour les étudiants en génie des procédés et génie mécanique.",
     features: [
-      "Accès complet aux modules Pro pendant 30 jours",
-      "Éditeur isométrique 2D/3D & spools illimités",
-      "Vision IA Sketch-to-ISO (50 esquisses)",
-      "Nomenclature BOM & repérage soudures W00x",
-      "Export DXF / DWG / PDF haute définition",
-      "Aucune saisie de carte bancaire dans l'application (Activation par licence vérifiée)"
+      "Dessin isométrique 2D & schémas P&ID dans le navigateur",
+      "Catalogues standards tubes, coudes, tés et brides ASME",
+      "Synthèse métré BOQ et export PDF académique",
+      "Zéro installation desktop — 100 % navigateur web"
     ]
   },
   {
-    id: "basic",
-    name: "Basic (Indépendant)",
-    badge: "Découverte",
-    priceDZ: "2 500 DZD",
-    priceIntl: "25 €",
-    subtext: "Facturation mensuelle",
+    id: "starter",
+    accountType: "basic" as const,
+    shortLabel: "Starter",
+    name: "Starter (Indépendant)",
+    badge: "Indépendant",
+    priceDZ: "2 000 DZD",
+    priceEUR: "20 €",
+    priceUSD: "$20",
+    isCustom: false,
     popular: false,
-    desc: "Idéal pour les projeteurs indépendants et petits chantiers.",
+    desc: "Pour les ingénieurs indépendants et projeteurs nécessitant le tracé isométrique navigateur et les exports BOQ.",
     features: [
-      "1 projet actif simultané",
-      "Éditeur isométrique 2D/3D standard",
-      "Catalogue standard brides ASME/DIN (1/2\" à 24\")",
-      "Export PDF & PNG vectoriel",
-      "Métré linéaire et liste de matériel de base"
+      "Éditeur isométrique tuyauterie & schémas P&ID navigateur",
+      "Catalogues complets tubes, raccords, vannes et brides",
+      "Génération automatique BOQ / MTO (exports CSV & PDF)",
+      "Numérotation des soudures W00x et repérage équipements"
     ]
   },
   {
     id: "pro",
+    accountType: "pro" as const,
+    shortLabel: "Pro",
     name: "Pro (Ingénieur Piping)",
-    badge: "Ingénierie Avancée",
-    priceDZ: "4 900 DZD",
-    priceIntl: "49 €",
-    subtext: "Facturation mensuelle",
-    popular: false,
-    desc: "La référence pour les ingénieurs d'études et experts en tuyauterie.",
+    badge: "Recommandé",
+    priceDZ: "6 500 DZD",
+    priceEUR: "65 €",
+    priceUSD: "$65",
+    isCustom: false,
+    popular: true,
+    desc: "Conversion Sketch-to-ISO complète, modélisation 3D spatiale et validation déterministe ASME B31.3, B31.8 & B31.12.",
     features: [
-      "Projets et lignes de tuyauteries illimités",
-      "Vision IA Sketch-to-ISO illimitée",
-      "Génération automatique des soudures W00x (Shop/Field)",
-      "BOM complet (Tubes, Raccords, Vannes, Goujons)",
-      "Calcul d'épaisseur sous pression ASME B31.3",
-      "Export DXF, DWG, PDF haute résolution"
+      "Conversion complète Sketch-to-ISO (croquis terrain → plan iso)",
+      "Modélisation 3D spatiale tuyauterie, spools et supportage",
+      "Validation déterministe ASME B31.3, B31.8 et B31.12",
+      "Nomenclature BOQ / MTO complète & cahier de soudage W00x",
+      "Exports DXF, DWG, CSV et PDF haute résolution",
+      "Activation par licence vérifiée — aucune saisie carte dans l'app"
     ]
   },
   {
     id: "team",
-    name: "Team (Bureau d'Études)",
-    badge: "Collaboration 5 Postes",
-    priceDZ: "12 500 DZD",
-    priceIntl: "125 €",
-    subtext: "Facturation mensuelle",
+    accountType: "team" as const,
+    shortLabel: "Team",
+    name: "Team (Bureau d'études)",
+    badge: "Équipe",
+    priceDZ: "14 900 DZD",
+    priceEUR: "149 €",
+    priceUSD: "$149",
+    isCustom: false,
     popular: false,
-    desc: "Pour les équipes de 2 à 5 projeteurs et ingénieurs calculs.",
+    desc: "Espaces projets multi-utilisateurs, bordereaux BPU partagés et chiffrage d'appels d'offres pour bureaux d'études.",
     features: [
-      "5 postes ingénieurs inclus",
-      "Bibliothèques de composants sur-mesure partagées",
-      "Gestion centralisée des rôles et des clés de licence",
-      "Revue de projet collaborative en temps réel",
-      "Support technique prioritaire par email & visio"
+      "Espaces projets multi-utilisateurs collaboratifs",
+      "Bordereaux de prix unitaires (BPU) & catalogues partagés",
+      "Estimation intégrée des coûts pour appels d'offres",
+      "Validation complète ASME B31.3, B31.8 et B31.12",
+      "Exports DXF, DWG, CSV et PDF consolidés par équipe"
     ]
   },
   {
     id: "enterprise",
-    name: "Enterprise (Industrie & EPC)",
-    badge: "Grands Comptes",
-    priceDZ: "35 000 DZD",
-    priceIntl: "350 €",
-    subtext: "Facturation mensuelle / annuelle",
+    accountType: "enterprise" as const,
+    shortLabel: "EPC / Entreprise",
+    name: "EPC / Entreprise",
+    badge: "Sur devis",
+    priceDZ: "Sur devis",
+    priceEUR: "Sur devis",
+    priceUSD: "Sur devis",
+    isCustom: true,
     popular: false,
-    desc: "Sur-mesure pour les majors de l'énergie, raffineries et EPC.",
+    desc: "Déploiement industriel dédié pour contracteurs EPC et grands comptes avec isolation multi-tenant et SLA prioritaire.",
     features: [
-      "Postes et utilisateurs illimités",
-      "Intégration API personnalisée & Interfaçage ERP",
-      "Module avancé pipe-racks & charpente métallique",
-      "Déploiement Cloud dédié ou On-Premise",
-      "SLA garanti 99.9% et support dédié 24/7"
+      "Isolation dédiée multi-tenant & gouvernance sécurité",
+      "Bibliothèques normatives et spécifications entreprise sur mesure",
+      "Piste d'audit complète & support SLA prioritaire",
+      "Facturation corporate & accompagnement déploiement équipe"
     ]
   }
 ];
+
+export function formatAuthOfferPrice(
+  offer: (typeof PDI_OFFERS)[number],
+  currency: PdiAuthOfferCurrency
+): string {
+  if (offer.isCustom) return "Sur devis";
+  if (currency === "DZD") return offer.priceDZ;
+  if (currency === "EUR") return offer.priceEUR;
+  return offer.priceUSD;
+}
+
+export function formatAuthOfferSubtext(
+  offer: (typeof PDI_OFFERS)[number],
+  currency: PdiAuthOfferCurrency
+): string {
+  if (offer.isCustom) return "Tarification sur mesure";
+  const price = formatAuthOfferPrice(offer, currency);
+  return `Facturation mensuelle (${price}/mois)`;
+}
 
 export type PdiAuthSuccessMeta = {
   provider: "supabase";
@@ -333,7 +380,7 @@ export default function PdiAuthPage({
   const [customCity, setCustomCity] = useState("");
   const [regPassword, setRegPassword] = useState("");
   const [regPasswordConfirm, setRegPasswordConfirm] = useState("");
-  const [regPlan, setRegPlan] = useState("trial");
+  const [regPlan, setRegPlan] = useState("pro");
   const [regActivationKey, setRegActivationKey] = useState("");
 
   // LOT P0-05 : Zéro collecte de données bancaires brutes (PAN, CVV/CVC, expiration, titulaire, RIP).
@@ -496,6 +543,7 @@ export default function PdiAuthPage({
 
     try {
       const { registerAccountWithSupabase } = await import("../../lib/supabaseData");
+      const selectedOffer = PDI_OFFERS.find((o) => o.id === regPlan) || PDI_OFFERS[2];
       const profile = await registerAccountWithSupabase({
         email: regEmail,
         password: regPassword,
@@ -504,7 +552,7 @@ export default function PdiAuthPage({
         country: selectedCountry.name,
         countryCode: selectedCountry.code,
         city: finalCity,
-        requestedPlan: regPlan,
+        requestedPlan: selectedOffer.accountType,
         activationKey: regActivationKey
       });
 
@@ -1549,7 +1597,12 @@ export default function PdiAuthPage({
                   color: selectedCountry.code === "DZ" ? "#34D399" : "#38BDF8",
                   marginBottom: 1
                 }}>
-                  {selectedCountry.code === "DZ" ? "Paiement Algérie (DZD)" : "Paiement International (EUR / USD)"}
+                  {(() => {
+                    const offerCurrency = resolveAuthOfferCurrency(selectedCountry.code);
+                    if (offerCurrency === "DZD") return "Paiement Algérie (DZD)";
+                    if (offerCurrency === "EUR") return "Paiement Europe (EUR)";
+                    return "Paiement International (USD)";
+                  })()}
                 </div>
                 <div style={{ fontSize: 10.5, color: "#CBD5E1", lineHeight: 1.35 }}>
                   {selectedCountry.code === "DZ" ? (
@@ -1611,98 +1664,103 @@ export default function PdiAuthPage({
                 </button>
               </div>
 
-              {/* Grid of plan cards */}
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 8 }}>
-                {PDI_OFFERS.map((offer) => {
-                  const isSelected = regPlan === offer.id;
-                  const price = selectedCountry.code === "DZ" ? offer.priceDZ : offer.priceIntl;
-                  return (
-                    <div
-                      key={offer.id}
-                      onClick={() => setRegPlan(offer.id)}
-                      style={{
-                        background: isSelected
-                          ? "linear-gradient(135deg, rgba(14, 165, 233, 0.25), rgba(2, 132, 199, 0.15))"
-                          : "#090E17",
-                        border: `1.5px solid ${isSelected ? "#38BDF8" : "rgba(148, 163, 184, 0.18)"}`,
-                        borderRadius: 12,
-                        padding: "10px 8px",
-                        cursor: "pointer",
-                        display: "flex",
-                        flexDirection: "column",
-                        alignItems: "center",
-                        textAlign: "center",
-                        transition: "all 0.2s",
-                        position: "relative"
-                      }}
-                    >
-                      {offer.popular && (
-                        <div style={{
-                          position: "absolute",
-                          top: -7,
-                          background: "#F59E0B",
-                          color: "#000",
-                          fontSize: 8,
-                          fontWeight: 900,
-                          padding: "1px 6px",
-                          borderRadius: 999,
-                          textTransform: "uppercase"
-                        }}>
-                          Top
-                        </div>
-                      )}
-                      <div style={{ fontSize: 11, fontWeight: 800, color: isSelected ? "#FFF" : "#CBD5E1", marginBottom: 2 }}>
-                        {offer.name.split(" ")[0]}
-                      </div>
-                      <div style={{ fontSize: 13, fontWeight: 900, color: isSelected ? "#38BDF8" : "#94A3B8" }}>
-                        {price}
-                      </div>
-                      <div style={{ fontSize: 9, color: "#64748B", marginTop: 2 }}>
-                        {offer.id === "trial" ? "30 jours" : "/mois"}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Selected Plan In-depth Feature Preview */}
+              {/* Grid of plan cards (5 aligned SaaS plans: Student, Starter, Pro, Team, EPC / Enterprise) */}
               {(() => {
-                const current = PDI_OFFERS.find(o => o.id === regPlan) || PDI_OFFERS[0];
-                const price = selectedCountry.code === "DZ" ? current.priceDZ : current.priceIntl;
+                const offerCurrency = resolveAuthOfferCurrency(selectedCountry.code);
+                const current = PDI_OFFERS.find(o => o.id === regPlan) || PDI_OFFERS[2];
+                const currentPrice = formatAuthOfferPrice(current, offerCurrency);
+                const currentSubtext = formatAuthOfferSubtext(current, offerCurrency);
                 return (
-                  <div style={{
-                    marginTop: 10,
-                    background: "rgba(15, 23, 42, 0.75)",
-                    border: "1px solid rgba(56, 189, 248, 0.2)",
-                    borderRadius: 12,
-                    padding: "12px 14px"
-                  }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                      <div style={{ fontSize: 12, fontWeight: 800, color: "#F8FAFC" }}>
-                        ✨ {current.name} — <span style={{ color: "#38BDF8" }}>{price}</span> <span style={{ fontSize: 10, color: "#94A3B8" }}>{current.subtext}</span>
-                      </div>
-                      <span style={{
-                        background: "rgba(14, 165, 233, 0.15)",
-                        color: "#38BDF8",
-                        fontSize: 10,
-                        fontWeight: 700,
-                        padding: "2px 8px",
-                        borderRadius: 999
-                      }}>
-                        {current.badge}
-                      </span>
+                  <>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(112px, 1fr))", gap: 8 }}>
+                      {PDI_OFFERS.map((offer) => {
+                        const isSelected = regPlan === offer.id;
+                        const price = formatAuthOfferPrice(offer, offerCurrency);
+                        return (
+                          <div
+                            key={offer.id}
+                            onClick={() => setRegPlan(offer.id)}
+                            style={{
+                              background: isSelected
+                                ? "linear-gradient(135deg, rgba(14, 165, 233, 0.25), rgba(2, 132, 199, 0.15))"
+                                : "#090E17",
+                              border: `1.5px solid ${isSelected ? "#38BDF8" : "rgba(148, 163, 184, 0.18)"}`,
+                              borderRadius: 12,
+                              padding: "10px 8px",
+                              cursor: "pointer",
+                              display: "flex",
+                              flexDirection: "column",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              textAlign: "center",
+                              transition: "all 0.2s",
+                              position: "relative"
+                            }}
+                          >
+                            {offer.popular && (
+                              <div style={{
+                                position: "absolute",
+                                top: -7,
+                                background: "#F59E0B",
+                                color: "#000",
+                                fontSize: 8,
+                                fontWeight: 900,
+                                padding: "1px 6px",
+                                borderRadius: 999,
+                                textTransform: "uppercase"
+                              }}>
+                                Top
+                              </div>
+                            )}
+                            <div style={{ fontSize: 11, fontWeight: 800, color: isSelected ? "#FFF" : "#CBD5E1", marginBottom: 2 }}>
+                              {offer.shortLabel}
+                            </div>
+                            <div style={{ fontSize: 13, fontWeight: 900, color: isSelected ? "#38BDF8" : "#94A3B8" }}>
+                              {price}
+                            </div>
+                            <div style={{ fontSize: 9, color: "#64748B", marginTop: 2 }}>
+                              {offer.isCustom ? "Sur mesure" : "/mois"}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                    <div style={{ fontSize: 11, color: "#94A3B8", marginBottom: 8 }}>
-                      {current.desc}
-                    </div>
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px 12px" }}>
-                      {current.features.map((feat, idx) => (
-                        <div key={idx} style={{ fontSize: 10.5, color: "#CBD5E1", display: "flex", alignItems: "center", gap: 5 }}>
-                          <span style={{ color: "#10B981", fontWeight: "bold" }}>✓</span> {feat}
+
+                    {/* Selected Plan In-depth Feature Preview */}
+                    <div style={{
+                      marginTop: 10,
+                      background: "rgba(15, 23, 42, 0.75)",
+                      border: "1px solid rgba(56, 189, 248, 0.2)",
+                      borderRadius: 12,
+                      padding: "12px 14px"
+                    }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ fontSize: 12, fontWeight: 800, color: "#F8FAFC" }}>
+                          ✨ {current.name} — <span style={{ color: "#38BDF8" }}>{currentPrice}</span> <span style={{ fontSize: 10, color: "#94A3B8" }}>{currentSubtext}</span>
                         </div>
-                      ))}
+                        <span style={{
+                          background: "rgba(14, 165, 233, 0.15)",
+                          color: "#38BDF8",
+                          fontSize: 10,
+                          fontWeight: 700,
+                          padding: "2px 8px",
+                          borderRadius: 999
+                        }}>
+                          {current.badge}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "#94A3B8", marginBottom: 8 }}>
+                        {current.desc}
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "4px 12px" }}>
+                        {current.features.map((feat, idx) => (
+                          <div key={idx} style={{ fontSize: 10.5, color: "#CBD5E1", display: "flex", alignItems: "center", gap: 5 }}>
+                            <span style={{ color: "#10B981", fontWeight: "bold" }}>✓</span> {feat}
+                          </div>
+                        ))}
+                      </div>
                     </div>
-                  </div>
+                  </>
                 );
               })()}
             </div>
@@ -1834,7 +1892,9 @@ export default function PdiAuthPage({
             </div>
 
             <button type="submit" className="pdi-btn-submit" disabled={loading}>
-              {loading ? "Traitement et vérification..." : `Valider et Créer mon Compte (${regPlan === "trial" ? "Essai 30 Jours" : regPlan.toUpperCase()}) →`}
+              {loading
+                ? "Traitement et vérification..."
+                : `Valider et Créer mon Compte (${(PDI_OFFERS.find((o) => o.id === regPlan)?.shortLabel ?? regPlan).toUpperCase()}) →`}
             </button>
           </form>
         )}

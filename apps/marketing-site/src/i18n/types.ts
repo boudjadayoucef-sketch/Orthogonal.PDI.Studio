@@ -13,6 +13,7 @@ export type SectionId =
 export type CadTabKey = "editor" | "view3d";
 
 export type NoticeTopic =
+  | "student"
   | "starter"
   | "pro"
   | "team"
@@ -60,7 +61,7 @@ export interface RoadmapCardItem {
 }
 
 export interface PricingTier {
-  id: "starter" | "pro" | "team" | "enterprise";
+  id: "student" | "starter" | "pro" | "team" | "enterprise";
   name: LocalizedText;
   price: string;
   unit?: string;
