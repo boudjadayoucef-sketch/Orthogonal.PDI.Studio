@@ -700,6 +700,34 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
             error: null,
           };
         }
+        if (fnName === "register_project_file_storage_upload") {
+          const rec = {
+            id: crypto.randomUUID(),
+            project_id: args.p_project_id,
+            owner_id: args.p_owner_id,
+            file_kind: "storage_file",
+            name: args.p_name,
+            mime_type: args.p_mime_type,
+            size_bytes: args.p_size_bytes,
+            storage_bucket: args.p_storage_bucket,
+            storage_path: args.p_storage_path,
+            checksum_sha256: args.p_checksum_sha256,
+            deletion_state: "active",
+            status: args.p_status ?? "draft",
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          };
+          projectFilesTable.set(rec.id, rec);
+          return {
+            data: {
+              ok: true,
+              record: rec,
+              storage_used_kb: Number(args.p_size_bytes ?? 0) > 0 ? Math.ceil(Number(args.p_size_bytes) / 1024) : 0,
+              total_storage_bytes: Number(args.p_size_bytes ?? 0),
+            },
+            error: null,
+          };
+        }
         if (fnName === "acquire_project_file_deletion_lease") {
           const fileId = String(args.p_file_id ?? "");
           const actorUserId = String(args.p_actor_user_id ?? "");
@@ -1396,6 +1424,17 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
 
       const rollbackSupabaseAdmin = {
         ...mockSupabaseAdmin,
+        rpc: async (fnName: string, args: Record<string, any>) => {
+          if (fnName === "register_project_file_storage_upload") {
+            return {
+              data: null,
+              error: new Error(
+                'new row for relation "project_files" violates check constraint "project_files_file_kind_check"'
+              ),
+            };
+          }
+          return mockSupabaseAdmin.rpc(fnName, args);
+        },
         from: (table: string) => {
           if (table === "project_files") {
             return {
@@ -4605,6 +4644,35 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
               };
             }
             return { insert: async () => ({ data: null, error: null }) };
+          },
+          rpc: async (fnName: string, args: Record<string, any>) => {
+            if (fnName === "register_project_file_storage_upload") {
+              const rec = {
+                id: crypto.randomUUID(),
+                project_id: args.p_project_id,
+                owner_id: args.p_owner_id,
+                file_kind: "storage_file",
+                name: args.p_name,
+                mime_type: args.p_mime_type,
+                size_bytes: args.p_size_bytes,
+                storage_bucket: args.p_storage_bucket,
+                storage_path: args.p_storage_path,
+                checksum_sha256: args.p_checksum_sha256,
+                deletion_state: "active",
+                status: args.p_status ?? "draft",
+              };
+              insertedFiles.push(rec);
+              return {
+                data: {
+                  ok: true,
+                  record: rec,
+                  storage_used_kb: Number(args.p_size_bytes ?? 0) > 0 ? Math.ceil(Number(args.p_size_bytes) / 1024) : 0,
+                  total_storage_bytes: Number(args.p_size_bytes ?? 0),
+                },
+                error: null,
+              };
+            }
+            return { data: null, error: { message: `unexpected rpc ${fnName}` } };
           },
           storage: {
             from: () => ({
@@ -7985,6 +8053,7 @@ describe("MIG-06-P0-FIX — Vérification complète des 6 lots critiques (P0-01 
         "20261130000200_mig06_fix03_support_profiles_view_security_invoker.sql",
         "20261130000300_mig06_fix04_support_profiles_rpc_service_role_guard.sql",
         "20261216000100_com04_announcement_notification_receipts.sql",
+        "20261223000100_sa04_lot05_fix04_atomic_storage_quota_accounting.sql",
       ]);
 
       // Aucune des 5 anciennes migrations Phase 2 ne doit figurer dans supabase/migrations/ ni dans MIG06_MIGRATION_FILES

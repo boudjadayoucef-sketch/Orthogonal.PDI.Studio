@@ -545,6 +545,43 @@ describe("FIX-02.2 — Traçabilité des échecs de compensation après upload (
           select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }),
         };
       },
+      rpc: async (fnName: string, params: Record<string, unknown>) => {
+        if (fnName === "register_project_file_storage_upload") {
+          if (options.insertMode === "fail") {
+            return {
+              data: null,
+              error: {
+                code: "23505",
+                message: `project_files insert constraint failure (${SYNTHETIC_SECRET_KEY})`,
+              },
+            };
+          }
+          const sizeBytes = Number(params.p_size_bytes ?? 0);
+          return {
+            data: {
+              ok: true,
+              record: {
+                id: FILE_1_UUID,
+                project_id: params.p_project_id,
+                owner_id: params.p_owner_id,
+                file_kind: "storage_file",
+                name: params.p_name,
+                mime_type: params.p_mime_type,
+                size_bytes: sizeBytes,
+                storage_bucket: params.p_storage_bucket,
+                storage_path: params.p_storage_path,
+                checksum_sha256: params.p_checksum_sha256,
+                deletion_state: "active",
+                status: params.p_status ?? "draft",
+              },
+              storage_used_kb: sizeBytes > 0 ? Math.ceil(sizeBytes / 1024) : 0,
+              total_storage_bytes: sizeBytes,
+            },
+            error: null,
+          };
+        }
+        return { data: null, error: { message: `unexpected rpc ${fnName}` } };
+      },
       storage: {
         from() {
           return {

@@ -412,6 +412,43 @@ describe("FIX-03.2 & FIX-03.3 — Opérations Storage, limites par fichier & abs
         };
       },
       rpc: async (fnName: string, params: Record<string, unknown>) => {
+        if (fnName === "register_project_file_storage_upload") {
+          if (options?.insertShouldFail) {
+            return {
+              data: null,
+              error: { code: "23505", message: "simulated insert error" },
+            };
+          }
+          fileCounter += 1;
+          const id = `f0000000-0000-4000-8000-${String(fileCounter).padStart(12, "0")}`;
+          const row = {
+            id,
+            project_id: params.p_project_id,
+            owner_id: params.p_owner_id,
+            file_kind: "storage_file",
+            name: params.p_name,
+            mime_type: params.p_mime_type,
+            size_bytes: params.p_size_bytes,
+            storage_bucket: params.p_storage_bucket,
+            storage_path: params.p_storage_path,
+            checksum_sha256: params.p_checksum_sha256,
+            status: params.p_status ?? "draft",
+            deletion_state: "active",
+            deletion_attempts: 0,
+          };
+          projectFiles.set(id, row);
+          const ownerTotalBytes = accountedBytesForOwner(String(params.p_owner_id ?? ""));
+          return {
+            data: {
+              ok: true,
+              record: row,
+              storage_used_kb: bytesToStorageUsedKb(ownerTotalBytes) ?? 0,
+              total_storage_bytes: ownerTotalBytes,
+            },
+            error: null,
+          };
+        }
+
         const fileId = String(params.p_file_id ?? "");
         const row = projectFiles.get(fileId);
 
@@ -941,6 +978,36 @@ describe("FIX-03.2 — Scénarios de concurrence applicative (sans falsifier la 
         };
       },
       rpc: async (fnName: string, params: Record<string, unknown>) => {
+        if (fnName === "register_project_file_storage_upload") {
+          fileCounter += 1;
+          const id = `c0000000-0000-4000-8000-${String(fileCounter).padStart(12, "0")}`;
+          const row = {
+            id,
+            project_id: params.p_project_id,
+            owner_id: params.p_owner_id,
+            file_kind: "storage_file",
+            name: params.p_name,
+            mime_type: params.p_mime_type,
+            size_bytes: params.p_size_bytes,
+            storage_bucket: params.p_storage_bucket,
+            storage_path: params.p_storage_path,
+            checksum_sha256: params.p_checksum_sha256,
+            status: params.p_status ?? "draft",
+            deletion_state: "active",
+            deletion_attempts: 0,
+          };
+          projectFiles.set(id, row);
+          const sizeBytes = Number(params.p_size_bytes ?? 0);
+          return {
+            data: {
+              ok: true,
+              record: row,
+              storage_used_kb: sizeBytes > 0 ? Math.ceil(sizeBytes / 1024) : 0,
+              total_storage_bytes: sizeBytes,
+            },
+            error: null,
+          };
+        }
         const fileId = String(params.p_file_id ?? "");
         const row = projectFiles.get(fileId);
         if (fnName === "acquire_project_file_deletion_lease") {

@@ -61,6 +61,18 @@ export const MIG06_MIGRATION_FILES = [
   MIG06_FIX04_MIGRATION_FILE,
 ] as const;
 
+export const COM04_MIGRATION_FILE =
+  "supabase/migrations/20261216000100_com04_announcement_notification_receipts.sql" as const;
+
+export const SA04_LOT05_FIX04_MIGRATION_FILE =
+  "supabase/migrations/20261223000100_sa04_lot05_fix04_atomic_storage_quota_accounting.sql" as const;
+
+export const ALL_SUPABASE_MIGRATION_FILES = [
+  ...MIG06_MIGRATION_FILES,
+  COM04_MIGRATION_FILE,
+  SA04_LOT05_FIX04_MIGRATION_FILE,
+] as const;
+
 export const MIG02_SUPABASE_TABLES = [
   "profiles",
   "user_identity_mappings",

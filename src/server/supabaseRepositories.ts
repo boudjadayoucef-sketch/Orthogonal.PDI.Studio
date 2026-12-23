@@ -3008,6 +3008,81 @@ export function createSupabaseStorageService(
     });
   };
 
+  /**
+   * Enregistrement atomique PostgreSQL 17 (SA-04 LOT05 FIX-04) :
+   * Insère la ligne `public.project_files` (`file_kind = 'storage_file'`, `deletion_state = 'active'`)
+   * et synchronise le compteur de quota Storage du profil côté PostgreSQL dans la même transaction
+   * verrouillée par `owner_id` (`FOR NO KEY UPDATE`). En cas d'échec ou de réponse invalide, déclenche
+   * immédiatement `compensateFailedMetadataInsert()` pour purger l'objet Storage physique.
+   */
+  const registerStorageUploadAtomically = async (params: {
+    projectId: string;
+    ownerId: string;
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+    storageBucket: string;
+    storagePath: string;
+    checksumSha256: string;
+    uploadTransport: "disk_spool_stream" | "buffer_or_base64";
+  }): Promise<Record<string, any>> => {
+    if (typeof (adminClient as any)?.rpc !== "function") {
+      return await compensateFailedMetadataInsert(
+        params.storagePath,
+        params.uploadTransport,
+        new Error(
+          "Mandatory PostgreSQL RPC register_project_file_storage_upload is unavailable on Supabase client (fail-closed)."
+        )
+      );
+    }
+
+    let rpcRes: { data?: any; error?: any };
+    try {
+      rpcRes = await adminClient.rpc("register_project_file_storage_upload", {
+        p_project_id: params.projectId,
+        p_owner_id: params.ownerId,
+        p_name: params.name,
+        p_mime_type: params.mimeType,
+        p_size_bytes: params.sizeBytes,
+        p_storage_bucket: params.storageBucket,
+        p_storage_path: params.storagePath,
+        p_checksum_sha256: params.checksumSha256,
+        p_status: "draft",
+      });
+    } catch (rpcErr) {
+      return await compensateFailedMetadataInsert(
+        params.storagePath,
+        params.uploadTransport,
+        rpcErr
+      );
+    }
+
+    const payload = rpcRes?.data;
+    const record =
+      payload &&
+      typeof payload === "object" &&
+      !Array.isArray(payload) &&
+      payload.ok === true &&
+      payload.record &&
+      typeof payload.record === "object" &&
+      !Array.isArray(payload.record)
+        ? (payload.record as Record<string, any>)
+        : null;
+
+    if (rpcRes?.error || !record) {
+      return await compensateFailedMetadataInsert(
+        params.storagePath,
+        params.uploadTransport,
+        rpcRes?.error ??
+          new Error(
+            "Missing inserted metadata record from register_project_file_storage_upload."
+          )
+      );
+    }
+
+    return record;
+  };
+
   return {
     getUploadRuntimeConfig(): PdiServerUploadRuntimeConfig {
       return resolveServerUploadRuntimeConfig(runtimeEnv);
@@ -3187,33 +3262,17 @@ export function createSupabaseStorageService(
               );
             }
 
-            const { data, error } = await adminClient
-              .from("project_files")
-              .insert({
-                project_id: cleanProjectId,
-                owner_id: input.userId,
-                file_kind: "storage_file",
-                name: safeFileName,
-                mime_type: mimeType,
-                size_bytes: spooled.totalBytes,
-                storage_bucket: PDI_STORAGE_BUCKET,
-                storage_path: storagePath,
-                checksum_sha256: spooled.checksumSha256,
-                deletion_state: "active",
-                status: "draft",
-              })
-              .select("*")
-              .single();
-
-            if (error || !data) {
-              return await compensateFailedMetadataInsert(
-                storagePath,
-                "disk_spool_stream",
-                error ?? new Error("Missing inserted metadata row from public.project_files.")
-              );
-            }
-
-            return data;
+            return await registerStorageUploadAtomically({
+              projectId: cleanProjectId,
+              ownerId: input.userId,
+              name: safeFileName,
+              mimeType,
+              sizeBytes: spooled.totalBytes,
+              storageBucket: PDI_STORAGE_BUCKET,
+              storagePath,
+              checksumSha256: spooled.checksumSha256,
+              uploadTransport: "disk_spool_stream",
+            });
           } finally {
             if (readStream) {
               readStream.destroy();
@@ -3288,33 +3347,17 @@ export function createSupabaseStorageService(
           );
         }
 
-        const { data, error } = await adminClient
-          .from("project_files")
-          .insert({
-            project_id: cleanProjectId,
-            owner_id: input.userId,
-            file_kind: "storage_file",
-            name: safeFileName,
-            mime_type: mimeType,
-            size_bytes: buffer.byteLength,
-            storage_bucket: PDI_STORAGE_BUCKET,
-            storage_path: storagePath,
-            checksum_sha256: checksumSha256,
-            deletion_state: "active",
-            status: "draft",
-          })
-          .select("*")
-          .single();
-
-        if (error || !data) {
-          return await compensateFailedMetadataInsert(
-            storagePath,
-            "buffer_or_base64",
-            error ?? new Error("Missing inserted metadata row from public.project_files.")
-          );
-        }
-
-        return data;
+        return await registerStorageUploadAtomically({
+          projectId: cleanProjectId,
+          ownerId: input.userId,
+          name: safeFileName,
+          mimeType,
+          sizeBytes: buffer.byteLength,
+          storageBucket: PDI_STORAGE_BUCKET,
+          storagePath,
+          checksumSha256,
+          uploadTransport: "buffer_or_base64",
+        });
       } finally {
         releaseSlot();
       }
