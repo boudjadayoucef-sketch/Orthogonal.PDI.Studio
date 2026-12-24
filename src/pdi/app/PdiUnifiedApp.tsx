@@ -263,6 +263,34 @@ export function pdiFlushActiveProject(): void {
   } catch {}
 }
 
+let pdiProjectIdSeq = 0;
+
+/**
+ * LOT P0-1 R2.1.4 — Génère un identifiant projet unique et rétrocompatible `project-...`
+ * résistant aux collisions même lors de créations successives dans la même milliseconde.
+ */
+export function generateUniquePdiProjectId(nowMs: number = Date.now()): string {
+  pdiProjectIdSeq = (pdiProjectIdSeq + 1) % 1679616;
+  const ts = Math.max(0, Math.floor(nowMs)).toString(36);
+  const seq = pdiProjectIdSeq.toString(36).padStart(2, "0");
+  let entropy = "";
+  try {
+    if (typeof globalThis !== "undefined" && globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+      entropy = globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 8);
+    } else if (typeof globalThis !== "undefined" && globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+      const buf = new Uint32Array(2);
+      globalThis.crypto.getRandomValues(buf);
+      entropy = `${buf[0].toString(36)}${buf[1].toString(36)}`.slice(0, 8);
+    }
+  } catch {
+    // Fallback below
+  }
+  if (!entropy) {
+    entropy = Math.random().toString(36).slice(2, 10).padEnd(6, "0");
+  }
+  return `project-${ts}-${seq}${entropy}`;
+}
+
 export function resolveScopedTabsStorageKeys(
   ownerUid?: string | null,
   explicitEnv?: Record<string, unknown>
@@ -1364,7 +1392,7 @@ export default function PdiUnifiedApp() {
     const id = `tab-${Date.now().toString(36)}`;
     // PATCH 017F1 : un onglet = un projet identifie, reutilisable et renommable.
     const resolvedTitle = title || navItems.find(x=>x.id===safeModule)?.title || "Projet PD&I";
-    const resolvedProjectId = projectId || `project-${Date.now().toString(36)}`;
+    const resolvedProjectId = projectId || generateUniquePdiProjectId();
     const next: PdiWorkspaceTab = { id, title: resolvedTitle, module: safeModule, projectId: resolvedProjectId, dirty: false, createdAt: new Date().toISOString() };
     const tabs = [...workspaceTabs, next]; setWorkspaceTabs(tabs); setActiveTabId(id); setActiveModule(safeModule); persistTabs(tabs,id);
     pdiUpsertProject(
@@ -1406,7 +1434,7 @@ export default function PdiUnifiedApp() {
     material: string;
     mode: "sketch" | "blank" | "cad";
   }) => {
-    const projId = `project-${Date.now().toString(36)}`;
+    const projId = generateUniquePdiProjectId();
     if (params.mode === "sketch") {
       try {
         window.localStorage.setItem(resolveScopedStorageKey("pdi.sketch.projectName"), params.name);
@@ -2678,7 +2706,7 @@ export default function PdiUnifiedApp() {
           >
             <SketchToIsoModule
               onLoadProjectToEditor={(data, name) => {
-                const targetProjId = `project-${Date.now().toString(36)}`;
+                const targetProjId = generateUniquePdiProjectId();
                 const resolvedName = name || "Plan Isométrique";
                 openModuleInTab("isometric", resolvedName, targetProjId);
                 // Passerelle d'injection instantanée vers l'éditeur ISO (Étape 5)

@@ -24,6 +24,8 @@ import {
   isCanonicalSupabaseUuid,
 } from "../../../lib/localAuthCache";
 import {
+  buildIsometricAutosaveKeys,
+  normalizeIsometricProjectKey,
   resolveCanonicalIsometricUserUid,
   resolveIsometricIdentityTransition,
   migrateLocalIsometricAutosaveToCanonicalUuid,
@@ -931,12 +933,286 @@ export function hasPersistableProjectContent(snapshot: IsoProjectFileV474 | null
   return hasNodes || hasSegments || hasCad2d || hasSupports || hasDimensions || hasWeldOverrides || hasCustomSetup;
 }
 
+export type AutosaveGuardFailureCode =
+  | "MISSING_USER_UID"
+  | "MISSING_PROJECT_KEY"
+  | "OWNER_UID_MISMATCH"
+  | "SNAPSHOT_PROJECT_ID_MISMATCH"
+  | "ENGINE_PROJECT_REF_MISMATCH"
+  | "STORAGE_KEY_MISMATCH"
+  | "INVALID_SNAPSHOT_STRUCTURE"
+  | "GRAPH_VALIDATION_ERROR";
+
+export interface AutosaveGuardValidationResult {
+  valid: boolean;
+  code?: AutosaveGuardFailureCode;
+  reason?: string;
+  expectedCurrentKey?: string;
+  expectedPreviousKey?: string;
+}
+
 export interface SnapshotFlushResult {
   ok: boolean;
   skipped?: boolean;
+  blocked?: boolean;
+  guardCode?: AutosaveGuardFailureCode;
   fingerprint: string;
   error?: string;
   isQuotaError?: boolean;
+}
+
+function isDevDiagnosticsEnabled(env?: Record<string, unknown>): boolean {
+  try {
+    if (env && typeof env.MODE === "string") {
+      return env.MODE !== "production";
+    }
+    const metaEnv = (import.meta as unknown as { env?: Record<string, unknown> })?.env;
+    if (metaEnv && typeof metaEnv.DEV === "boolean") {
+      return metaEnv.DEV;
+    }
+    if (metaEnv && typeof metaEnv.MODE === "string") {
+      return metaEnv.MODE !== "production";
+    }
+  } catch {
+    // Ignore runtime environment lookup failures
+  }
+  return false;
+}
+
+function reportAutosaveGuardViolation(
+  code: AutosaveGuardFailureCode | undefined,
+  reason: string | undefined,
+  context: Record<string, unknown>,
+  env?: Record<string, unknown>,
+): void {
+  if (!isDevDiagnosticsEnabled(env)) return;
+  try {
+    console.error(`[PDI AUTOSAVE GUARD][${code || "BLOCKED"}] ${reason || "Écriture autosave refusée"}`, context);
+  } catch {
+    // Never throw from diagnostic logging
+  }
+}
+
+/**
+ * LOT P0-1 R2.1.1 — Source unique d'identité du projet dans le moteur isométrique.
+ * Aligne toujours l'identité interne du moteur sur la clé de projet active fournie
+ * par PdiUnifiedApp (ou le projet historique "default" lorsqu'aucun ID n'est fourni),
+ * sans jamais générer un identifiant aléatoire divergent.
+ */
+export function resolveEngineProjectIdentity(params: {
+  providedProjectId?: string | null;
+  activeProjectKey?: string | null;
+}): string {
+  const candidate =
+    typeof params.providedProjectId === "string" && params.providedProjectId.trim()
+      ? params.providedProjectId.trim()
+      : typeof params.activeProjectKey === "string" && params.activeProjectKey.trim()
+        ? params.activeProjectKey.trim()
+        : undefined;
+  return normalizeIsometricProjectKey(candidate);
+}
+
+/**
+ * LOT P0-1 R2.1 — Migration explicite d'une archive locale historique (ex. pré-R2.1
+ * avec project.id aléatoire ou absent) récupérée depuis son propre emplacement scopé.
+ * Ne modifie aucune donnée métier (2D, ISO, dimensions verrouillées, supports, projectSetup, champs inconnus).
+ */
+export function alignLegacyRecoveredSnapshotToProjectSlot(
+  snapshot: IsoProjectFileV474,
+  activeProjectKey: string,
+  expectedUserUid: string,
+): IsoProjectFileV474 {
+  const normalizedProjectKey = typeof activeProjectKey === "string" ? activeProjectKey.trim() : "";
+  const normalizedUid = typeof expectedUserUid === "string" ? expectedUserUid.trim() : "";
+  if (!normalizedProjectKey) {
+    throw new Error("alignLegacyRecoveredSnapshotToProjectSlot: activeProjectKey manquant");
+  }
+  if (!normalizedUid) {
+    throw new Error("alignLegacyRecoveredSnapshotToProjectSlot: expectedUserUid manquant");
+  }
+  if (snapshot.project.id === normalizedProjectKey && snapshot.project.ownerUid === normalizedUid) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    project: {
+      ...snapshot.project,
+      id: normalizedProjectKey,
+      ownerUid: normalizedUid,
+    },
+  };
+}
+
+/**
+ * LOT P0-1 R2.1.2 — Garde-fou strict avant toute écriture dans AUTOSAVE_CURRENT_KEY.
+ * Vérifie les 5 invariants :
+ * 1. Propriétaire snapshot === utilisateur courant.
+ * 2. snapshot.project.id === activeProjectKey (jamais de conversion silencieuse vers "default").
+ * 3. projectIdRef.current === activeProjectKey (si fourni).
+ * 4. Clé de stockage calculée exactement depuis ce même utilisateur et ce même projet.
+ * 5. Structure complète et graphe valide selon les règles existantes.
+ */
+export function validateAutosaveIdentityGuard(params: {
+  snapshot: IsoProjectFileV474 | null | undefined;
+  expectedUserUid: string | null | undefined;
+  activeProjectKey: string | null | undefined;
+  engineProjectIdRef?: string | null | undefined;
+  currentKey: string;
+  previousKey?: string;
+  env?: Record<string, unknown>;
+}): AutosaveGuardValidationResult {
+  const expectedUid = typeof params.expectedUserUid === "string" ? params.expectedUserUid.trim() : "";
+  if (!expectedUid) {
+    return {
+      valid: false,
+      code: "MISSING_USER_UID",
+      reason: "Identifiant utilisateur manquant pour l'autosauvegarde.",
+    };
+  }
+
+  const activeProjectKey = typeof params.activeProjectKey === "string" ? params.activeProjectKey.trim() : "";
+  if (!activeProjectKey) {
+    return {
+      valid: false,
+      code: "MISSING_PROJECT_KEY",
+      reason: "Clé de projet active manquante (refus de repli silencieux vers default).",
+    };
+  }
+
+  const snapshot = params.snapshot;
+  if (
+    !snapshot ||
+    typeof snapshot !== "object" ||
+    snapshot.schemaVersion !== "4.7.4" ||
+    !snapshot.project ||
+    typeof snapshot.project !== "object" ||
+    !snapshot.model ||
+    typeof snapshot.model !== "object" ||
+    !Array.isArray(snapshot.model.nodes) ||
+    !Array.isArray(snapshot.model.segments) ||
+    !Array.isArray(snapshot.model.lines) ||
+    !snapshot.workspace ||
+    typeof snapshot.workspace !== "object" ||
+    !snapshot.workspace.viewport ||
+    typeof snapshot.workspace.viewport !== "object"
+  ) {
+    return {
+      valid: false,
+      code: "INVALID_SNAPSHOT_STRUCTURE",
+      reason: "Snapshot projet incomplet ou structure v4.7.4 invalide.",
+    };
+  }
+
+  const snapshotOwnerUid = typeof snapshot.project.ownerUid === "string" ? snapshot.project.ownerUid.trim() : "";
+  if (!snapshotOwnerUid || snapshotOwnerUid !== expectedUid) {
+    return {
+      valid: false,
+      code: "OWNER_UID_MISMATCH",
+      reason: `Propriétaire snapshot (${snapshotOwnerUid || "vide"}) incompatible avec l'utilisateur courant (${expectedUid}).`,
+    };
+  }
+
+  const snapshotProjectId = typeof snapshot.project.id === "string" ? snapshot.project.id.trim() : "";
+  if (!snapshotProjectId || snapshotProjectId !== activeProjectKey) {
+    return {
+      valid: false,
+      code: "SNAPSHOT_PROJECT_ID_MISMATCH",
+      reason: `Identifiant snapshot (${snapshotProjectId || "vide"}) différent du projet actif (${activeProjectKey}).`,
+    };
+  }
+
+  if (params.engineProjectIdRef !== undefined) {
+    const engineRefId = typeof params.engineProjectIdRef === "string" ? params.engineProjectIdRef.trim() : "";
+    if (!engineRefId || engineRefId !== activeProjectKey) {
+      return {
+        valid: false,
+        code: "ENGINE_PROJECT_REF_MISMATCH",
+        reason: `Identité moteur projectIdRef (${engineRefId || "vide"}) désynchronisée du projet actif (${activeProjectKey}).`,
+      };
+    }
+  }
+
+  const expectedKeys = buildIsometricAutosaveKeys(expectedUid, activeProjectKey, params.env);
+  if (!params.currentKey || params.currentKey !== expectedKeys.current) {
+    return {
+      valid: false,
+      code: "STORAGE_KEY_MISMATCH",
+      reason: `Clé autosave cible (${params.currentKey || "vide"}) non conforme à (${expectedKeys.current}).`,
+      expectedCurrentKey: expectedKeys.current,
+      expectedPreviousKey: expectedKeys.previous,
+    };
+  }
+  if (params.previousKey && params.previousKey !== expectedKeys.previous) {
+    return {
+      valid: false,
+      code: "STORAGE_KEY_MISMATCH",
+      reason: `Clé archive précédente (${params.previousKey}) non conforme à (${expectedKeys.previous}).`,
+      expectedCurrentKey: expectedKeys.current,
+      expectedPreviousKey: expectedKeys.previous,
+    };
+  }
+
+  const graphIssues = validateProjectGraph(snapshot.model.nodes, snapshot.model.segments, snapshot.model.lines);
+  const blockingIssues = graphIssues.filter((issue) => issue.severity === "error");
+  if (blockingIssues.length > 0) {
+    return {
+      valid: false,
+      code: "GRAPH_VALIDATION_ERROR",
+      reason: `Snapshot rejeté par validation graphe (${blockingIssues.length} erreur(s): ${blockingIssues.slice(0, 3).map((i) => i.code).join(", ")}).`,
+      expectedCurrentKey: expectedKeys.current,
+      expectedPreviousKey: expectedKeys.previous,
+    };
+  }
+
+  return {
+    valid: true,
+    expectedCurrentKey: expectedKeys.current,
+    expectedPreviousKey: expectedKeys.previous,
+  };
+}
+
+/**
+ * LOT P0-1 R2.1.2 — Écriture protégée de projectSetup : refuse toute écriture
+ * si l'identité moteur ou snapshot ne correspond pas exactement à (userUid, activeProjectKey).
+ */
+export function writeGuardedScopedProjectSetup(params: {
+  userUid: string | null | undefined;
+  activeProjectKey: string | null | undefined;
+  engineProjectIdRef?: string | null | undefined;
+  snapshotProjectId?: string | null | undefined;
+  setup: PdiProjectSetup;
+  storage?: Storage | null;
+  env?: Record<string, unknown>;
+}): { ok: boolean; blocked?: boolean; key: string; error?: string; isQuotaError?: boolean } {
+  const normalizedUid = typeof params.userUid === "string" ? params.userUid.trim() : "";
+  const normalizedProjectKey = typeof params.activeProjectKey === "string" ? params.activeProjectKey.trim() : "";
+  if (!normalizedUid || !normalizedProjectKey) {
+    const reason = "Identité utilisateur ou projet manquante pour écrire projectSetup.";
+    reportAutosaveGuardViolation(
+      !normalizedUid ? "MISSING_USER_UID" : "MISSING_PROJECT_KEY",
+      reason,
+      { userUid: params.userUid, activeProjectKey: params.activeProjectKey },
+      params.env,
+    );
+    return { ok: false, blocked: true, key: "", error: reason };
+  }
+  if (params.engineProjectIdRef !== undefined) {
+    const normalizedRef = typeof params.engineProjectIdRef === "string" ? params.engineProjectIdRef.trim() : "";
+    if (!normalizedRef || normalizedRef !== normalizedProjectKey) {
+      const reason = `Écriture projectSetup refusée : projectIdRef (${normalizedRef || "vide"}) !== activeProjectKey (${normalizedProjectKey}).`;
+      reportAutosaveGuardViolation("ENGINE_PROJECT_REF_MISMATCH", reason, { normalizedUid, normalizedProjectKey, normalizedRef }, params.env);
+      return { ok: false, blocked: true, key: "", error: reason };
+    }
+  }
+  if (params.snapshotProjectId !== undefined) {
+    const normalizedSnapId = typeof params.snapshotProjectId === "string" ? params.snapshotProjectId.trim() : "";
+    if (!normalizedSnapId || normalizedSnapId !== normalizedProjectKey) {
+      const reason = `Écriture projectSetup refusée : snapshot.project.id (${normalizedSnapId || "vide"}) !== activeProjectKey (${normalizedProjectKey}).`;
+      reportAutosaveGuardViolation("SNAPSHOT_PROJECT_ID_MISMATCH", reason, { normalizedUid, normalizedProjectKey, normalizedSnapId }, params.env);
+      return { ok: false, blocked: true, key: "", error: reason };
+    }
+  }
+  return writeScopedProjectSetup(normalizedUid, normalizedProjectKey, params.setup, params.storage, params.env);
 }
 
 export function flushProjectSnapshotToStorage(params: {
@@ -946,13 +1222,58 @@ export function flushProjectSnapshotToStorage(params: {
   storage?: Storage | null;
   lastWrittenFingerprint?: string | null;
   forceEvenIfEmpty?: boolean;
+  expectedUserUid?: string | null;
+  activeProjectKey?: string | null;
+  engineProjectIdRef?: string | null;
+  env?: Record<string, unknown>;
 }): SnapshotFlushResult {
   const { snapshot, currentKey, previousKey, lastWrittenFingerprint, forceEvenIfEmpty } = params;
-  const fingerprint = computeProjectPersistenceFingerprint(snapshot);
+  const fingerprint =
+    snapshot && typeof snapshot === "object" && snapshot.project
+      ? computeProjectPersistenceFingerprint(snapshot)
+      : "";
   const storage = params.storage !== undefined ? params.storage : (typeof window !== "undefined" ? window.localStorage : null);
 
   if (!storage || !currentKey) {
     return { ok: false, fingerprint, error: "Stockage local indisponible ou clé de projet vide" };
+  }
+
+  // LOT P0-1 R2.1.2 : contrôle d'identité strict avant toute décision d'écriture ou de rotation .previous
+  const effectiveExpectedUserUid =
+    params.expectedUserUid !== undefined ? params.expectedUserUid : snapshot?.project?.ownerUid;
+  const effectiveActiveProjectKey =
+    params.activeProjectKey !== undefined ? params.activeProjectKey : snapshot?.project?.id;
+  const guard = validateAutosaveIdentityGuard({
+    snapshot,
+    expectedUserUid: effectiveExpectedUserUid,
+    activeProjectKey: effectiveActiveProjectKey,
+    engineProjectIdRef: params.engineProjectIdRef,
+    currentKey,
+    previousKey,
+    env: params.env,
+  });
+  if (!guard.valid) {
+    reportAutosaveGuardViolation(
+      guard.code,
+      guard.reason,
+      {
+        currentKey,
+        previousKey,
+        expectedUserUid: effectiveExpectedUserUid,
+        activeProjectKey: effectiveActiveProjectKey,
+        engineProjectIdRef: params.engineProjectIdRef,
+        snapshotOwnerUid: snapshot?.project?.ownerUid,
+        snapshotProjectId: snapshot?.project?.id,
+      },
+      params.env,
+    );
+    return {
+      ok: false,
+      blocked: true,
+      guardCode: guard.code,
+      fingerprint,
+      error: guard.reason || "Écriture autosave bloquée par le garde-fou d'identité.",
+    };
   }
 
   if (!forceEvenIfEmpty && !hasPersistableProjectContent(snapshot)) {
@@ -1100,14 +1421,19 @@ function IsometrieModule(props: { projectId?: string }) {
       window.removeEventListener(PDI_IDENTITY_SYNCED_EVENT, syncIdentity);
     };
   }, []);
-  // PATCH 017F1 & Protection C3 (STAGING-00-B3) : isolation par projet et par namespace Sandbox.
-  const activeProjectKey=(projectId&&projectId.trim())?projectId.trim():"default";
-  const rawAutosavePrefix=userUid?`isometrie.autosave.v474.user.${userUid}.project.${activeProjectKey}`:"";
-  const autosavePrefix=rawAutosavePrefix?resolveScopedStorageKey(rawAutosavePrefix):"";
-  const AUTOSAVE_CURRENT_KEY=autosavePrefix?`${autosavePrefix}.current`:"";
-  const AUTOSAVE_PREVIOUS_KEY=autosavePrefix?`${autosavePrefix}.previous`:"";
-  const AUTOSAVE_LEGACY_KEY=autosavePrefix?`${autosavePrefix}.legacy`:"";
-  const AUTOSAVE_CORRUPT_KEY=autosavePrefix?`${autosavePrefix}.corrupt`:"";
+  // PATCH 017F1, C3 (STAGING-00-B3) & P0-1 R2.1 : source unique d'identité et de clés autosave par (userUid, activeProjectKey).
+  const activeProjectKey = resolveEngineProjectIdentity({ providedProjectId: projectId });
+  const autosaveKeys = buildIsometricAutosaveKeys(userUid, activeProjectKey);
+  const AUTOSAVE_CURRENT_KEY = autosaveKeys.current;
+  const AUTOSAVE_PREVIOUS_KEY = autosaveKeys.previous;
+  const AUTOSAVE_LEGACY_KEY = autosaveKeys.legacy;
+  const AUTOSAVE_CORRUPT_KEY = autosaveKeys.corrupt;
+  // LOT P0-1 R2.1.1 : source unique d'identité — toujours alignée sur activeProjectKey dès le montage.
+  const projectIdRef = useRef<string>(activeProjectKey);
+  const activeProjectKeyRef = useRef<string>(activeProjectKey);
+  activeProjectKeyRef.current = activeProjectKey;
+  const mountedProjectKeyRef = useRef<string>(activeProjectKey);
+  const projectCreatedAtRef = useRef(new Date().toISOString());
 
   // IMPORTANT: aucun P01/P02/P03 par défaut.
   const [nodes,setNodesRaw]=useState<IsoNode[]>([]);
@@ -1298,12 +1624,20 @@ function IsometrieModule(props: { projectId?: string }) {
   useEffect(() => {
     try { window.localStorage.setItem("pdi.tagDisplay.v1", tagDisplay ? "1" : "0"); } catch {}
   }, [tagDisplay]);
+  const projectSetupLoadedContextRef = useRef<string>(userUid ? `${userUid}::${activeProjectKey}` : "");
   useEffect(() => {
     setProjectSetup(readScopedProjectSetup(userUid, activeProjectKey));
+    projectSetupLoadedContextRef.current = userUid ? `${userUid}::${activeProjectKey}` : "";
   }, [userUid, activeProjectKey]);
   useEffect(() => {
     if (!userUid) return;
-    writeScopedProjectSetup(userUid, activeProjectKey, projectSetup);
+    if (projectSetupLoadedContextRef.current !== `${userUid}::${activeProjectKey}`) return;
+    writeGuardedScopedProjectSetup({
+      userUid,
+      activeProjectKey,
+      engineProjectIdRef: projectIdRef.current,
+      setup: projectSetup,
+    });
   }, [userUid, activeProjectKey, projectSetup]);
 
   // PATCH 017Q4-A: Saisie native intégrée au Dispatcher Clavier Central Unifié (voir onGlobalKeyDown)
@@ -2065,8 +2399,6 @@ function IsometrieModule(props: { projectId?: string }) {
   const [showPipeLabels,setShowPipeLabels]=useState(true);
   const [showLabels,setShowLabels]=useState(true);
   const [showWelds,setShowWelds]=useState(true);
-  const projectIdRef=useRef(uid("project"));
-  const projectCreatedAtRef=useRef(new Date().toISOString());
   const [recoveryCandidate,setRecoveryCandidate]=useState<IsoProjectFileV474|null>(null);
   const [recoveryChecked,setRecoveryChecked]=useState(false);
   const [recoverySource,setRecoverySource]=useState<"current"|"previous"|"legacy"|null>(null);
@@ -4723,25 +5055,41 @@ function IsometrieModule(props: { projectId?: string }) {
       setRightPanelTab("properties");
       setAutocadPrompt("COMMANDE [PROPRIETES] : Inspecteur de propriétés ouvert.");
     } else if (cmdId === "save") {
-      // PATCH 017I & FIX P0-1.3 : sauvegarde locale immédiate avec vérification d'écriture et détection d'erreur quota.
+      // PATCH 017I, FIX P0-1.3 & P0-1 R2.1.2 : sauvegarde locale immédiate protégée par le garde-fou d'identité.
       const snapshot017I = buildProjectFileV474();
       const flushRes = flushProjectSnapshotToStorage({
         snapshot: snapshot017I,
         currentKey: AUTOSAVE_CURRENT_KEY,
         previousKey: AUTOSAVE_PREVIOUS_KEY,
+        expectedUserUid: userUid,
+        activeProjectKey,
+        engineProjectIdRef: projectIdRef.current,
         forceEvenIfEmpty: true,
       });
-      const setupRes = userUid
-        ? writeScopedProjectSetup(userUid, activeProjectKey, projectSetup)
-        : { ok: true };
+      const setupRes =
+        flushRes.ok && userUid
+          ? writeGuardedScopedProjectSetup({
+              userUid,
+              activeProjectKey,
+              engineProjectIdRef: projectIdRef.current,
+              snapshotProjectId: snapshot017I.project.id,
+              setup: projectSetup,
+            })
+          : { ok: flushRes.ok };
       if (!flushRes.ok || !setupRes.ok) {
         setSaveState("error");
         setAutocadPrompt(
-          flushRes.isQuotaError
-            ? "COMMANDE [SAUVER] : échec — quota de stockage navigateur saturé."
-            : "COMMANDE [SAUVER] : échec de la sauvegarde locale."
+          flushRes.blocked
+            ? "COMMANDE [SAUVER] : bloquée — identité projet incohérente (aucun écrasement effectué)."
+            : flushRes.isQuotaError
+              ? "COMMANDE [SAUVER] : échec — quota de stockage navigateur saturé."
+              : "COMMANDE [SAUVER] : échec de la sauvegarde locale."
         );
-        setStatusMessage("Erreur de sauvegarde locale (écriture non confirmée)");
+        setStatusMessage(
+          flushRes.blocked
+            ? "Sauvegarde refusée : garde-fou d'identité projet activé"
+            : "Erreur de sauvegarde locale (écriture non confirmée)"
+        );
       } else {
         autosaveBaselineRef.current = flushRes.fingerprint;
         const hh017I = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -7759,7 +8107,7 @@ function IsometrieModule(props: { projectId?: string }) {
           activeEntity: activeUniversalEntity || null,
           modelSnapshot: {
             projectName,
-            projectId: projectId || projectIdRef.current,
+            projectId: activeProjectKey,
             unitSystem: unitSystem === "imperial" ? "imperial" : "metric",
             nodes,
             segments,
@@ -7853,7 +8201,7 @@ function IsometrieModule(props: { projectId?: string }) {
     }
     const snapshot: PdiWorkspaceModelSnapshot = {
       projectName,
-      projectId: projectId || projectIdRef.current,
+      projectId: activeProjectKey,
       unitSystem: unitSystem === "imperial" ? "imperial" : "metric",
       nodes,
       segments,
@@ -7960,8 +8308,14 @@ function IsometrieModule(props: { projectId?: string }) {
     setUnitSystem(restored.unitSystem);
     if (restored.projectSetup) {
       setProjectSetup(restored.projectSetup);
-      if (userUid) {
-        writeScopedProjectSetup(userUid, activeProjectKey, restored.projectSetup);
+      if (userUid && restored.projectId === activeProjectKey) {
+        writeGuardedScopedProjectSetup({
+          userUid,
+          activeProjectKey,
+          engineProjectIdRef: restored.projectId,
+          snapshotProjectId: restored.projectId,
+          setup: restored.projectSetup,
+        });
       }
     }
     if (restored.envelope) {
@@ -8021,6 +8375,8 @@ function IsometrieModule(props: { projectId?: string }) {
     setEnvelopeWireframe(Boolean(DEFAULT_ENVELOPE_3D.wireframe));
     setEnvelopeOpacity(DEFAULT_ENVELOPE_3D.opacity ?? 0.12);
     setEnvelopePreset(DEFAULT_ENVELOPE_3D.preset || "skid_filtration");
+    projectIdRef.current = activeProjectKey;
+    projectCreatedAtRef.current = new Date().toISOString();
     autosaveBaselineRef.current = null;
     clearSelection();
     setTimeout(() => { historyBusyRef.current = false; }, 0);
@@ -8176,6 +8532,13 @@ function IsometrieModule(props: { projectId?: string }) {
   useEffect(()=>{
     if(!authReady)return;
     setRecoveryCandidate(null);setRecoverySource(null);setRecoveryFailure(null);setRecoveryChecked(false);
+    // LOT P0-1 R2.1.1 : si activeProjectKey change sur la même instance montée, réinitialiser l'état en mémoire
+    // et réaligner projectIdRef sur activeProjectKey avant toute restauration ou calcul de baseline.
+    if (mountedProjectKeyRef.current !== activeProjectKey) {
+      resetInMemoryProjectStateRef.current();
+      mountedProjectKeyRef.current = activeProjectKey;
+    }
+    projectIdRef.current = activeProjectKey;
     // Le projet vide affiché au démarrage devient la référence non modifiée.
     autosaveBaselineRef.current=persistenceFingerprint(buildProjectFileV474());
     if(!userUid){
@@ -8201,13 +8564,15 @@ function IsometrieModule(props: { projectId?: string }) {
     const tryLoad=(raw:string|null,source:"current"|"previous"|"legacy",storageKey:string)=>{
       if(!raw)return null;
       try{
-        const snapshot=migrateProjectFileV474(JSON.parse(raw),userUid);
-        if(snapshot.project.ownerUid!==userUid)throw new Error("Archive appartenant à un autre profil");
+        const migrated=migrateProjectFileV474(JSON.parse(raw),userUid);
+        if(migrated.project.ownerUid!==userUid)throw new Error("Archive appartenant à un autre profil");
         // FIX P0-1.2 & P0-1.3 : un projet 2D-only (rectangle, entités 2D, supports, etc.) est valide et récupérable.
-        if(!hasPersistableProjectContent(snapshot)){
+        if(!hasPersistableProjectContent(migrated)){
           localStorage.removeItem(storageKey);
           return null;
         }
+        // LOT P0-1 R2.1.1 : alignement explicite d'une archive historique récupérée depuis SON propre slot scopé.
+        const snapshot = alignLegacyRecoveredSnapshotToProjectSlot(migrated, activeProjectKey, userUid);
         return {snapshot,source};
       }catch{
         invalidFound=true;
@@ -8253,36 +8618,86 @@ function IsometrieModule(props: { projectId?: string }) {
       snapshot,
       currentKey: AUTOSAVE_CURRENT_KEY,
       previousKey: AUTOSAVE_PREVIOUS_KEY,
+      expectedUserUid: userUid,
+      activeProjectKey,
+      engineProjectIdRef: projectIdRef.current,
       lastWrittenFingerprint: autosaveBaselineRef.current,
     });
-    if (res.ok && !res.skipped) {
-      autosaveBaselineRef.current = res.fingerprint;
-    } else if (!res.ok) {
+    if (res.ok) {
+      if (!res.skipped) {
+        autosaveBaselineRef.current = res.fingerprint;
+      }
+      if (projectSetupLoadedContextRef.current === `${userUid}::${activeProjectKey}`) {
+        writeGuardedScopedProjectSetup({
+          userUid,
+          activeProjectKey,
+          engineProjectIdRef: projectIdRef.current,
+          snapshotProjectId: snapshot.project.id,
+          setup: projectSetup,
+        });
+      }
+    } else {
       setSaveState("error");
       setStatusMessage(
-        res.isQuotaError
-          ? "Erreur de sauvegarde : quota de stockage local saturé"
-          : "Erreur de sauvegarde locale"
+        res.blocked
+          ? "Sauvegarde refusée : garde-fou d'identité projet activé"
+          : res.isQuotaError
+            ? "Erreur de sauvegarde : quota de stockage local saturé"
+            : "Erreur de sauvegarde locale"
       );
     }
-    writeScopedProjectSetup(userUid, activeProjectKey, projectSetup);
   };
 
   useEffect(()=>{
     if(!authReady||!userUid||!recoveryChecked||recoveryCandidate||recoveryFailure)return;
+    const capturedUid = userUid;
+    const capturedProjectKey = activeProjectKey;
+    const capturedCurrentKey = AUTOSAVE_CURRENT_KEY;
+    const capturedPreviousKey = AUTOSAVE_PREVIOUS_KEY;
     const snapshot=buildProjectFileV474();
+    const preCheck = validateAutosaveIdentityGuard({
+      snapshot,
+      expectedUserUid: capturedUid,
+      activeProjectKey: capturedProjectKey,
+      engineProjectIdRef: projectIdRef.current,
+      currentKey: capturedCurrentKey,
+      previousKey: capturedPreviousKey,
+    });
+    if (!preCheck.valid) {
+      reportAutosaveGuardViolation(preCheck.code, preCheck.reason, {
+        phase: "autosave_schedule",
+        capturedUid,
+        capturedProjectKey,
+        engineProjectIdRef: projectIdRef.current,
+        snapshotProjectId: snapshot.project.id,
+      });
+      setSaveState("error");
+      return;
+    }
     const fingerprint=persistenceFingerprint(snapshot);
     if(autosaveBaselineRef.current===null){autosaveBaselineRef.current=fingerprint;return;}
     if(fingerprint===autosaveBaselineRef.current){
-      if(!localStorage.getItem(AUTOSAVE_CURRENT_KEY))setSaveState("idle");
+      if(!localStorage.getItem(capturedCurrentKey))setSaveState("idle");
       return;
     }
     setSaveState("modified");
     const timer=setTimeout(()=>{
+      // LOT P0-1 R2.1.2 : aucune écriture tardive si le projet actif a changé entre-temps.
+      if (activeProjectKeyRef.current !== capturedProjectKey || projectIdRef.current !== capturedProjectKey) {
+        reportAutosaveGuardViolation("ENGINE_PROJECT_REF_MISMATCH", "Écriture tardive annulée après changement de projet.", {
+          capturedProjectKey,
+          currentActiveProjectKey: activeProjectKeyRef.current,
+          engineProjectIdRef: projectIdRef.current,
+        });
+        return;
+      }
       const res = flushProjectSnapshotToStorage({
         snapshot,
-        currentKey: AUTOSAVE_CURRENT_KEY,
-        previousKey: AUTOSAVE_PREVIOUS_KEY,
+        currentKey: capturedCurrentKey,
+        previousKey: capturedPreviousKey,
+        expectedUserUid: capturedUid,
+        activeProjectKey: capturedProjectKey,
+        engineProjectIdRef: projectIdRef.current,
         lastWrittenFingerprint: autosaveBaselineRef.current,
       });
       if (res.ok) {
@@ -8295,9 +8710,11 @@ function IsometrieModule(props: { projectId?: string }) {
       } else {
         setSaveState("error");
         setStatusMessage(
-          res.isQuotaError
-            ? "Autosauvegarde échouée : quota de stockage navigateur saturé"
-            : "Autosauvegarde échouée : erreur d'écriture locale"
+          res.blocked
+            ? "Autosauvegarde bloquée : identité projet incohérente"
+            : res.isQuotaError
+              ? "Autosauvegarde échouée : quota de stockage navigateur saturé"
+              : "Autosauvegarde échouée : erreur d'écriture locale"
         );
       }
     },700);
@@ -9760,10 +10177,21 @@ function IsometrieModule(props: { projectId?: string }) {
           </div>
         </div>
       )}
-    {recoveryCandidate&&<div className="fixed inset-0 z-[10020] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"><div className="w-[min(520px,94vw)] bg-white rounded-2xl border shadow-2xl p-5"><div className="text-[10px] font-black uppercase text-blue-600">Récupération V4.7.4</div><h3 className="text-lg font-black mt-1">{recoverySource==="previous"?"Sauvegarde précédente récupérée":"Projet autosauvegardé détecté"}</h3><p className="text-xs text-slate-600 mt-2">{recoveryCandidate.project.name} · {recoveryCandidate.model.nodes.length} nœuds · {recoveryCandidate.model.segments.length} tronçons</p><div className="flex flex-wrap justify-end gap-2 mt-5"><button onClick={()=>{if(recoverySource==="previous")localStorage.removeItem(AUTOSAVE_CURRENT_KEY);autosaveBaselineRef.current=persistenceFingerprint(buildProjectFileV474());setRecoveryCandidate(null);setRecoverySource(null);setStatusMessage("Récupération ignorée · archive précédente conservée")}} className="px-3 py-2 rounded-lg bg-slate-100 text-xs font-bold">Ignorer</button><button onClick={()=>{localStorage.removeItem(AUTOSAVE_CURRENT_KEY);localStorage.removeItem(AUTOSAVE_PREVIOUS_KEY);localStorage.removeItem(AUTOSAVE_LEGACY_KEY);localStorage.removeItem(AUTOSAVE_CORRUPT_KEY);autosaveBaselineRef.current=persistenceFingerprint(buildProjectFileV474());setRecoveryCandidate(null);setRecoverySource(null);setRecoveryFailure(null);setStatusMessage("Sauvegarde locale supprimée")}} className="px-3 py-2 rounded-lg bg-red-50 text-red-700 text-xs font-bold">Supprimer</button><button onClick={()=>{try{// V4.7.4d_RESTORE_CLEAN : restaurer n'est pas une modification.
-autosaveBaselineRef.current=persistenceFingerprint(recoveryCandidate);
-if(recoverySource==="previous"||recoverySource==="legacy"){localStorage.setItem(AUTOSAVE_CURRENT_KEY,JSON.stringify(recoveryCandidate));}
-applyProjectSnapshot(recoveryCandidate,recoverySource==="previous"?"Sauvegarde précédente restaurée":"Projet autosauvegardé restauré");
+    {recoveryCandidate&&<div className="fixed inset-0 z-[10020] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"><div className="w-[min(520px,94vw)] bg-white rounded-2xl border shadow-2xl p-5"><div className="text-[10px] font-black uppercase text-blue-600">Récupération V4.7.4</div><h3 className="text-lg font-black mt-1">{recoverySource==="previous"?"Sauvegarde précédente récupérée":"Projet autosauvegardé détecté"}</h3><p className="text-xs text-slate-600 mt-2">{recoveryCandidate.project.name} · {recoveryCandidate.model.nodes.length} nœuds · {recoveryCandidate.model.segments.length} tronçons</p><div className="flex flex-wrap justify-end gap-2 mt-5"><button onClick={()=>{if(recoverySource==="previous")localStorage.removeItem(AUTOSAVE_CURRENT_KEY);autosaveBaselineRef.current=persistenceFingerprint(buildProjectFileV474());setRecoveryCandidate(null);setRecoverySource(null);setStatusMessage("Récupération ignorée · archive précédente conservée")}} className="px-3 py-2 rounded-lg bg-slate-100 text-xs font-bold">Ignorer</button><button onClick={()=>{localStorage.removeItem(AUTOSAVE_CURRENT_KEY);localStorage.removeItem(AUTOSAVE_PREVIOUS_KEY);localStorage.removeItem(AUTOSAVE_LEGACY_KEY);localStorage.removeItem(AUTOSAVE_CORRUPT_KEY);autosaveBaselineRef.current=persistenceFingerprint(buildProjectFileV474());setRecoveryCandidate(null);setRecoverySource(null);setRecoveryFailure(null);setStatusMessage("Sauvegarde locale supprimée")}} className="px-3 py-2 rounded-lg bg-red-50 text-red-700 text-xs font-bold">Supprimer</button><button onClick={()=>{try{// V4.7.4d_RESTORE_CLEAN & P0-1 R2.1 : restaurer n'est pas une modification, identité alignée sur le slot actif.
+const alignedCandidate = userUid ? alignLegacyRecoveredSnapshotToProjectSlot(recoveryCandidate, activeProjectKey, userUid) : recoveryCandidate;
+autosaveBaselineRef.current=persistenceFingerprint(alignedCandidate);
+if((recoverySource==="previous"||recoverySource==="legacy") && userUid){
+  flushProjectSnapshotToStorage({
+    snapshot: alignedCandidate,
+    currentKey: AUTOSAVE_CURRENT_KEY,
+    previousKey: AUTOSAVE_PREVIOUS_KEY,
+    expectedUserUid: userUid,
+    activeProjectKey,
+    engineProjectIdRef: activeProjectKey,
+    forceEvenIfEmpty: true,
+  });
+}
+applyProjectSnapshot(alignedCandidate,recoverySource==="previous"?"Sauvegarde précédente restaurée":"Projet autosauvegardé restauré");
 const restoredTime=new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
 setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null);setRecoverySource(null);}catch(error){void pdiAlert(error instanceof Error?error.message:"Restauration impossible")}}} className="px-4 py-2 rounded-lg bg-blue-600 text-white text-xs font-black">Restaurer</button></div></div></div>}
     {recoveryFailure&&<div className="fixed inset-0 z-[10021] bg-slate-950/75 flex items-center justify-center p-4"><div className="w-[min(520px,94vw)] bg-white rounded-2xl border shadow-2xl p-5"><div className="text-[10px] font-black uppercase text-red-600">Récupération bloquée</div><h3 className="text-lg font-black mt-1">Archives locales illisibles</h3><p className="text-xs text-slate-600 mt-2">{recoveryFailure} Une copie de la sauvegarde actuelle a été placée en quarantaine. Aucune autosauvegarde ne sera écrite avant ton choix.</p><div className="flex flex-wrap justify-end gap-2 mt-5"><button onClick={()=>{autosaveBaselineRef.current=persistenceFingerprint(buildProjectFileV474());setRecoveryFailure(null);setStatusMessage("Nouvelle session autorisée")}} className="px-3 py-2 rounded-lg bg-slate-100 text-xs font-bold">Continuer sans restaurer</button><button onClick={()=>{localStorage.removeItem(AUTOSAVE_CURRENT_KEY);localStorage.removeItem(AUTOSAVE_PREVIOUS_KEY);localStorage.removeItem(AUTOSAVE_LEGACY_KEY);localStorage.removeItem(AUTOSAVE_CORRUPT_KEY);setRecoveryFailure(null);setStatusMessage("Archives locales supprimées")}} className="px-3 py-2 rounded-lg bg-red-600 text-white text-xs font-black">Supprimer les archives</button></div></div></div>}
