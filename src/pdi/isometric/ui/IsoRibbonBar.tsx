@@ -12,6 +12,11 @@ import {
   PdiEntreeRuban017M,
   PDI_ONGLETS_RUBAN_017M,
 } from "../engine/pdiRegistreCommandes.v1";
+import type {
+  DemoPlanCategory,
+  DemoPlanCategoryId,
+  DemoPlanDescriptor,
+} from "../demo/pdiDemoCatalog50";
 import {
   MousePointer2,
   Hand,
@@ -79,6 +84,9 @@ import {
   SplitSquareVertical,
   Tv2,
   Monitor,
+  Search,
+  ChevronDown,
+  X,
 } from "lucide-react";
 
 export interface IsoRibbonQuickAction {
@@ -108,6 +116,9 @@ export interface IsoRibbonBarProps {
   quickActions?: IsoRibbonQuickAction[];
   onOpenPalette?: () => void;
   onOpenShortcuts?: () => void;
+  demoCategories?: DemoPlanCategory[];
+  demoPlans?: DemoPlanDescriptor[];
+  onSelectDemoPlan?: (planId: string) => void;
 }
 
 export const getEntryIcon = (entree: PdiEntreeRuban017M): React.ReactNode => {
@@ -260,6 +271,7 @@ interface DropdownSubmenuProps {
   isOpen: boolean;
   onHover: () => void;
   onLeave: () => void;
+  flyoutClassName?: string;
   children: React.ReactNode;
 }
 
@@ -270,6 +282,7 @@ const DropdownSubmenu: React.FC<DropdownSubmenuProps> = ({
   isOpen,
   onHover,
   onLeave,
+  flyoutClassName,
   children,
 }) => {
   return (
@@ -302,7 +315,9 @@ const DropdownSubmenu: React.FC<DropdownSubmenuProps> = ({
 
       {isOpen && (
         <div
-          className="absolute left-[calc(100%+4px)] top-[-4px] z-[10035] w-64 p-1.5 bg-[#0D1117] border border-[#30363D] rounded-xl shadow-2xl shadow-black/95 text-white flex flex-col gap-0.5 animate-in fade-in zoom-in-95 duration-100"
+          className={`absolute left-[calc(100%+4px)] top-[-4px] z-[10035] ${
+            flyoutClassName || "w-64"
+          } p-1.5 bg-[#0D1117] border border-[#30363D] rounded-xl shadow-2xl shadow-black/95 text-white flex flex-col gap-0.5 animate-in fade-in zoom-in-95 duration-100`}
           onMouseEnter={onHover}
           onMouseLeave={onLeave}
         >
@@ -328,8 +343,13 @@ export const IsoRibbonBar: React.FC<IsoRibbonBarProps> = ({
   quickActions,
   onOpenPalette,
   onOpenShortcuts,
+  demoCategories,
+  demoPlans,
+  onSelectDemoPlan,
 }) => {
   const [openSubmenuId, setOpenSubmenuId] = useState<string | null>(null);
+  const [demoSearch, setDemoSearch] = useState<string>("");
+  const [expandedDemoCategory, setExpandedDemoCategory] = useState<DemoPlanCategoryId | null>(null);
   const submenuTimeoutRef = useRef<number | null>(null);
 
   // Close on Escape
@@ -347,6 +367,8 @@ export const IsoRibbonBar: React.FC<IsoRibbonBarProps> = ({
   // Reset submenu when active tab changes
   useEffect(() => {
     setOpenSubmenuId(null);
+    setDemoSearch("");
+    setExpandedDemoCategory(null);
   }, [activeTab]);
 
   if (collapsed) return null;
@@ -424,11 +446,182 @@ export const IsoRibbonBar: React.FC<IsoRibbonBarProps> = ({
               isOpen={openSubmenuId === "fichier.exemples"}
               onHover={() => handleSubmenuHover("fichier.exemples")}
               onLeave={handleSubmenuLeave}
+              flyoutClassName={
+                demoCategories && demoPlans && demoPlans.length > 0 && onSelectDemoPlan
+                  ? "w-[340px] max-h-[calc(100vh-110px)] overflow-y-auto"
+                  : "w-64"
+              }
             >
               <div className="px-2.5 py-1 text-[10px] font-black tracking-wider uppercase text-zinc-400 border-b border-[#30363D] mb-1">
                 Réseaux Préconfigurés
               </div>
               {entreesExemples.map(renderSingleEntry)}
+
+              {demoCategories && demoPlans && demoPlans.length > 0 && onSelectDemoPlan && (() => {
+                const q = demoSearch.trim().toLowerCase();
+                const filteredPlans = q
+                  ? demoPlans.filter((p) =>
+                      `${p.code} ${p.title} ${p.subtitle} ${p.norm} ${p.sector} ${p.dnRange} ${p.pressureClass} ${p.material} ${p.orientationSummary} ${p.tags.join(" ")}`
+                        .toLowerCase()
+                        .includes(q)
+                    )
+                  : [];
+
+                const renderDemoPlanRow = (plan: DemoPlanDescriptor) => {
+                  const cat = demoCategories.find((c) => c.id === plan.categoryId);
+                  return (
+                    <button
+                      key={plan.id}
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectDemoPlan(plan.id);
+                        onExecute(plan.title);
+                        onClose?.();
+                      }}
+                      title={`${plan.title} — ${plan.subtitle}\n${plan.orientationSummary} | ${plan.dnRange} | ${plan.pressureClass} | ${plan.norm}`}
+                      className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-[#161B22] transition-colors flex flex-col gap-0.5 group"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: cat?.accentColor || "#22D3EE" }}
+                        />
+                        <span className="text-[10px] font-mono font-bold text-cyan-300 shrink-0">
+                          {plan.code}
+                        </span>
+                        <span className="text-[11px] font-semibold text-zinc-100 group-hover:text-white truncate">
+                          {plan.title}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 pl-3 text-[10px] text-zinc-400 truncate">
+                        <span className="shrink-0">{plan.dnRange}</span>
+                        <span className="text-zinc-600">·</span>
+                        <span className="shrink-0">{plan.pressureClass}</span>
+                        <span className="text-zinc-600">·</span>
+                        <span className="truncate">{plan.norm}</span>
+                      </div>
+                    </button>
+                  );
+                };
+
+                return (
+                  <div className="mt-1.5 pt-1.5 border-t border-[#30363D]">
+                    <div className="px-2.5 py-1 flex items-center justify-between">
+                      <span className="text-[10px] font-black tracking-wider uppercase text-amber-400">
+                        Bibliothèque {demoPlans.length} Plans Démo
+                      </span>
+                      <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-500/30">
+                        {q ? `${filteredPlans.length}/${demoPlans.length}` : `${demoCategories.length} groupes`}
+                      </span>
+                    </div>
+
+                    <div
+                      className="px-1.5 mb-1.5"
+                      onClick={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
+                    >
+                      <div className="relative flex items-center">
+                        <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={demoSearch}
+                          onChange={(e) => setDemoSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === "Escape") {
+                              if (demoSearch) {
+                                setDemoSearch("");
+                              } else {
+                                onClose?.();
+                              }
+                            }
+                          }}
+                          placeholder="Filtrer : H2, B31.12, DN400, rack..."
+                          aria-label="Filtrer les 50 plans démo"
+                          className="w-full pl-7 pr-6 py-1 text-[11px] rounded-lg bg-[#161B22] border border-[#30363D] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-cyan-500/60"
+                        />
+                        {demoSearch && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDemoSearch("");
+                            }}
+                            aria-label="Effacer le filtre"
+                            className="absolute right-1.5 p-0.5 text-zinc-400 hover:text-white"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {q ? (
+                      <div className="max-h-72 overflow-y-auto flex flex-col gap-0.5 pr-0.5">
+                        {filteredPlans.length > 0 ? (
+                          filteredPlans.map(renderDemoPlanRow)
+                        ) : (
+                          <div className="px-2.5 py-3 text-center text-[11px] text-zinc-500">
+                            Aucun plan démo pour « {demoSearch} ».
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-0.5">
+                        {demoCategories.map((cat) => {
+                          const catPlans = demoPlans.filter((p) => p.categoryId === cat.id);
+                          const isExpanded = expandedDemoCategory === cat.id;
+                          return (
+                            <div key={cat.id} className="flex flex-col">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedDemoCategory(isExpanded ? null : cat.id);
+                                }}
+                                title={cat.description}
+                                className={`w-full text-left px-2 py-1.5 rounded-lg flex items-center gap-2 transition-colors ${
+                                  isExpanded
+                                    ? "bg-[#161B22] text-white"
+                                    : "text-zinc-200 hover:bg-[#161B22] hover:text-white"
+                                }`}
+                              >
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: cat.accentColor }}
+                                />
+                                <div className="flex-1 min-w-0">
+                                  <span className="block text-[11px] font-semibold truncate">
+                                    {cat.label}
+                                  </span>
+                                  <span className="block text-[9px] text-zinc-400 truncate">
+                                    {cat.norm}
+                                  </span>
+                                </div>
+                                <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                                  {catPlans.length}
+                                </span>
+                                {isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                                )}
+                              </button>
+
+                              {isExpanded && (
+                                <div className="pl-2 ml-2.5 my-0.5 border-l border-[#30363D] max-h-60 overflow-y-auto flex flex-col gap-0.5 pr-0.5">
+                                  {catPlans.map(renderDemoPlanRow)}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </DropdownSubmenu>
 
             {/* Flyout Submenu 2: Impression */}

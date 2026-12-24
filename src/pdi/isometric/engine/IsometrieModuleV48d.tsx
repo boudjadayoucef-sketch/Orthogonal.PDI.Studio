@@ -123,6 +123,11 @@ import {
 } from "lucide-react";
 import { generateComplexIndustrialIsoDemo } from "../demo/pdiComplexIsoDemo";
 import { generateChambreTechniqueDemo, generateSkidFiltrationDemo } from "../demo/pdiNewDemos";
+import {
+  PDI_DEMO_CATEGORIES,
+  PDI_DEMO_PLANS_50,
+  generateDemoPlanById,
+} from "../demo/pdiDemoCatalog50";
 import { PdiWorkspaceConfigModal } from "../../workspace/PdiWorkspaceConfigModal";
 import { pdiWorkspaceBus } from "../../workspace/pdiWorkspaceChannel";
 import type {
@@ -8154,6 +8159,49 @@ function IsometrieModule(props: IsometrieModuleProps) {
     }, 60);
   };
 
+  const loadDemoPlanFromCatalog = (demoId: string) => {
+    const plan = PDI_DEMO_PLANS_50.find((p) => p.id === demoId);
+    const demo = generateDemoPlanById(demoId);
+    if (!plan || !demo) return;
+    setProjectName(demo.projectName);
+    setWilaya(demo.wilaya);
+    setPressDesign(demo.pressDesign);
+    commitGraph(
+      demo.nodes,
+      demo.segments,
+      demo.lines,
+      demo.dimensions,
+      demo.cad2dEntities,
+      demo.cad2dLayers,
+      demo.supports
+    );
+    setCad2dLayers(demo.cad2dLayers);
+    setFromNode(demo.nodes[0]?.id || "");
+    setToNode(demo.nodes[demo.nodes.length - 1]?.id || "");
+    setSelectedSegmentId(demo.segments[0]?.id || null);
+    setSelectedSupportId(demo.supports[0]?.id || null);
+    setEnvelopeActive(demo.envelopeActive);
+    setEnvelopeLength(demo.envelopeLength);
+    setEnvelopeWidth(demo.envelopeWidth);
+    setEnvelopeHeight(demo.envelopeHeight);
+    setEnvelopeX(demo.envelopeX);
+    setEnvelopeY(demo.envelopeY);
+    setEnvelopeZ(demo.envelopeZ);
+    if (demo.envelopePreset !== envelopePreset) {
+      skipNextEnvelopePresetEffectRef.current = true;
+    }
+    setEnvelopePreset(demo.envelopePreset);
+    setStatusMessage(
+      `✨ Démo ${plan.code} — ${plan.title} (${plan.norm}, ${plan.dnRange}, ${plan.pressureClass}) : ${demo.nodes.length} nœuds, ${demo.segments.length} tronçons, ${demo.supports.length} supports MSS SP-58.`
+    );
+    setAutocadPrompt(
+      `COMMANDE [DEMO_${plan.code}] : ${plan.title} chargé (${plan.orientationSummary}).`
+    );
+    setTimeout(() => {
+      resetView();
+    }, 60);
+  };
+
   const printIso=()=>{
     const w=window.open("","_blank");if(!w)return;
     const rows=segments.map((s,i)=>`<tr>
@@ -9830,6 +9878,9 @@ function IsometrieModule(props: IsometrieModuleProps) {
           }}
           onOpenPalette={() => setCommandPaletteOpen(true)}
           onOpenShortcuts={() => setShortcutsOpen(true)}
+          demoCategories={PDI_DEMO_CATEGORIES}
+          demoPlans={PDI_DEMO_PLANS_50}
+          onSelectDemoPlan={loadDemoPlanFromCatalog}
           quickActions={[
             {
               id: "demo",
