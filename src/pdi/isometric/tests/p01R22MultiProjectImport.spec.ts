@@ -45,8 +45,10 @@ import {
 import { buildIsometricAutosaveKeys } from "../state/isometricIdentityMigration";
 import {
   generateUniquePdiProjectId,
+  inspectStoredProjectSlot,
   orchestrateMultiProjectJsonImport,
   pdiReadProjectIndex,
+  pdiWriteProjectIndex,
   resolveScopedTabsStorageKeys,
   type PdiWorkspaceTab,
 } from "../../app/PdiUnifiedApp";
@@ -1265,3 +1267,736 @@ describe("P0-1 R2.2 — Import JSON Multi-Project Tabs (MP01 à MP12 + non-régr
     expect(batch.size).toBe(100);
   });
 });
+
+class FaultyMemoryStorage extends MemoryStorage {
+  onGetItem?: (key: string) => void;
+  onSetItem?: (key: string, value: string) => void;
+  onRemoveItem?: (key: string) => void;
+
+  override getItem(key: string): string | null {
+    this.onGetItem?.(key);
+    return super.getItem(key);
+  }
+
+  override setItem(key: string, value: string): void {
+    this.onSetItem?.(key, value);
+    super.setItem(key, value);
+  }
+
+  override removeItem(key: string): void {
+    this.onRemoveItem?.(key);
+    super.removeItem(key);
+  }
+}
+
+describe("P0-1 R2.2 FIX-01 — Atomicité de persistance (FIX01-T01 à FIX01-T13)", () => {
+  let faultyStorage: FaultyMemoryStorage;
+  const originalWindow = globalThis.window;
+  const originalLocalStorage = globalThis.localStorage;
+  const INDEX_KEY_A = `pdi.projects.index.v1.user.${UID_A}`;
+
+  beforeEach(() => {
+    faultyStorage = new FaultyMemoryStorage();
+    const eventTarget = new EventTarget();
+    const mockWindow = Object.assign(eventTarget, {
+      localStorage: faultyStorage,
+      sessionStorage: new MemoryStorage(),
+      location: { pathname: "/", search: "", hash: "" },
+      CustomEvent: globalThis.CustomEvent,
+      Event: globalThis.Event,
+    });
+    Object.defineProperty(globalThis, "window", {
+      value: mockWindow,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "localStorage", {
+      value: faultyStorage,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, "window", {
+      value: originalWindow,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "localStorage", {
+      value: originalLocalStorage,
+      configurable: true,
+      writable: true,
+    });
+    vi.restoreAllMocks();
+  });
+
+  function makePreparedProject(projectId: string, name: string, rectId: string, setupCode = "CODE-B") {
+    const snap = buildProjectFileV474FromState(
+      makeEditorState({
+        projectId,
+        ownerUid: UID_A,
+        projectName: name,
+        projectSetup: makeSetup({ projectName: name, projectCode: setupCode, client: `Client ${name}` }),
+        cad2dEntities: [makeRect(rectId, 3400, 1700)],
+      })
+    );
+    return {
+      snap,
+      prepared: validateAndPrepareJsonProjectImport({
+        rawContent: JSON.stringify(snap),
+        fileName: `${projectId}.json`,
+        effectiveUid: UID_A,
+      }),
+    };
+  }
+
+  function seedInitialIndexes(storage: FaultyMemoryStorage, tabA: PdiWorkspaceTab) {
+    const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(UID_A, PROD_ENV);
+    pdiWriteProjectIndex(
+      [{ projectId: tabA.projectId, title: tabA.title, module: "isometric", updatedAt: "2026-12-24T01:00:00.000Z" }],
+      PROD_ENV,
+      UID_A,
+    );
+    storage.setItem(tabsKey, JSON.stringify([tabA]));
+    storage.setItem(activeTabKey, tabA.id);
+    return { tabsKey, activeTabKey };
+  }
+
+  it("FIX01-T01 — Échec écriture index projets : rollback snapshot/setup B, A intact, import rejeté", () => {
+    const a = seedProjectA(faultyStorage);
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const beforeCurrentA = faultyStorage.getItem(a.keysA.current);
+    const beforeIndex = faultyStorage.getItem(INDEX_KEY_A);
+    const beforeTabs = faultyStorage.getItem(tabsKey);
+    const beforeActiveTab = faultyStorage.getItem(activeTabKey);
+
+    const { prepared } = makePreparedProject("proj-fix-t01", "Projet T01", "RECT-T01");
+    const keysB = buildIsometricAutosaveKeys(UID_A, "proj-fix-t01", PROD_ENV);
+    const setupKeyB = buildScopedProjectSetupKey(UID_A, "proj-fix-t01", PROD_ENV);
+
+    faultyStorage.onSetItem = (key) => {
+      if (key === INDEX_KEY_A) {
+        throw new Error("QuotaExceededError: index projets");
+      }
+    };
+
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.action).toBe("rejected");
+    expect(res.rollbackOk).toBe(true);
+    expect(res.nextTabs).toEqual([a.tabA]);
+    expect(res.nextActiveTabId).toBe(a.tabA.id);
+    expect(res.reason).toMatch(/index des projets/i);
+
+    // Snapshot B et setup B supprimés par le rollback ; A et index intacts
+    expect(faultyStorage.getItem(keysB.current)).toBeNull();
+    expect(faultyStorage.getItem(setupKeyB)).toBeNull();
+    expect(faultyStorage.getItem(a.keysA.current)).toBe(beforeCurrentA);
+    expect(faultyStorage.getItem(INDEX_KEY_A)).toBe(beforeIndex);
+    expect(faultyStorage.getItem(tabsKey)).toBe(beforeTabs);
+    expect(faultyStorage.getItem(activeTabKey)).toBe(beforeActiveTab);
+  });
+
+  it("FIX01-T02 — Échec écriture index onglets : rollback complet (index projets, snapshot B, setup B), import rejeté", () => {
+    const a = seedProjectA(faultyStorage);
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const beforeCurrentA = faultyStorage.getItem(a.keysA.current);
+    const beforeIndex = faultyStorage.getItem(INDEX_KEY_A);
+    const beforeTabs = faultyStorage.getItem(tabsKey);
+    const beforeActiveTab = faultyStorage.getItem(activeTabKey);
+
+    const { prepared } = makePreparedProject("proj-fix-t02", "Projet T02", "RECT-T02");
+    const keysB = buildIsometricAutosaveKeys(UID_A, "proj-fix-t02", PROD_ENV);
+    const setupKeyB = buildScopedProjectSetupKey(UID_A, "proj-fix-t02", PROD_ENV);
+
+    faultyStorage.onSetItem = (key) => {
+      if (key === tabsKey) {
+        throw new Error("QuotaExceededError: index onglets");
+      }
+    };
+
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.action).toBe("rejected");
+    expect(res.rollbackOk).toBe(true);
+    expect(res.reason).toMatch(/index des onglets/i);
+    expect(faultyStorage.getItem(keysB.current)).toBeNull();
+    expect(faultyStorage.getItem(setupKeyB)).toBeNull();
+    expect(faultyStorage.getItem(INDEX_KEY_A)).toBe(beforeIndex);
+    expect(faultyStorage.getItem(tabsKey)).toBe(beforeTabs);
+    expect(faultyStorage.getItem(activeTabKey)).toBe(beforeActiveTab);
+    expect(faultyStorage.getItem(a.keysA.current)).toBe(beforeCurrentA);
+  });
+
+  it("FIX01-T03 — Échec écriture onglet actif (dernière étape) : rollback de toutes les clés modifiées, import rejeté", () => {
+    const a = seedProjectA(faultyStorage);
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const beforeCurrentA = faultyStorage.getItem(a.keysA.current);
+    const beforeIndex = faultyStorage.getItem(INDEX_KEY_A);
+    const beforeTabs = faultyStorage.getItem(tabsKey);
+    const beforeActiveTab = faultyStorage.getItem(activeTabKey);
+
+    const { prepared } = makePreparedProject("proj-fix-t03", "Projet T03", "RECT-T03");
+    const keysB = buildIsometricAutosaveKeys(UID_A, "proj-fix-t03", PROD_ENV);
+    const setupKeyB = buildScopedProjectSetupKey(UID_A, "proj-fix-t03", PROD_ENV);
+
+    faultyStorage.onSetItem = (key) => {
+      if (key === activeTabKey) {
+        throw new Error("SecurityError: écriture activeTab refusée");
+      }
+    };
+
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.action).toBe("rejected");
+    expect(res.rollbackOk).toBe(true);
+    expect(res.nextActiveTabId).toBe(a.tabA.id);
+    expect(res.reason).toMatch(/activation/i);
+    expect(faultyStorage.getItem(keysB.current)).toBeNull();
+    expect(faultyStorage.getItem(setupKeyB)).toBeNull();
+    expect(faultyStorage.getItem(INDEX_KEY_A)).toBe(beforeIndex);
+    expect(faultyStorage.getItem(tabsKey)).toBe(beforeTabs);
+    expect(faultyStorage.getItem(activeTabKey)).toBe(beforeActiveTab);
+    expect(faultyStorage.getItem(a.keysA.current)).toBe(beforeCurrentA);
+  });
+
+  it("FIX01-T04 — Échec écriture snapshot B : A intact, aucun index modifié, import rejeté", () => {
+    const a = seedProjectA(faultyStorage);
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const beforeCurrentA = faultyStorage.getItem(a.keysA.current);
+    const beforeIndex = faultyStorage.getItem(INDEX_KEY_A);
+    const beforeTabs = faultyStorage.getItem(tabsKey);
+    const beforeActiveTab = faultyStorage.getItem(activeTabKey);
+
+    const { prepared } = makePreparedProject("proj-fix-t04", "Projet T04", "RECT-T04");
+    const keysB = buildIsometricAutosaveKeys(UID_A, "proj-fix-t04", PROD_ENV);
+    const setupKeyB = buildScopedProjectSetupKey(UID_A, "proj-fix-t04", PROD_ENV);
+
+    faultyStorage.onSetItem = (key) => {
+      if (key === keysB.current) {
+        throw new Error("QuotaExceededError: snapshot B");
+      }
+    };
+
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.action).toBe("rejected");
+    expect(faultyStorage.getItem(keysB.current)).toBeNull();
+    expect(faultyStorage.getItem(setupKeyB)).toBeNull();
+    expect(faultyStorage.getItem(a.keysA.current)).toBe(beforeCurrentA);
+    expect(faultyStorage.getItem(INDEX_KEY_A)).toBe(beforeIndex);
+    expect(faultyStorage.getItem(tabsKey)).toBe(beforeTabs);
+    expect(faultyStorage.getItem(activeTabKey)).toBe(beforeActiveTab);
+  });
+
+  it("FIX01-T05 — Échec écriture projectSetup B : rollback snapshot B, A et index intacts", () => {
+    const a = seedProjectA(faultyStorage);
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const beforeCurrentA = faultyStorage.getItem(a.keysA.current);
+    const beforeIndex = faultyStorage.getItem(INDEX_KEY_A);
+    const beforeTabs = faultyStorage.getItem(tabsKey);
+    const beforeActiveTab = faultyStorage.getItem(activeTabKey);
+
+    const { prepared } = makePreparedProject("proj-fix-t05", "Projet T05", "RECT-T05");
+    const keysB = buildIsometricAutosaveKeys(UID_A, "proj-fix-t05", PROD_ENV);
+    const setupKeyB = buildScopedProjectSetupKey(UID_A, "proj-fix-t05", PROD_ENV);
+
+    faultyStorage.onSetItem = (key) => {
+      if (key === setupKeyB) {
+        throw new Error("QuotaExceededError: projectSetup B");
+      }
+    };
+
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.action).toBe("rejected");
+    expect(res.rollbackOk).toBe(true);
+    expect(faultyStorage.getItem(keysB.current)).toBeNull();
+    expect(faultyStorage.getItem(setupKeyB)).toBeNull();
+    expect(faultyStorage.getItem(a.keysA.current)).toBe(beforeCurrentA);
+    expect(faultyStorage.getItem(INDEX_KEY_A)).toBe(beforeIndex);
+    expect(faultyStorage.getItem(tabsKey)).toBe(beforeTabs);
+    expect(faultyStorage.getItem(activeTabKey)).toBe(beforeActiveTab);
+  });
+
+  it("FIX01-T06 — Snapshot existant illisible : ID considéré occupé (jamais réutilisé)", () => {
+    const a = seedProjectA(faultyStorage);
+    const keysOccupied = buildIsometricAutosaveKeys(UID_A, "proj-fix-t06", PROD_ENV);
+    const unreadablePayload = JSON.stringify({ schemaVersion: "9.9-unknown", project: null, model: "corrupt" });
+    faultyStorage.setItem(keysOccupied.current, unreadablePayload);
+
+    const inspection = inspectStoredProjectSlot(faultyStorage, UID_A, "proj-fix-t06", PROD_ENV);
+    expect(inspection.status).toBe("invalid_json");
+
+    const { prepared } = makePreparedProject("proj-fix-t06", "Projet T06", "RECT-T06");
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.action).toBe("opened_copy_new_id");
+    expect(res.reassignedProjectId).toBe(true);
+    expect(res.targetProjectId).not.toBe("proj-fix-t06");
+    expect(faultyStorage.getItem(keysOccupied.current)).toBe(unreadablePayload);
+  });
+
+  it("FIX01-T07 — JSON stocké invalide : aucun écrasement de l'emplacement existant", () => {
+    const a = seedProjectA(faultyStorage);
+    const keysCorrupt = buildIsometricAutosaveKeys(UID_A, "proj-fix-t07", PROD_ENV);
+    const corruptRaw = "{NOT_VALID_JSON_AT_ALL!!!";
+    faultyStorage.setItem(keysCorrupt.current, corruptRaw);
+
+    const { prepared } = makePreparedProject("proj-fix-t07", "Projet T07", "RECT-T07");
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+      generateProjectId: () => "project-safe-t07",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.action).toBe("opened_copy_new_id");
+    expect(res.targetProjectId).toBe("project-safe-t07");
+    expect(faultyStorage.getItem(keysCorrupt.current)).toBe(corruptRaw);
+
+    const safeKeys = buildIsometricAutosaveKeys(UID_A, "project-safe-t07", PROD_ENV);
+    expect(JSON.parse(faultyStorage.getItem(safeKeys.current)!).project.id).toBe("project-safe-t07");
+  });
+
+  it("FIX01-T08 — Erreur de lecture du stockage : aucun ID réutilisé (refus de réutilisation)", () => {
+    const a = seedProjectA(faultyStorage);
+    const keysUnreadable = buildIsometricAutosaveKeys(UID_A, "proj-fix-t08", PROD_ENV);
+    const safeCandidateKeys = buildIsometricAutosaveKeys(UID_A, "project-safe-t08", PROD_ENV);
+
+    faultyStorage.onGetItem = (key) => {
+      if (key === keysUnreadable.current) {
+        throw new Error("DOMException: Access denied");
+      }
+    };
+
+    const inspection = inspectStoredProjectSlot(faultyStorage, UID_A, "proj-fix-t08", PROD_ENV);
+    expect(inspection.status).toBe("storage_error");
+
+    const { prepared } = makePreparedProject("proj-fix-t08", "Projet T08", "RECT-T08");
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+      generateProjectId: () => "project-safe-t08",
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.action).toBe("opened_copy_new_id");
+    expect(res.targetProjectId).toBe("project-safe-t08");
+    expect(faultyStorage.getItem(safeCandidateKeys.current)).toBeTruthy();
+
+    // Si la lecture échoue sur tous les candidats également -> import annulé sans aucune écriture
+    const { prepared: preparedAllFail } = makePreparedProject("proj-fix-t08-all", "Projet T08 All", "RECT-T08-ALL");
+    const allFailKeys = buildIsometricAutosaveKeys(UID_A, "proj-fix-t08-all", PROD_ENV);
+    const candKeys = buildIsometricAutosaveKeys(UID_A, "project-blocked-t08", PROD_ENV);
+    faultyStorage.onGetItem = (key) => {
+      if (key === allFailKeys.current || key === candKeys.current) {
+        throw new Error("DOMException: Storage unavailable");
+      }
+    };
+    const resCancelled = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...preparedAllFail,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+      generateProjectId: () => "project-blocked-t08",
+      maxIdAllocationAttempts: 4,
+    });
+    expect(resCancelled.ok).toBe(false);
+    expect(resCancelled.action).toBe("rejected");
+  });
+
+  it("FIX01-T09 — Épuisement des tentatives d'allocation d'ID : import annulé, aucun fallback aveugle, A et index intacts", () => {
+    const a = seedProjectA(faultyStorage);
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const beforeCurrentA = faultyStorage.getItem(a.keysA.current);
+    const beforeIndex = faultyStorage.getItem(INDEX_KEY_A);
+    const beforeTabs = faultyStorage.getItem(tabsKey);
+    const beforeActiveTab = faultyStorage.getItem(activeTabKey);
+
+    // Tous les IDs générés sont déjà occupés en stockage
+    const occupiedIds = ["project-taken-1", "project-taken-2", "project-taken-3"];
+    for (const id of occupiedIds) {
+      const k = buildIsometricAutosaveKeys(UID_A, id, PROD_ENV);
+      faultyStorage.setItem(k.current, "{corrupt-occupied}");
+    }
+    let idx = 0;
+
+    // Import sans ID source -> doit épuiser les 3 tentatives et annuler (pas de fallback aléatoire)
+    const { snap } = makePreparedProject("placeholder", "Projet T09", "RECT-T09");
+    const rawNoId = JSON.parse(JSON.stringify(snap));
+    delete rawNoId.project.id;
+    const preparedNoId = validateAndPrepareJsonProjectImport({
+      rawContent: JSON.stringify(rawNoId),
+      fileName: "no-id-exhaust.json",
+      effectiveUid: UID_A,
+    });
+
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...preparedNoId,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+      generateProjectId: () => occupiedIds[idx++ % occupiedIds.length],
+      maxIdAllocationAttempts: 3,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.action).toBe("rejected");
+    expect(res.reason).toMatch(/3 tentatives/i);
+    expect(faultyStorage.getItem(a.keysA.current)).toBe(beforeCurrentA);
+    expect(faultyStorage.getItem(INDEX_KEY_A)).toBe(beforeIndex);
+    expect(faultyStorage.getItem(tabsKey)).toBe(beforeTabs);
+    expect(faultyStorage.getItem(activeTabKey)).toBe(beforeActiveTab);
+  });
+
+  it("FIX01-T10 — Échec partiel du rollback : diagnostic explicite avec clés concernées", () => {
+    const a = seedProjectA(faultyStorage);
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const { prepared } = makePreparedProject("proj-fix-t10", "Projet T10", "RECT-T10");
+    const keysB = buildIsometricAutosaveKeys(UID_A, "proj-fix-t10", PROD_ENV);
+    const setupKeyB = buildScopedProjectSetupKey(UID_A, "proj-fix-t10", PROD_ENV);
+
+    faultyStorage.onSetItem = (key) => {
+      if (key === activeTabKey) {
+        throw new Error("QuotaExceededError: activeTab");
+      }
+      if (key === INDEX_KEY_A && faultyStorage.getItem(INDEX_KEY_A)?.includes("proj-fix-t10")) {
+        // Échec pendant la restauration de l'index projets
+        throw new Error("SecurityError: restore index refused");
+      }
+    };
+    faultyStorage.onRemoveItem = (key) => {
+      if (key === setupKeyB || key === keysB.current) {
+        throw new Error("SecurityError: remove blocked");
+      }
+    };
+
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.action).toBe("rejected");
+    expect(res.rollbackOk).toBe(false);
+    expect(res.rollbackFailedKeys).toEqual(expect.arrayContaining([INDEX_KEY_A, setupKeyB, keysB.current]));
+    expect(res.reason).toMatch(/Échec partiel du rollback/i);
+    expect(res.reason).toContain(keysB.current);
+    // Vérifie qu'aucune donnée métier du projet n'est divulguée dans le diagnostic
+    expect(res.reason).not.toContain("RECT-T10");
+  });
+
+  it("FIX01-T11 — Réactivation d'un projet identique avec index/activation impossible à écrire : pas de succès annoncé", () => {
+    const a = seedProjectA(faultyStorage);
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const { snap, prepared } = makePreparedProject("proj-fix-t11", "Projet T11", "RECT-T11");
+    const keysB = buildIsometricAutosaveKeys(UID_A, "proj-fix-t11", PROD_ENV);
+
+    const first = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+    expect(first.ok).toBe(true);
+    const beforeSnapB = faultyStorage.getItem(keysB.current);
+    const beforeTabs = faultyStorage.getItem(tabsKey);
+    const beforeActiveTab = faultyStorage.getItem(activeTabKey);
+
+    // Cas 1 : écriture de tabsKey échoue lors de la réactivation
+    faultyStorage.onSetItem = (key) => {
+      if (key === tabsKey) {
+        throw new Error("QuotaExceededError: reactivation tabsKey");
+      }
+    };
+    const reactivateFailTabs = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...validateAndPrepareJsonProjectImport({
+          rawContent: JSON.stringify(snap),
+          fileName: "proj-fix-t11.json",
+          effectiveUid: UID_A,
+        }),
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: first.nextTabs,
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+    expect(reactivateFailTabs.ok).toBe(false);
+    expect(reactivateFailTabs.action).toBe("rejected");
+    expect(faultyStorage.getItem(keysB.current)).toBe(beforeSnapB);
+
+    // Cas 2 : écriture d'activeTabKey échoue lors de la réactivation -> rollback de tabsKey
+    faultyStorage.onSetItem = (key) => {
+      if (key === activeTabKey) {
+        throw new Error("QuotaExceededError: reactivation activeTabKey");
+      }
+    };
+    const reactivateFailActive = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...validateAndPrepareJsonProjectImport({
+          rawContent: JSON.stringify(snap),
+          fileName: "proj-fix-t11.json",
+          effectiveUid: UID_A,
+        }),
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: first.nextTabs,
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+    expect(reactivateFailActive.ok).toBe(false);
+    expect(reactivateFailActive.action).toBe("rejected");
+    expect(reactivateFailActive.rollbackOk).toBe(true);
+    expect(faultyStorage.getItem(tabsKey)).toBe(beforeTabs);
+    expect(faultyStorage.getItem(activeTabKey)).toBe(beforeActiveTab);
+    expect(faultyStorage.getItem(keysB.current)).toBe(beforeSnapB);
+  });
+
+  it("FIX01-T12 — Import réussi : snapshot, projectSetup, index projets, onglets et onglet actif vérifiés et cohérents", () => {
+    const a = seedProjectA(faultyStorage);
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const { prepared } = makePreparedProject("proj-fix-t12", "Projet T12", "RECT-T12", "CODE-T12");
+    const keysB = buildIsometricAutosaveKeys(UID_A, "proj-fix-t12", PROD_ENV);
+
+    const writeOrder: string[] = [];
+    faultyStorage.onSetItem = (key) => {
+      writeOrder.push(key);
+    };
+
+    const res = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepared,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.action).toBe("opened_new_tab");
+    expect(res.targetProjectId).toBe("proj-fix-t12");
+
+    // activeTabKey est strictement écrit EN DERNIER
+    expect(writeOrder[writeOrder.length - 1]).toBe(activeTabKey);
+    expect(writeOrder.indexOf(INDEX_KEY_A)).toBeLessThan(writeOrder.indexOf(tabsKey));
+    expect(writeOrder.indexOf(tabsKey)).toBeLessThan(writeOrder.indexOf(activeTabKey));
+
+    // Cohérence complète relue depuis le stockage
+    expect(JSON.parse(faultyStorage.getItem(keysB.current)!).project.id).toBe("proj-fix-t12");
+    expect(readScopedProjectSetup(UID_A, "proj-fix-t12", faultyStorage, PROD_ENV)?.projectCode).toBe("CODE-T12");
+    expect(pdiReadProjectIndex(PROD_ENV, UID_A).map((e) => e.projectId)).toEqual(["proj-A", "proj-fix-t12"]);
+    expect(JSON.parse(faultyStorage.getItem(tabsKey)!)).toHaveLength(2);
+    expect(faultyStorage.getItem(activeTabKey)).toBe(res.nextActiveTabId);
+  });
+
+  it("FIX01-T13 — Régression A/B et projets tiers : un import échoué ou réussi n'altère jamais A ni les autres projets", () => {
+    const a = seedProjectA(faultyStorage);
+    const otherSetup = makeSetup({ projectName: "Projet Tiers C", projectCode: "CODE-C-TIERS" });
+    const otherSnap = buildProjectFileV474FromState(
+      makeEditorState({
+        projectId: "proj-tiers-C",
+        ownerUid: UID_A,
+        projectName: "Projet Tiers C",
+        projectSetup: otherSetup,
+        cad2dEntities: [makeRect("RECT-TIERS-C", 4500, 2000)],
+      })
+    );
+    const keysC = buildIsometricAutosaveKeys(UID_A, "proj-tiers-C", PROD_ENV);
+    const setupKeyC = buildScopedProjectSetupKey(UID_A, "proj-tiers-C", PROD_ENV);
+    expect(
+      flushProjectSnapshotToStorage({
+        snapshot: otherSnap,
+        currentKey: keysC.current,
+        expectedUserUid: UID_A,
+        activeProjectKey: "proj-tiers-C",
+        engineProjectIdRef: "proj-tiers-C",
+        storage: faultyStorage,
+        env: PROD_ENV,
+      }).ok
+    ).toBe(true);
+    expect(writeScopedProjectSetup(UID_A, "proj-tiers-C", otherSetup, faultyStorage, PROD_ENV).ok).toBe(true);
+
+    const { tabsKey, activeTabKey } = seedInitialIndexes(faultyStorage, a.tabA);
+    const beforeCurrentA = faultyStorage.getItem(a.keysA.current);
+    const beforePrevA = faultyStorage.getItem(a.keysA.previous);
+    const beforeSetupA = faultyStorage.getItem(buildScopedProjectSetupKey(UID_A, a.projectId, PROD_ENV));
+    const beforeCurrentC = faultyStorage.getItem(keysC.current);
+    const beforeSetupC = faultyStorage.getItem(setupKeyC);
+
+    // 1. Échec sur import B (index projets bloqué) -> A et C intacts
+    faultyStorage.onSetItem = (key) => {
+      if (key === INDEX_KEY_A) throw new Error("QuotaExceededError");
+    };
+    const { prepared: prepFail } = makePreparedProject("proj-B-fail-t13", "B Fail", "RECT-B-FAIL");
+    const failRes = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepFail,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+    expect(failRes.ok).toBe(false);
+    expect(faultyStorage.getItem(a.keysA.current)).toBe(beforeCurrentA);
+    expect(faultyStorage.getItem(a.keysA.previous)).toBe(beforePrevA);
+    expect(faultyStorage.getItem(buildScopedProjectSetupKey(UID_A, a.projectId, PROD_ENV))).toBe(beforeSetupA);
+    expect(faultyStorage.getItem(keysC.current)).toBe(beforeCurrentC);
+    expect(faultyStorage.getItem(setupKeyC)).toBe(beforeSetupC);
+
+    // 2. Import réussi de B -> A et C toujours 100% intacts
+    faultyStorage.onSetItem = undefined;
+    const { prepared: prepOk } = makePreparedProject("proj-B-ok-t13", "B OK", "RECT-B-OK");
+    const okRes = orchestrateMultiProjectJsonImport({
+      payload: {
+        ...prepOk,
+        flushActiveProject: makeFlushSuccess(faultyStorage, a.snapA2, UID_A, a.projectId),
+      },
+      ownerUid: UID_A,
+      workspaceTabs: [a.tabA],
+      activeTabId: a.tabA.id,
+      activeProjectId: a.projectId,
+      storage: faultyStorage,
+      env: PROD_ENV,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(faultyStorage.getItem(a.keysA.current)).toBe(beforeCurrentA);
+    expect(faultyStorage.getItem(a.keysA.previous)).toBe(beforePrevA);
+    expect(faultyStorage.getItem(buildScopedProjectSetupKey(UID_A, a.projectId, PROD_ENV))).toBe(beforeSetupA);
+    expect(faultyStorage.getItem(keysC.current)).toBe(beforeCurrentC);
+    expect(faultyStorage.getItem(setupKeyC)).toBe(beforeSetupC);
+    expect(JSON.parse(faultyStorage.getItem(tabsKey)!)).toHaveLength(2);
+    expect(faultyStorage.getItem(activeTabKey)).toBe(okRes.nextActiveTabId);
+  });
+});
+

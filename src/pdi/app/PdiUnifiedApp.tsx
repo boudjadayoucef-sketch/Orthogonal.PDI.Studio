@@ -64,6 +64,7 @@ import { PdiClientNotificationCenter } from "../notifications/PdiClientNotificat
 import { Folder, FolderOpen, Plus, X, Layers, FileText, Pin, Trash2, LayoutGrid, Search, CheckSquare, Square, Home, Box, HardDrive, PenTool, FileCode, Code2, Printer, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import PdiIsometricEditor from "../isometric/PdiIsometricEditor";
 import {
+  buildScopedProjectSetupKey,
   cloneProjectSetup,
   computeCanonicalImportContentFingerprint,
   flushProjectSnapshotToStorage,
@@ -315,7 +316,37 @@ export interface OrchestratedMultiProjectImportResult extends MultiProjectImport
   nextTabs: PdiWorkspaceTab[];
   nextActiveTabId: string | null;
   persistedSnapshot?: IsoProjectFileV474;
+  rollbackOk?: boolean;
+  rollbackFailedKeys?: string[];
 }
+
+export type StoredProjectSlotStatus =
+  | "absent"
+  | "readable"
+  | "invalid_json"
+  | "owner_mismatch"
+  | "storage_error"
+  | "key_unavailable";
+
+export interface StoredProjectSlotInspection {
+  status: StoredProjectSlotStatus;
+  snapshot?: IsoProjectFileV474;
+  reason?: string;
+}
+
+interface CapturedStorageEntry {
+  key: string;
+  existed: boolean;
+  previousValue: string | null;
+}
+
+interface RollbackReport {
+  ok: boolean;
+  failedKeys: string[];
+  details: string[];
+}
+
+const MAX_PROJECT_ID_ALLOCATION_ATTEMPTS = 16;
 
 function deriveImportedTabTitle(snapshot: IsoProjectFileV474, fileName: string): string {
   const fromProject = typeof snapshot.project?.name === "string" ? snapshot.project.name.trim() : "";
@@ -324,25 +355,125 @@ function deriveImportedTabTitle(snapshot: IsoProjectFileV474, fileName: string):
   return fromFile || "Projet importé";
 }
 
-function readStoredNormalizedSnapshot(
+function inspectStorageKeyAbsence(
+  storage: Storage,
+  key: string,
+): { absent: boolean; reason?: string } {
+  if (!key) {
+    return { absent: false, reason: "Clé de stockage indisponible." };
+  }
+  try {
+    const value = storage.getItem(key);
+    if (value !== null) {
+      return { absent: false, reason: `Emplacement déjà occupé (${key}).` };
+    }
+    return { absent: true };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { absent: false, reason: `Erreur de lecture du stockage (${key}): ${msg}` };
+  }
+}
+
+/**
+ * LOT P0-1 R2.2 FIX-01.2 — Inspection explicite d'un emplacement projet.
+ * Distingue absence confirmée, contenu lisible, JSON invalide, mismatch propriétaire,
+ * erreur d'accès stockage et clé indisponible. Seul "absent" est considéré libre.
+ */
+export function inspectStoredProjectSlot(
   storage: Storage,
   ownerUid: string,
   projectId: string,
   env?: Record<string, unknown>,
-): IsoProjectFileV474 | null {
+): StoredProjectSlotInspection {
+  let keys: ReturnType<typeof buildIsometricAutosaveKeys>;
   try {
-    const keys = buildIsometricAutosaveKeys(ownerUid, projectId, env);
-    if (!keys.current) return null;
-    const raw = storage.getItem(keys.current);
-    if (!raw) return null;
-    const migrated = migrateProjectFileV474(JSON.parse(raw), ownerUid);
-    if (migrated.project.ownerUid !== ownerUid) return null;
-    return migrated;
+    keys = buildIsometricAutosaveKeys(ownerUid, projectId, env);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { status: "key_unavailable", reason: `Impossible de calculer la clé projet: ${msg}` };
+  }
+  if (!keys.current) {
+    return { status: "key_unavailable", reason: "Clé autosave indisponible." };
+  }
+
+  let raw: string | null;
+  try {
+    raw = storage.getItem(keys.current);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { status: "storage_error", reason: `Erreur de lecture de l'emplacement (${keys.current}): ${msg}` };
+  }
+
+  if (raw === null) {
+    return { status: "absent" };
+  }
+
+  if (!raw.trim()) {
+    return { status: "invalid_json", reason: `Emplacement existant mais vide/invalide (${keys.current}).` };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
   } catch {
-    return null;
+    return { status: "invalid_json", reason: `JSON stocké invalide ou illisible (${keys.current}).` };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { status: "invalid_json", reason: `Structure JSON stockée invalide (${keys.current}).` };
+  }
+
+  const rawOwnerUid =
+    typeof (parsed as { project?: { ownerUid?: unknown } }).project?.ownerUid === "string"
+      ? ((parsed as { project: { ownerUid: string } }).project.ownerUid).trim()
+      : "";
+  if (rawOwnerUid && rawOwnerUid !== ownerUid) {
+    return { status: "owner_mismatch", reason: `Emplacement appartenant à un autre utilisateur (${keys.current}).` };
+  }
+
+  try {
+    const migrated = migrateProjectFileV474(parsed as Record<string, unknown>, ownerUid);
+    if (migrated.project.ownerUid !== ownerUid) {
+      return { status: "owner_mismatch", reason: `Propriétaire incompatible dans l'emplacement (${keys.current}).` };
+    }
+    return { status: "readable", snapshot: migrated };
+  } catch {
+    return { status: "invalid_json", reason: `Snapshot stocké incompatible ou corrompu (${keys.current}).` };
   }
 }
 
+function isProjectIdSafeCandidate(candidate: string): boolean {
+  if (!candidate || typeof candidate !== "string") return false;
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed !== candidate || trimmed.length > 128) return false;
+  if (trimmed === "default" || trimmed === "null" || trimmed === "undefined" || trimmed === "NaN") {
+    return false;
+  }
+  return /^[A-Za-z0-9_-]+$/.test(trimmed);
+}
+
+interface ProjectIdAllocationResult {
+  ok: boolean;
+  projectId?: string;
+  reason?: string;
+}
+
+interface CaptureStorageKeyResult {
+  ok: boolean;
+  entry?: CapturedStorageEntry;
+  reason?: string;
+}
+
+interface StorageWriteVerifyResult {
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * LOT P0-1 R2.2 FIX-01.2 — Allocation stricte d'un nouvel identifiant projet vérifié absent.
+ * Aucun fallback non vérifié : si aucun emplacement confirmé absent n'est trouvé après
+ * MAX_PROJECT_ID_ALLOCATION_ATTEMPTS tentatives, l'import doit être annulé.
+ */
 function allocateUnusedProjectId(
   ownerUid: string,
   activeProjectId: string,
@@ -350,24 +481,176 @@ function allocateUnusedProjectId(
   storage: Storage,
   generator: () => string,
   env?: Record<string, unknown>,
-): string {
+  maxAttempts: number = MAX_PROJECT_ID_ALLOCATION_ATTEMPTS,
+): ProjectIdAllocationResult {
   const usedIds = new Set<string>([activeProjectId, ...tabs.map((t) => t.projectId)]);
-  for (let attempt = 0; attempt < 16; attempt++) {
+  let lastReason = "Aucun identifiant libre confirmé dans le stockage.";
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const candidate = generator();
-    if (!candidate || candidate === "default" || usedIds.has(candidate)) continue;
-    const candidateKeys = buildIsometricAutosaveKeys(ownerUid, candidate, env);
-    if (candidateKeys.current && storage.getItem(candidateKeys.current) !== null) continue;
-    return candidate;
+    if (!isProjectIdSafeCandidate(candidate)) {
+      lastReason = "Identifiant généré invalide ou réservé.";
+      continue;
+    }
+    if (usedIds.has(candidate)) {
+      lastReason = "Collision avec un onglet ou projet déjà ouvert.";
+      continue;
+    }
+
+    const slot = inspectStoredProjectSlot(storage, ownerUid, candidate, env);
+    if (slot.status !== "absent") {
+      lastReason = slot.reason || `Emplacement non libre (${slot.status}).`;
+      continue;
+    }
+
+    let candidateKeys: ReturnType<typeof buildIsometricAutosaveKeys>;
+    let candidateSetupKey: string;
+    try {
+      candidateKeys = buildIsometricAutosaveKeys(ownerUid, candidate, env);
+      candidateSetupKey = buildScopedProjectSetupKey(ownerUid, candidate, env);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastReason = `Impossible de dériver les clés du nouvel ID: ${msg}`;
+      continue;
+    }
+
+    const prevCheck = inspectStorageKeyAbsence(storage, candidateKeys.previous);
+    if (!prevCheck.absent) {
+      lastReason = prevCheck.reason || "Emplacement archive précédente non libre.";
+      continue;
+    }
+    const corruptCheck = inspectStorageKeyAbsence(storage, candidateKeys.corrupt);
+    if (!corruptCheck.absent) {
+      lastReason = corruptCheck.reason || "Emplacement archive corrompue non libre.";
+      continue;
+    }
+    const setupCheck = inspectStorageKeyAbsence(storage, candidateSetupKey);
+    if (!setupCheck.absent) {
+      lastReason = setupCheck.reason || "Emplacement fiche projet non libre.";
+      continue;
+    }
+
+    return { ok: true, projectId: candidate };
   }
-  return `${generator()}-${Math.random().toString(36).slice(2, 6)}`;
+  return {
+    ok: false,
+    reason: `Impossible d'allouer un identifiant projet libre vérifié après ${maxAttempts} tentatives (${lastReason}). Import annulé.`,
+  };
+}
+
+function captureStorageKeyState(
+  storage: Storage,
+  key: string,
+  protectedKeys: Set<string>,
+): CaptureStorageKeyResult {
+  if (!key) {
+    return { ok: false, reason: "Clé de stockage cible indisponible." };
+  }
+  if (protectedKeys.has(key)) {
+    return { ok: false, reason: `Clé protégée du projet actif A ciblée (${key}) : opération bloquée.` };
+  }
+  try {
+    const previousValue = storage.getItem(key);
+    return {
+      ok: true,
+      entry: {
+        key,
+        existed: previousValue !== null,
+        previousValue,
+      },
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: `Impossible de lire l'état initial de ${key} : ${msg}` };
+  }
+}
+
+function writeAndVerifyStorageKey(
+  storage: Storage,
+  key: string,
+  value: string,
+  protectedKeys: Set<string>,
+): StorageWriteVerifyResult {
+  if (!key) {
+    return { ok: false, reason: "Clé de stockage cible indisponible." };
+  }
+  if (protectedKeys.has(key)) {
+    return { ok: false, reason: `Écriture bloquée sur une clé protégée du projet actif A (${key}).` };
+  }
+  try {
+    storage.setItem(key, value);
+    const readBack = storage.getItem(key);
+    if (readBack !== value) {
+      return { ok: false, reason: `Vérification d'écriture échouée pour ${key} (contenu relu différent).` };
+    }
+    return { ok: true };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: `Échec d'écriture dans ${key} : ${msg}` };
+  }
+}
+
+function rollbackCapturedEntries(
+  storage: Storage,
+  entries: CapturedStorageEntry[],
+  protectedKeys: Set<string>,
+): RollbackReport {
+  const failedKeys: string[] = [];
+  const details: string[] = [];
+
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!entry || !entry.key) continue;
+    if (protectedKeys.has(entry.key)) {
+      failedKeys.push(entry.key);
+      details.push(`${entry.key}: ignoré (clé protégée du projet actif A)`);
+      continue;
+    }
+    try {
+      if (entry.existed && entry.previousValue !== null) {
+        storage.setItem(entry.key, entry.previousValue);
+        const restored = storage.getItem(entry.key);
+        if (restored !== entry.previousValue) {
+          failedKeys.push(entry.key);
+          details.push(`${entry.key}: restauration non confirmée après écriture`);
+        }
+      } else {
+        storage.removeItem(entry.key);
+        const afterRemove = storage.getItem(entry.key);
+        if (afterRemove !== null) {
+          failedKeys.push(entry.key);
+          details.push(`${entry.key}: suppression non confirmée lors du rollback`);
+        }
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      failedKeys.push(entry.key);
+      details.push(`${entry.key}: ${msg}`);
+    }
+  }
+
+  return {
+    ok: failedKeys.length === 0,
+    failedKeys,
+    details,
+  };
+}
+
+function formatFailureWithRollback(
+  baseReason: string,
+  rollback: RollbackReport,
+): string {
+  if (rollback.ok) return baseReason;
+  return `${baseReason} | Échec partiel du rollback sur : ${rollback.details.join(" ; ")}`;
 }
 
 /**
- * LOT P0-1 R2.2 (R22.3 à R22.6) — Orchestration centrale et isolée d'un import JSON multi-projets :
+ * LOT P0-1 R2.2 + FIX-01 — Orchestration centrale, isolée et fonctionnellement atomique
+ * d'un import JSON multi-projets :
  * 1. Exécute et vérifie le flush protégé R2.1 du projet actif A avant toute écriture de B.
- * 2. Résout l'identité cible (réactivation si identique, copie nouvel ID si divergent ou ID manquant/invalide).
- * 3. Persiste B et son projectSetup dans leurs clés scopées dédiées via les garde-fous R2.1.
- * 4. Met à jour l'index projets et les onglets sans jamais modifier ni supprimer les clés de A.
+ * 2. Inspecte strictement l'emplacement cible (seul "absent" est libre ; illisible/invalide/inaccessible = occupé).
+ * 3. Capture les anciennes valeurs des clés à modifier sans jamais toucher aux clés protégées de A.
+ * 4. Persiste et vérifie snapshot B, projectSetup B, index projets, index onglets puis onglet actif en dernier.
+ * 5. En cas d'échec, effectue un rollback contrôlé et retourne ok: false avec diagnostic explicite.
  */
 export function orchestrateMultiProjectJsonImport(params: {
   payload: ValidatedJsonProjectImportPayload;
@@ -379,6 +662,7 @@ export function orchestrateMultiProjectJsonImport(params: {
   env?: Record<string, unknown>;
   generateProjectId?: () => string;
   generateTabId?: () => string;
+  maxIdAllocationAttempts?: number;
 }): OrchestratedMultiProjectImportResult {
   const {
     payload,
@@ -412,6 +696,11 @@ export function orchestrateMultiProjectJsonImport(params: {
 
   // R22.3 — Préservation obligatoire du projet actif A avant toute ouverture de B
   const activeKeysA = buildIsometricAutosaveKeys(normalizedUid, normalizedActiveProjectId, env);
+  const activeSetupKeyA = buildScopedProjectSetupKey(normalizedUid, normalizedActiveProjectId, env);
+  const protectedKeysA = new Set<string>(
+    [activeKeysA.current, activeKeysA.previous, activeKeysA.corrupt, activeKeysA.legacy, activeSetupKeyA].filter(Boolean)
+  );
+
   const flushRes = payload.flushActiveProject();
   if (!flushRes || !flushRes.ok) {
     return {
@@ -426,7 +715,21 @@ export function orchestrateMultiProjectJsonImport(params: {
   }
 
   // Vérification que l'archive éventuellement écrite pour A correspond toujours à (normalizedUid, normalizedActiveProjectId)
-  const storedRawA = activeKeysA.current ? storage.getItem(activeKeysA.current) : null;
+  let storedRawA: string | null = null;
+  if (activeKeysA.current) {
+    try {
+      storedRawA = storage.getItem(activeKeysA.current);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        action: "cancelled_flush_failed",
+        reason: `Erreur de lecture de l'archive du projet actif A après flush (${msg}) : ouverture annulée.`,
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+  }
   if (storedRawA) {
     try {
       const parsedA = JSON.parse(storedRawA);
@@ -464,7 +767,9 @@ export function orchestrateMultiProjectJsonImport(params: {
         if (typeof parsedA?.project?.name === "string" && parsedA.project.name.trim()) {
           activeTitle = parsedA.project.name.trim();
         }
-      } catch {}
+      } catch {
+        // parsedA déjà validé ci-dessus
+      }
     }
     baseTabs.push({
       id: activeTabId || generateTabId(),
@@ -476,7 +781,10 @@ export function orchestrateMultiProjectJsonImport(params: {
     });
   }
 
-  // R22.4 — Résolution d'identité et détection de doublons (jamais basée uniquement sur le nom)
+  const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(normalizedUid, env);
+  const indexStorageKey = resolveProjectIndexStorageKey(env, normalizedUid);
+
+  // R22.4 + FIX-01.2 — Résolution d'identité et inspection stricte des emplacements existants
   const importedFingerprint = computeCanonicalImportContentFingerprint(payload.snapshot);
   const candidateSourceId =
     payload.sourceProjectIdStatus === "valid" && payload.sourceProjectId
@@ -486,18 +794,29 @@ export function orchestrateMultiProjectJsonImport(params: {
   let targetProjectId: string;
   let action: "opened_new_tab" | "reactivated_existing_tab" | "opened_copy_new_id";
   let reassignedProjectId = false;
+  let shouldPersistProjectData = true;
   let reason: string | undefined;
 
   if (!candidateSourceId) {
-    // ID source manquant ou invalide/incompatible -> nouvel ID unique garanti
-    targetProjectId = allocateUnusedProjectId(
+    const allocation = allocateUnusedProjectId(
       normalizedUid,
       normalizedActiveProjectId,
       baseTabs,
       storage,
       generateProjectId,
       env,
+      params.maxIdAllocationAttempts,
     );
+    if (!allocation.ok) {
+      return {
+        ok: false,
+        action: "rejected",
+        reason: allocation.reason,
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+    targetProjectId = allocation.projectId;
     action = "opened_new_tab";
     reassignedProjectId = true;
     reason =
@@ -506,80 +825,220 @@ export function orchestrateMultiProjectJsonImport(params: {
         : "Aucun identifiant source dans le JSON : nouvel ID unique généré.";
   } else {
     const existingTab = baseTabs.find((t) => t.projectId === candidateSourceId);
-    const existingStoredSnapshot = readStoredNormalizedSnapshot(
-      storage,
-      normalizedUid,
-      candidateSourceId,
-      env,
-    );
+    const slotInspection = inspectStoredProjectSlot(storage, normalizedUid, candidateSourceId, env);
 
     if (existingTab) {
-      // Un onglet avec ce projectId est déjà ouvert
-      const existingFingerprint = existingStoredSnapshot
-        ? computeCanonicalImportContentFingerprint(existingStoredSnapshot)
-        : null;
-      if (existingFingerprint !== null && existingFingerprint === importedFingerprint) {
-        // Réimport strictement identique -> réactivation de l'onglet existant sans doublon ni écriture
-        const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(normalizedUid, env);
-        try {
-          storage.setItem(tabsKey, JSON.stringify(baseTabs));
-          storage.setItem(activeTabKey, existingTab.id);
-        } catch {}
-        return {
-          ok: true,
-          action: "reactivated_existing_tab",
-          targetProjectId: existingTab.projectId,
-          targetTabId: existingTab.id,
-          reassignedProjectId: false,
-          nextTabs: baseTabs,
-          nextActiveTabId: existingTab.id,
-        };
+      // FIX-01.4 — Réactivation uniquement si l'onglet existe, le snapshot est lisible, propriétaire valide et contenu identique
+      if (
+        slotInspection.status === "readable" &&
+        slotInspection.snapshot &&
+        slotInspection.snapshot.project.id === existingTab.projectId &&
+        slotInspection.snapshot.project.ownerUid === normalizedUid
+      ) {
+        const existingFingerprint = computeCanonicalImportContentFingerprint(slotInspection.snapshot);
+        if (existingFingerprint === importedFingerprint) {
+          const capTabs = captureStorageKeyState(storage, tabsKey, protectedKeysA);
+          if (!capTabs.ok) {
+            return {
+              ok: false,
+              action: "rejected",
+              reason: `Réactivation impossible : ${capTabs.reason}`,
+              nextTabs: workspaceTabs,
+              nextActiveTabId: activeTabId,
+            };
+          }
+          const capActiveTab = captureStorageKeyState(storage, activeTabKey, protectedKeysA);
+          if (!capActiveTab.ok) {
+            return {
+              ok: false,
+              action: "rejected",
+              reason: `Réactivation impossible : ${capActiveTab.reason}`,
+              nextTabs: workspaceTabs,
+              nextActiveTabId: activeTabId,
+            };
+          }
+
+          const touchedReactivation: CapturedStorageEntry[] = [];
+          const writeTabsRes = writeAndVerifyStorageKey(
+            storage,
+            tabsKey,
+            JSON.stringify(baseTabs),
+            protectedKeysA,
+          );
+          if (!writeTabsRes.ok) {
+            return {
+              ok: false,
+              action: "rejected",
+              reason: `Échec de persistance de l'index des onglets lors de la réactivation : ${writeTabsRes.reason}`,
+              nextTabs: workspaceTabs,
+              nextActiveTabId: activeTabId,
+            };
+          }
+          touchedReactivation.push(capTabs.entry);
+
+          const writeActiveTabRes = writeAndVerifyStorageKey(
+            storage,
+            activeTabKey,
+            existingTab.id,
+            protectedKeysA,
+          );
+          if (!writeActiveTabRes.ok) {
+            const rollback = rollbackCapturedEntries(storage, touchedReactivation, protectedKeysA);
+            return {
+              ok: false,
+              action: "rejected",
+              reason: formatFailureWithRollback(
+                `Échec d'activation de l'onglet existant : ${writeActiveTabRes.reason}`,
+                rollback,
+              ),
+              nextTabs: workspaceTabs,
+              nextActiveTabId: activeTabId,
+              rollbackOk: rollback.ok,
+              rollbackFailedKeys: rollback.failedKeys.length ? rollback.failedKeys : undefined,
+            };
+          }
+
+          return {
+            ok: true,
+            action: "reactivated_existing_tab",
+            targetProjectId: existingTab.projectId,
+            targetTabId: existingTab.id,
+            reassignedProjectId: false,
+            nextTabs: baseTabs,
+            nextActiveTabId: existingTab.id,
+          };
+        }
       }
-      // Même ID mais contenu divergent -> JAMAIS écraser l'existant, créer une copie avec un nouvel ID unique
-      targetProjectId = allocateUnusedProjectId(
+
+      // Même ID mais contenu divergent, illisible, propriétaire mismatch ou erreur de lecture -> jamais écraser
+      const allocation = allocateUnusedProjectId(
         normalizedUid,
         normalizedActiveProjectId,
         baseTabs,
         storage,
         generateProjectId,
         env,
+        params.maxIdAllocationAttempts,
       );
+      if (!allocation.ok) {
+        return {
+          ok: false,
+          action: "rejected",
+          reason: allocation.reason,
+          nextTabs: workspaceTabs,
+          nextActiveTabId: activeTabId,
+        };
+      }
+      targetProjectId = allocation.projectId;
       action = "opened_copy_new_id";
       reassignedProjectId = true;
-      reason = "Même identifiant projet avec contenu divergent : copie créée avec un nouvel ID unique.";
-    } else if (existingStoredSnapshot) {
-      // Projet présent en stockage local (onglet fermé) avec le même ID
-      const existingFingerprint = computeCanonicalImportContentFingerprint(existingStoredSnapshot);
-      if (existingFingerprint === importedFingerprint) {
-        targetProjectId = candidateSourceId;
-        action = "opened_new_tab";
-      } else {
-        targetProjectId = allocateUnusedProjectId(
+      reason =
+        slotInspection.status === "readable"
+          ? "Même identifiant projet avec contenu divergent : copie créée avec un nouvel ID unique."
+          : `Emplacement existant non réutilisable (${slotInspection.status}) : copie créée avec un nouvel ID unique.`;
+    } else if (slotInspection.status === "absent") {
+      // Seul un emplacement confirmé absent est libre pour une nouvelle création sous cet ID
+      const candidateKeys = buildIsometricAutosaveKeys(normalizedUid, candidateSourceId, env);
+      const candidateSetupKey = buildScopedProjectSetupKey(normalizedUid, candidateSourceId, env);
+      const setupCheck = inspectStorageKeyAbsence(storage, candidateSetupKey);
+      const prevCheck = inspectStorageKeyAbsence(storage, candidateKeys.previous);
+      if (!setupCheck.absent || !prevCheck.absent) {
+        const allocation = allocateUnusedProjectId(
           normalizedUid,
           normalizedActiveProjectId,
           baseTabs,
           storage,
           generateProjectId,
           env,
+          params.maxIdAllocationAttempts,
         );
+        if (!allocation.ok) {
+          return {
+            ok: false,
+            action: "rejected",
+            reason: allocation.reason,
+            nextTabs: workspaceTabs,
+            nextActiveTabId: activeTabId,
+          };
+        }
+        targetProjectId = allocation.projectId;
+        action = "opened_copy_new_id";
+        reassignedProjectId = true;
+        reason = "Emplacement secondaire déjà occupé ou inaccessible : copie créée avec un nouvel ID unique.";
+      } else {
+        targetProjectId = candidateSourceId;
+        action = "opened_new_tab";
+      }
+    } else if (slotInspection.status === "readable" && slotInspection.snapshot) {
+      // Projet fermé présent en stockage local avec le même ID
+      const existingFingerprint = computeCanonicalImportContentFingerprint(slotInspection.snapshot);
+      if (existingFingerprint === importedFingerprint) {
+        targetProjectId = candidateSourceId;
+        action = "opened_new_tab";
+        shouldPersistProjectData = false;
+      } else {
+        const allocation = allocateUnusedProjectId(
+          normalizedUid,
+          normalizedActiveProjectId,
+          baseTabs,
+          storage,
+          generateProjectId,
+          env,
+          params.maxIdAllocationAttempts,
+        );
+        if (!allocation.ok) {
+          return {
+            ok: false,
+            action: "rejected",
+            reason: allocation.reason,
+            nextTabs: workspaceTabs,
+            nextActiveTabId: activeTabId,
+          };
+        }
+        targetProjectId = allocation.projectId;
         action = "opened_copy_new_id";
         reassignedProjectId = true;
         reason =
           "Conflit avec un projet enregistré de même identifiant et contenu différent : copie créée avec un nouvel ID unique.";
       }
     } else {
-      // Nouveau projet libre
-      targetProjectId = candidateSourceId;
-      action = "opened_new_tab";
+      // Emplacement existant mais invalid_json / owner_mismatch / storage_error / key_unavailable -> JAMAIS écraser ni réutiliser
+      const allocation = allocateUnusedProjectId(
+        normalizedUid,
+        normalizedActiveProjectId,
+        baseTabs,
+        storage,
+        generateProjectId,
+        env,
+        params.maxIdAllocationAttempts,
+      );
+      if (!allocation.ok) {
+        return {
+          ok: false,
+          action: "rejected",
+          reason: `${slotInspection.reason || "Emplacement existant occupé ou inaccessible."} ${allocation.reason}`,
+          nextTabs: workspaceTabs,
+          nextActiveTabId: activeTabId,
+        };
+      }
+      targetProjectId = allocation.projectId;
+      action = "opened_copy_new_id";
+      reassignedProjectId = true;
+      reason =
+        slotInspection.reason ||
+        `Emplacement existant non vérifiable (${slotInspection.status}) : copie créée avec un nouvel ID unique sans écrasement.`;
     }
   }
 
   // Sécurité absolue : ne jamais écrire le nouveau projet B dans l'emplacement du projet actif A
   const targetKeys = buildIsometricAutosaveKeys(normalizedUid, targetProjectId, env);
+  const targetSetupKey = buildScopedProjectSetupKey(normalizedUid, targetProjectId, env);
   if (
     !targetKeys.current ||
+    !targetSetupKey ||
     targetProjectId === normalizedActiveProjectId ||
-    targetKeys.current === activeKeysA.current
+    protectedKeysA.has(targetKeys.current) ||
+    protectedKeysA.has(targetSetupKey)
   ) {
     return {
       ok: false,
@@ -590,7 +1049,113 @@ export function orchestrateMultiProjectJsonImport(params: {
     };
   }
 
-  // R22.5 — Persistance isolée en réutilisant strictement les protections R2.1
+  // FIX-01.3 — Étape 1 : Capturer les anciennes valeurs de toutes les clés susceptibles d'être modifiées
+  const capIndex = captureStorageKeyState(storage, indexStorageKey, protectedKeysA);
+  if (!capIndex.ok) {
+    return {
+      ok: false,
+      action: "rejected",
+      reason: `Lecture préalable de l'index des projets échouée : ${capIndex.reason}`,
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+    };
+  }
+  const capTabs = captureStorageKeyState(storage, tabsKey, protectedKeysA);
+  if (!capTabs.ok) {
+    return {
+      ok: false,
+      action: "rejected",
+      reason: `Lecture préalable de l'index des onglets échouée : ${capTabs.reason}`,
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+    };
+  }
+  const capActiveTab = captureStorageKeyState(storage, activeTabKey, protectedKeysA);
+  if (!capActiveTab.ok) {
+    return {
+      ok: false,
+      action: "rejected",
+      reason: `Lecture préalable de l'onglet actif échouée : ${capActiveTab.reason}`,
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+    };
+  }
+
+  let capTargetSnapshot: CapturedStorageEntry | null = null;
+  let capTargetPrevious: CapturedStorageEntry | null = null;
+  let capTargetSetup: CapturedStorageEntry | null = null;
+  if (shouldPersistProjectData) {
+    const resSnapCap = captureStorageKeyState(storage, targetKeys.current, protectedKeysA);
+    if (!resSnapCap.ok) {
+      return {
+        ok: false,
+        action: "rejected",
+        reason: `Lecture préalable de l'emplacement snapshot cible échouée : ${resSnapCap.reason}`,
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+    if (resSnapCap.entry.existed) {
+      return {
+        ok: false,
+        action: "rejected",
+        reason: "Collision détectée avant écriture : l'emplacement cible n'est pas vide.",
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+    capTargetSnapshot = resSnapCap.entry;
+
+    const resPrevCap = captureStorageKeyState(storage, targetKeys.previous, protectedKeysA);
+    if (!resPrevCap.ok) {
+      return {
+        ok: false,
+        action: "rejected",
+        reason: `Lecture préalable de l'archive précédente cible échouée : ${resPrevCap.reason}`,
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+    capTargetPrevious = resPrevCap.entry;
+
+    const resSetupCap = captureStorageKeyState(storage, targetSetupKey, protectedKeysA);
+    if (!resSetupCap.ok) {
+      return {
+        ok: false,
+        action: "rejected",
+        reason: `Lecture préalable de la fiche projet cible échouée : ${resSetupCap.reason}`,
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+    capTargetSetup = resSetupCap.entry;
+  }
+
+  // Préparer et valider l'index des projets avant toute écriture
+  let nextProjectIndexList: PdiProjectIndexEntry[];
+  try {
+    const rawIdx = capIndex.entry.previousValue;
+    const parsedIdx = rawIdx ? JSON.parse(rawIdx) : [];
+    if (!Array.isArray(parsedIdx)) {
+      return {
+        ok: false,
+        action: "rejected",
+        reason: "Index des projets existant invalide (format non tableau) : import annulé sans écrasement.",
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+    nextProjectIndexList = parsedIdx.filter((entry) => entry && typeof entry.projectId === "string");
+  } catch {
+    return {
+      ok: false,
+      action: "rejected",
+      reason: "Index des projets existant illisible (JSON invalide) : import annulé sans écrasement.",
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+    };
+  }
+
   const finalSnapshot: IsoProjectFileV474 = {
     ...payload.snapshot,
     project: {
@@ -599,54 +1164,6 @@ export function orchestrateMultiProjectJsonImport(params: {
       ownerUid: normalizedUid,
     },
   };
-
-  const persistSnapshotRes = flushProjectSnapshotToStorage({
-    snapshot: finalSnapshot,
-    currentKey: targetKeys.current,
-    previousKey: targetKeys.previous,
-    expectedUserUid: normalizedUid,
-    activeProjectKey: targetProjectId,
-    engineProjectIdRef: targetProjectId,
-    forceEvenIfEmpty: true,
-    storage,
-    env,
-  });
-
-  if (!persistSnapshotRes.ok) {
-    return {
-      ok: false,
-      action: "rejected",
-      reason: persistSnapshotRes.error || "Échec de persistance du snapshot importé.",
-      nextTabs: workspaceTabs,
-      nextActiveTabId: activeTabId,
-    };
-  }
-
-  const setupToPersist = finalSnapshot.project.projectSetup
-    ? cloneProjectSetup(finalSnapshot.project.projectSetup)
-    : cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP);
-  const persistSetupRes = writeGuardedScopedProjectSetup({
-    userUid: normalizedUid,
-    activeProjectKey: targetProjectId,
-    engineProjectIdRef: targetProjectId,
-    snapshotProjectId: finalSnapshot.project.id,
-    setup: setupToPersist,
-    storage,
-    env,
-  });
-
-  if (!persistSetupRes.ok) {
-    try {
-      storage.removeItem(targetKeys.current);
-    } catch {}
-    return {
-      ok: false,
-      action: "rejected",
-      reason: persistSetupRes.error || "Échec de persistance de la fiche projet importée.",
-      nextTabs: workspaceTabs,
-      nextActiveTabId: activeTabId,
-    };
-  }
 
   const resolvedTitle = deriveImportedTabTitle(finalSnapshot, payload.fileName);
   const nextTabId = generateTabId();
@@ -660,38 +1177,176 @@ export function orchestrateMultiProjectJsonImport(params: {
   };
   const nextTabs = [...baseTabs, nextTab];
 
-  // Mise à jour de l'index des projets et de l'index des onglets sans supprimer les autres entrées
-  const indexStorageKey = resolveProjectIndexStorageKey(env, normalizedUid);
-  try {
-    const rawIdx = storage.getItem(indexStorageKey);
-    const parsedIdx = rawIdx ? JSON.parse(rawIdx) : [];
-    const list: PdiProjectIndexEntry[] = Array.isArray(parsedIdx)
-      ? parsedIdx.filter((entry) => entry && typeof entry.projectId === "string")
-      : [];
-    const nowIso = new Date().toISOString();
-    const existingEntry = list.find((item) => item.projectId === targetProjectId);
-    if (existingEntry) {
-      existingEntry.title = resolvedTitle;
-      existingEntry.module = "isometric";
-      existingEntry.updatedAt = nowIso;
-    } else {
-      list.push({
-        projectId: targetProjectId,
-        title: resolvedTitle,
-        module: "isometric",
-        updatedAt: nowIso,
-      });
-    }
-    storage.setItem(indexStorageKey, JSON.stringify(list));
-
-    const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(normalizedUid, env);
-    storage.setItem(tabsKey, JSON.stringify(nextTabs));
-    storage.setItem(activeTabKey, nextTabId);
-  } catch {
-    // Non-blocking fallback handled by React state persistence
+  const nowIso = new Date().toISOString();
+  const existingEntry = nextProjectIndexList.find((item) => item.projectId === targetProjectId);
+  if (existingEntry) {
+    existingEntry.title = resolvedTitle;
+    existingEntry.module = "isometric";
+    existingEntry.updatedAt = nowIso;
+  } else {
+    nextProjectIndexList.push({
+      projectId: targetProjectId,
+      title: resolvedTitle,
+      module: "isometric",
+      updatedAt: nowIso,
+    });
   }
 
-  // R22.6 — Retourne le nouvel état d'onglets avec B actif et A conservé
+  const touchedEntries: CapturedStorageEntry[] = [];
+  const abortWithRollback = (baseReason: string): OrchestratedMultiProjectImportResult => {
+    const rollback = rollbackCapturedEntries(storage, touchedEntries, protectedKeysA);
+    return {
+      ok: false,
+      action: "rejected",
+      reason: formatFailureWithRollback(baseReason, rollback),
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+      rollbackOk: rollback.ok,
+      rollbackFailedKeys: rollback.failedKeys.length ? rollback.failedKeys : undefined,
+    };
+  };
+
+  // FIX-01.3 — Étapes 4 & 5 : Persister snapshot B et projectSetup B (avec garde-fous R2.1)
+  if (shouldPersistProjectData && capTargetSnapshot && capTargetSetup) {
+    const persistSnapshotRes = flushProjectSnapshotToStorage({
+      snapshot: finalSnapshot,
+      currentKey: targetKeys.current,
+      previousKey: targetKeys.previous,
+      expectedUserUid: normalizedUid,
+      activeProjectKey: targetProjectId,
+      engineProjectIdRef: targetProjectId,
+      forceEvenIfEmpty: true,
+      storage,
+      env,
+    });
+
+    if (!persistSnapshotRes.ok) {
+      // Vérifier si une écriture partielle a malgré tout laissé une trace dans targetKeys.current
+      try {
+        if (storage.getItem(targetKeys.current) !== null) {
+          touchedEntries.push(capTargetSnapshot);
+        }
+      } catch {
+        touchedEntries.push(capTargetSnapshot);
+      }
+      if (capTargetPrevious && !capTargetPrevious.existed) {
+        try {
+          if (storage.getItem(targetKeys.previous) !== null) {
+            touchedEntries.push(capTargetPrevious);
+          }
+        } catch {
+          touchedEntries.push(capTargetPrevious);
+        }
+      }
+      if (touchedEntries.length > 0) {
+        return abortWithRollback(
+          persistSnapshotRes.error || "Échec de persistance du snapshot importé.",
+        );
+      }
+      return {
+        ok: false,
+        action: "rejected",
+        reason: persistSnapshotRes.error || "Échec de persistance du snapshot importé.",
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+
+    touchedEntries.push(capTargetSnapshot);
+    if (capTargetPrevious) {
+      try {
+        if (storage.getItem(targetKeys.previous) !== capTargetPrevious.previousValue) {
+          touchedEntries.push(capTargetPrevious);
+        }
+      } catch {
+        touchedEntries.push(capTargetPrevious);
+      }
+    }
+
+    // Double vérification de lecture du snapshot B
+    try {
+      const persistedSnapRaw = storage.getItem(targetKeys.current);
+      if (!persistedSnapRaw) {
+        return abortWithRollback("Vérification post-écriture du snapshot importé échouée.");
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return abortWithRollback(`Erreur de relecture du snapshot importé : ${msg}`);
+    }
+
+    const setupToPersist = finalSnapshot.project.projectSetup
+      ? cloneProjectSetup(finalSnapshot.project.projectSetup)
+      : cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP);
+    const persistSetupRes = writeGuardedScopedProjectSetup({
+      userUid: normalizedUid,
+      activeProjectKey: targetProjectId,
+      engineProjectIdRef: targetProjectId,
+      snapshotProjectId: finalSnapshot.project.id,
+      setup: setupToPersist,
+      storage,
+      env,
+    });
+
+    if (!persistSetupRes.ok) {
+      try {
+        if (storage.getItem(targetSetupKey) !== capTargetSetup.previousValue) {
+          touchedEntries.push(capTargetSetup);
+        }
+      } catch {
+        touchedEntries.push(capTargetSetup);
+      }
+      return abortWithRollback(
+        persistSetupRes.error || "Échec de persistance de la fiche projet importée.",
+      );
+    }
+    touchedEntries.push(capTargetSetup);
+
+    try {
+      if (!storage.getItem(targetSetupKey)) {
+        return abortWithRollback("Vérification post-écriture de la fiche projet importée échouée.");
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return abortWithRollback(`Erreur de relecture de la fiche projet importée : ${msg}`);
+    }
+  }
+
+  // FIX-01.3 — Étape 6 : Persister et vérifier l'index des projets
+  const writeIndexRes = writeAndVerifyStorageKey(
+    storage,
+    indexStorageKey,
+    JSON.stringify(nextProjectIndexList),
+    protectedKeysA,
+  );
+  if (!writeIndexRes.ok) {
+    return abortWithRollback(`Échec de persistance de l'index des projets : ${writeIndexRes.reason}`);
+  }
+  touchedEntries.push(capIndex.entry);
+
+  // Persister et vérifier l'index des onglets
+  const writeTabsRes = writeAndVerifyStorageKey(
+    storage,
+    tabsKey,
+    JSON.stringify(nextTabs),
+    protectedKeysA,
+  );
+  if (!writeTabsRes.ok) {
+    return abortWithRollback(`Échec de persistance de l'index des onglets : ${writeTabsRes.reason}`);
+  }
+  touchedEntries.push(capTabs.entry);
+
+  // FIX-01.3 — Étape 7 : Persister et vérifier l'onglet actif EN DERNIER
+  const writeActiveTabRes = writeAndVerifyStorageKey(
+    storage,
+    activeTabKey,
+    nextTabId,
+    protectedKeysA,
+  );
+  if (!writeActiveTabRes.ok) {
+    return abortWithRollback(`Échec d'activation du nouvel onglet : ${writeActiveTabRes.reason}`);
+  }
+
+  // Étape 8 : Confirmer le succès uniquement après vérification complète de toutes les écritures
   return {
     ok: true,
     action,
