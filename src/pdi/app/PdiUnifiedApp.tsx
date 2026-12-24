@@ -63,6 +63,17 @@ import PdiBrandMark from "./PdiBrandMark";
 import { PdiClientNotificationCenter } from "../notifications/PdiClientNotificationCenter";
 import { Folder, FolderOpen, Plus, X, Layers, FileText, Pin, Trash2, LayoutGrid, Search, CheckSquare, Square, Home, Box, HardDrive, PenTool, FileCode, Code2, Printer, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import PdiIsometricEditor from "../isometric/PdiIsometricEditor";
+import {
+  cloneProjectSetup,
+  computeCanonicalImportContentFingerprint,
+  flushProjectSnapshotToStorage,
+  migrateProjectFileV474,
+  writeGuardedScopedProjectSetup,
+  type MultiProjectImportOutcome,
+  type ValidatedJsonProjectImportPayload,
+} from "../isometric/engine/IsometrieModuleV48d";
+import { buildIsometricAutosaveKeys } from "../isometric/state/isometricIdentityMigration";
+import type { IsoProjectFileV474 } from "../isometric/types/isoGraphTypes";
 const SketchToIsoModule = React.lazy(() =>
   import("../sketch/SketchToIsoModule").then((m) => ({ default: m.SketchToIsoModule }))
 );
@@ -134,7 +145,7 @@ import {
 } from "../../lib/clarityLifecycle";
 
 export type PdiModule = "home" | "isometric" | "drive" | "vision" | "sketch" | "cad" | "json" | "pdf" | "projects" | "assistant" | "profile" | "subscription" | "super_admin_console" | "license_keys";
-type PdiWorkspaceTab = { id: string; title: string; module: PdiModule; projectId: string; dirty?: boolean; createdAt: string };
+export type PdiWorkspaceTab = { id: string; title: string; module: PdiModule; projectId: string; dirty?: boolean; createdAt: string };
 
 // PATCH 004c : cle de session de l'etape publique.
 const PDI_STAGE_KEY = "pdi.stage.v4";
@@ -289,6 +300,409 @@ export function generateUniquePdiProjectId(nowMs: number = Date.now()): string {
     entropy = Math.random().toString(36).slice(2, 10).padEnd(6, "0");
   }
   return `project-${ts}-${seq}${entropy}`;
+}
+
+let pdiTabIdSeq = 0;
+
+export function generateUniquePdiTabId(nowMs: number = Date.now()): string {
+  pdiTabIdSeq = (pdiTabIdSeq + 1) % 1679616;
+  const ts = Math.max(0, Math.floor(nowMs)).toString(36);
+  const seq = pdiTabIdSeq.toString(36).padStart(2, "0");
+  return `tab-${ts}-${seq}`;
+}
+
+export interface OrchestratedMultiProjectImportResult extends MultiProjectImportOutcome {
+  nextTabs: PdiWorkspaceTab[];
+  nextActiveTabId: string | null;
+  persistedSnapshot?: IsoProjectFileV474;
+}
+
+function deriveImportedTabTitle(snapshot: IsoProjectFileV474, fileName: string): string {
+  const fromProject = typeof snapshot.project?.name === "string" ? snapshot.project.name.trim() : "";
+  if (fromProject) return fromProject;
+  const fromFile = fileName.replace(/\.json$/i, "").trim();
+  return fromFile || "Projet importé";
+}
+
+function readStoredNormalizedSnapshot(
+  storage: Storage,
+  ownerUid: string,
+  projectId: string,
+  env?: Record<string, unknown>,
+): IsoProjectFileV474 | null {
+  try {
+    const keys = buildIsometricAutosaveKeys(ownerUid, projectId, env);
+    if (!keys.current) return null;
+    const raw = storage.getItem(keys.current);
+    if (!raw) return null;
+    const migrated = migrateProjectFileV474(JSON.parse(raw), ownerUid);
+    if (migrated.project.ownerUid !== ownerUid) return null;
+    return migrated;
+  } catch {
+    return null;
+  }
+}
+
+function allocateUnusedProjectId(
+  ownerUid: string,
+  activeProjectId: string,
+  tabs: PdiWorkspaceTab[],
+  storage: Storage,
+  generator: () => string,
+  env?: Record<string, unknown>,
+): string {
+  const usedIds = new Set<string>([activeProjectId, ...tabs.map((t) => t.projectId)]);
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const candidate = generator();
+    if (!candidate || candidate === "default" || usedIds.has(candidate)) continue;
+    const candidateKeys = buildIsometricAutosaveKeys(ownerUid, candidate, env);
+    if (candidateKeys.current && storage.getItem(candidateKeys.current) !== null) continue;
+    return candidate;
+  }
+  return `${generator()}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/**
+ * LOT P0-1 R2.2 (R22.3 à R22.6) — Orchestration centrale et isolée d'un import JSON multi-projets :
+ * 1. Exécute et vérifie le flush protégé R2.1 du projet actif A avant toute écriture de B.
+ * 2. Résout l'identité cible (réactivation si identique, copie nouvel ID si divergent ou ID manquant/invalide).
+ * 3. Persiste B et son projectSetup dans leurs clés scopées dédiées via les garde-fous R2.1.
+ * 4. Met à jour l'index projets et les onglets sans jamais modifier ni supprimer les clés de A.
+ */
+export function orchestrateMultiProjectJsonImport(params: {
+  payload: ValidatedJsonProjectImportPayload;
+  ownerUid: string | null | undefined;
+  workspaceTabs: PdiWorkspaceTab[];
+  activeTabId: string | null;
+  activeProjectId: string;
+  storage?: Storage | null;
+  env?: Record<string, unknown>;
+  generateProjectId?: () => string;
+  generateTabId?: () => string;
+}): OrchestratedMultiProjectImportResult {
+  const {
+    payload,
+    workspaceTabs,
+    activeTabId,
+    activeProjectId,
+    env,
+  } = params;
+  const generateProjectId = params.generateProjectId || generateUniquePdiProjectId;
+  const generateTabId = params.generateTabId || generateUniquePdiTabId;
+  const storage =
+    params.storage !== undefined
+      ? params.storage
+      : typeof window !== "undefined"
+        ? window.localStorage
+        : null;
+
+  const normalizedUid = typeof params.ownerUid === "string" ? params.ownerUid.trim() : "";
+  const normalizedActiveProjectId =
+    typeof activeProjectId === "string" && activeProjectId.trim() ? activeProjectId.trim() : "default";
+
+  if (!normalizedUid || !storage) {
+    return {
+      ok: false,
+      action: "rejected",
+      reason: "Utilisateur non identifié ou stockage local indisponible.",
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+    };
+  }
+
+  // R22.3 — Préservation obligatoire du projet actif A avant toute ouverture de B
+  const activeKeysA = buildIsometricAutosaveKeys(normalizedUid, normalizedActiveProjectId, env);
+  const flushRes = payload.flushActiveProject();
+  if (!flushRes || !flushRes.ok) {
+    return {
+      ok: false,
+      action: "cancelled_flush_failed",
+      reason:
+        flushRes?.error ||
+        "Échec de sauvegarde du projet actif : ouverture du fichier importé annulée.",
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+    };
+  }
+
+  // Vérification que l'archive éventuellement écrite pour A correspond toujours à (normalizedUid, normalizedActiveProjectId)
+  const storedRawA = activeKeysA.current ? storage.getItem(activeKeysA.current) : null;
+  if (storedRawA) {
+    try {
+      const parsedA = JSON.parse(storedRawA);
+      if (
+        parsedA?.project?.ownerUid !== normalizedUid ||
+        parsedA?.project?.id !== normalizedActiveProjectId
+      ) {
+        return {
+          ok: false,
+          action: "cancelled_flush_failed",
+          reason:
+            "Incohérence d'identité détectée dans l'archive du projet actif A : ouverture annulée.",
+          nextTabs: workspaceTabs,
+          nextActiveTabId: activeTabId,
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        action: "cancelled_flush_failed",
+        reason: "Archive du projet actif A illisible après flush : ouverture annulée.",
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+  }
+
+  // Assurer que l'onglet du projet actif A reste bien présent dans workspaceTabs si la session était implicite
+  const baseTabs: PdiWorkspaceTab[] = [...workspaceTabs];
+  if (!baseTabs.some((t) => t.projectId === normalizedActiveProjectId)) {
+    let activeTitle = "Projet actif";
+    if (storedRawA) {
+      try {
+        const parsedA = JSON.parse(storedRawA);
+        if (typeof parsedA?.project?.name === "string" && parsedA.project.name.trim()) {
+          activeTitle = parsedA.project.name.trim();
+        }
+      } catch {}
+    }
+    baseTabs.push({
+      id: activeTabId || generateTabId(),
+      title: activeTitle,
+      module: "isometric",
+      projectId: normalizedActiveProjectId,
+      dirty: false,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  // R22.4 — Résolution d'identité et détection de doublons (jamais basée uniquement sur le nom)
+  const importedFingerprint = computeCanonicalImportContentFingerprint(payload.snapshot);
+  const candidateSourceId =
+    payload.sourceProjectIdStatus === "valid" && payload.sourceProjectId
+      ? payload.sourceProjectId
+      : null;
+
+  let targetProjectId: string;
+  let action: "opened_new_tab" | "reactivated_existing_tab" | "opened_copy_new_id";
+  let reassignedProjectId = false;
+  let reason: string | undefined;
+
+  if (!candidateSourceId) {
+    // ID source manquant ou invalide/incompatible -> nouvel ID unique garanti
+    targetProjectId = allocateUnusedProjectId(
+      normalizedUid,
+      normalizedActiveProjectId,
+      baseTabs,
+      storage,
+      generateProjectId,
+      env,
+    );
+    action = "opened_new_tab";
+    reassignedProjectId = true;
+    reason =
+      payload.sourceProjectIdStatus === "invalid"
+        ? `Identifiant source invalide (${payload.rawSourceProjectId || ""}) remplacé par un nouvel ID unique.`
+        : "Aucun identifiant source dans le JSON : nouvel ID unique généré.";
+  } else {
+    const existingTab = baseTabs.find((t) => t.projectId === candidateSourceId);
+    const existingStoredSnapshot = readStoredNormalizedSnapshot(
+      storage,
+      normalizedUid,
+      candidateSourceId,
+      env,
+    );
+
+    if (existingTab) {
+      // Un onglet avec ce projectId est déjà ouvert
+      const existingFingerprint = existingStoredSnapshot
+        ? computeCanonicalImportContentFingerprint(existingStoredSnapshot)
+        : null;
+      if (existingFingerprint !== null && existingFingerprint === importedFingerprint) {
+        // Réimport strictement identique -> réactivation de l'onglet existant sans doublon ni écriture
+        const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(normalizedUid, env);
+        try {
+          storage.setItem(tabsKey, JSON.stringify(baseTabs));
+          storage.setItem(activeTabKey, existingTab.id);
+        } catch {}
+        return {
+          ok: true,
+          action: "reactivated_existing_tab",
+          targetProjectId: existingTab.projectId,
+          targetTabId: existingTab.id,
+          reassignedProjectId: false,
+          nextTabs: baseTabs,
+          nextActiveTabId: existingTab.id,
+        };
+      }
+      // Même ID mais contenu divergent -> JAMAIS écraser l'existant, créer une copie avec un nouvel ID unique
+      targetProjectId = allocateUnusedProjectId(
+        normalizedUid,
+        normalizedActiveProjectId,
+        baseTabs,
+        storage,
+        generateProjectId,
+        env,
+      );
+      action = "opened_copy_new_id";
+      reassignedProjectId = true;
+      reason = "Même identifiant projet avec contenu divergent : copie créée avec un nouvel ID unique.";
+    } else if (existingStoredSnapshot) {
+      // Projet présent en stockage local (onglet fermé) avec le même ID
+      const existingFingerprint = computeCanonicalImportContentFingerprint(existingStoredSnapshot);
+      if (existingFingerprint === importedFingerprint) {
+        targetProjectId = candidateSourceId;
+        action = "opened_new_tab";
+      } else {
+        targetProjectId = allocateUnusedProjectId(
+          normalizedUid,
+          normalizedActiveProjectId,
+          baseTabs,
+          storage,
+          generateProjectId,
+          env,
+        );
+        action = "opened_copy_new_id";
+        reassignedProjectId = true;
+        reason =
+          "Conflit avec un projet enregistré de même identifiant et contenu différent : copie créée avec un nouvel ID unique.";
+      }
+    } else {
+      // Nouveau projet libre
+      targetProjectId = candidateSourceId;
+      action = "opened_new_tab";
+    }
+  }
+
+  // Sécurité absolue : ne jamais écrire le nouveau projet B dans l'emplacement du projet actif A
+  const targetKeys = buildIsometricAutosaveKeys(normalizedUid, targetProjectId, env);
+  if (
+    !targetKeys.current ||
+    targetProjectId === normalizedActiveProjectId ||
+    targetKeys.current === activeKeysA.current
+  ) {
+    return {
+      ok: false,
+      action: "rejected",
+      reason: "Collision d'emplacement avec le projet actif A : écriture bloquée.",
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+    };
+  }
+
+  // R22.5 — Persistance isolée en réutilisant strictement les protections R2.1
+  const finalSnapshot: IsoProjectFileV474 = {
+    ...payload.snapshot,
+    project: {
+      ...payload.snapshot.project,
+      id: targetProjectId,
+      ownerUid: normalizedUid,
+    },
+  };
+
+  const persistSnapshotRes = flushProjectSnapshotToStorage({
+    snapshot: finalSnapshot,
+    currentKey: targetKeys.current,
+    previousKey: targetKeys.previous,
+    expectedUserUid: normalizedUid,
+    activeProjectKey: targetProjectId,
+    engineProjectIdRef: targetProjectId,
+    forceEvenIfEmpty: true,
+    storage,
+    env,
+  });
+
+  if (!persistSnapshotRes.ok) {
+    return {
+      ok: false,
+      action: "rejected",
+      reason: persistSnapshotRes.error || "Échec de persistance du snapshot importé.",
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+    };
+  }
+
+  const setupToPersist = finalSnapshot.project.projectSetup
+    ? cloneProjectSetup(finalSnapshot.project.projectSetup)
+    : cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP);
+  const persistSetupRes = writeGuardedScopedProjectSetup({
+    userUid: normalizedUid,
+    activeProjectKey: targetProjectId,
+    engineProjectIdRef: targetProjectId,
+    snapshotProjectId: finalSnapshot.project.id,
+    setup: setupToPersist,
+    storage,
+    env,
+  });
+
+  if (!persistSetupRes.ok) {
+    try {
+      storage.removeItem(targetKeys.current);
+    } catch {}
+    return {
+      ok: false,
+      action: "rejected",
+      reason: persistSetupRes.error || "Échec de persistance de la fiche projet importée.",
+      nextTabs: workspaceTabs,
+      nextActiveTabId: activeTabId,
+    };
+  }
+
+  const resolvedTitle = deriveImportedTabTitle(finalSnapshot, payload.fileName);
+  const nextTabId = generateTabId();
+  const nextTab: PdiWorkspaceTab = {
+    id: nextTabId,
+    title: resolvedTitle,
+    module: "isometric",
+    projectId: targetProjectId,
+    dirty: false,
+    createdAt: new Date().toISOString(),
+  };
+  const nextTabs = [...baseTabs, nextTab];
+
+  // Mise à jour de l'index des projets et de l'index des onglets sans supprimer les autres entrées
+  const indexStorageKey = resolveProjectIndexStorageKey(env, normalizedUid);
+  try {
+    const rawIdx = storage.getItem(indexStorageKey);
+    const parsedIdx = rawIdx ? JSON.parse(rawIdx) : [];
+    const list: PdiProjectIndexEntry[] = Array.isArray(parsedIdx)
+      ? parsedIdx.filter((entry) => entry && typeof entry.projectId === "string")
+      : [];
+    const nowIso = new Date().toISOString();
+    const existingEntry = list.find((item) => item.projectId === targetProjectId);
+    if (existingEntry) {
+      existingEntry.title = resolvedTitle;
+      existingEntry.module = "isometric";
+      existingEntry.updatedAt = nowIso;
+    } else {
+      list.push({
+        projectId: targetProjectId,
+        title: resolvedTitle,
+        module: "isometric",
+        updatedAt: nowIso,
+      });
+    }
+    storage.setItem(indexStorageKey, JSON.stringify(list));
+
+    const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(normalizedUid, env);
+    storage.setItem(tabsKey, JSON.stringify(nextTabs));
+    storage.setItem(activeTabKey, nextTabId);
+  } catch {
+    // Non-blocking fallback handled by React state persistence
+  }
+
+  // R22.6 — Retourne le nouvel état d'onglets avec B actif et A conservé
+  return {
+    ok: true,
+    action,
+    targetProjectId,
+    targetTabId: nextTabId,
+    reassignedProjectId,
+    reason,
+    nextTabs,
+    nextActiveTabId: nextTabId,
+    persistedSnapshot: finalSnapshot,
+  };
 }
 
 export function resolveScopedTabsStorageKeys(
@@ -1389,7 +1803,7 @@ export default function PdiUnifiedApp() {
     if (!decision.allowed) return;
     const safeModule = decision.authorizedModule;
     if (safeModule === "home") { setActiveModule("home"); return; }
-    const id = `tab-${Date.now().toString(36)}`;
+    const id = generateUniquePdiTabId();
     // PATCH 017F1 : un onglet = un projet identifie, reutilisable et renommable.
     const resolvedTitle = title || navItems.find(x=>x.id===safeModule)?.title || "Projet PD&I";
     const resolvedProjectId = projectId || generateUniquePdiProjectId();
@@ -1421,6 +1835,41 @@ export default function PdiUnifiedApp() {
     setActiveTabId(next?.id || null);
     setActiveModule(safeModule);
     persistTabs(tabs,next?.id || null);
+  };
+
+  // LOT P0-1 R2.2 : réception de l'import JSON validé depuis l'éditeur ISO -> ouverture isolée dans un onglet dédié.
+  const handleImportValidatedIsoProject = (
+    payload: ValidatedJsonProjectImportPayload
+  ): MultiProjectImportOutcome => {
+    const ownerUid = currentOwnerUidRef.current || payload.snapshot.project.ownerUid;
+    const currentActiveTab = workspaceTabs.find((t) => t.id === activeTabId) || workspaceTabs[0] || null;
+    const currentActiveProjectId = currentActiveTab?.projectId || "default";
+    const result = orchestrateMultiProjectJsonImport({
+      payload,
+      ownerUid,
+      workspaceTabs,
+      activeTabId,
+      activeProjectId: currentActiveProjectId,
+    });
+    if (!result.ok) {
+      return {
+        ok: false,
+        action: result.action,
+        reason: result.reason,
+      };
+    }
+    setWorkspaceTabs(result.nextTabs);
+    setActiveTabId(result.nextActiveTabId);
+    setActiveModule("isometric");
+    setProjectsRefresh((v) => v + 1);
+    return {
+      ok: true,
+      action: result.action,
+      targetProjectId: result.targetProjectId,
+      targetTabId: result.targetTabId,
+      reassignedProjectId: result.reassignedProjectId,
+      reason: result.reason,
+    };
   };
 
   // ÉTAPE 5 : Modal Nouveau Projet & Raccordement ISO
@@ -2317,9 +2766,12 @@ export default function PdiUnifiedApp() {
           +
         </button>
       </div>
-      {/* PATCH 017F1 & LOT P0-1.5 : remontage propre du moteur a chaque changement de compte ou de projet. */}
+      {/* PATCH 017F1, LOT P0-1.5 & R2.2 : remontage propre du moteur a chaque changement de compte ou de projet + import JSON délégué. */}
       <div key={`${currentOwnerUid || "anon"}::${activeProjectId}`} style={{ width: "100%", height: "100%" }}>
-        <PdiIsometricEditor projectId={activeProjectId} />
+        <PdiIsometricEditor
+          projectId={activeProjectId}
+          onImportValidatedProject={handleImportValidatedIsoProject}
+        />
       </div>
     </PdiModuleErrorBoundary>
   );

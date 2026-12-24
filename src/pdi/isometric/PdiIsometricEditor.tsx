@@ -12,10 +12,13 @@
  */
 
 import React from "react";
-import IsometrieModule from "./engine/IsometrieModuleV48d";
+import IsometrieModule, { type OnImportValidatedJsonProject } from "./engine/IsometrieModuleV48d";
 
-// PATCH 017F1 : le wrapper transmet le projet de l onglet actif au moteur.
-export default function PdiIsometricEditor(props: { projectId?: string }) {
+// PATCH 017F1 & LOT P0-1 R2.2 : le wrapper transmet le projet actif et le callback d'import délégué au moteur.
+export default function PdiIsometricEditor(props: {
+  projectId?: string;
+  onImportValidatedProject?: OnImportValidatedJsonProject;
+}) {
   return (
     <div
       className="pdi-v48d-primary-workspace pdi-isometric-primary-lock pdi-isometric-embedded pdi-isometric-primary-lock pdi-isometric-embedded pdi-isometric-primary-lock"
@@ -27,7 +30,10 @@ export default function PdiIsometricEditor(props: { projectId?: string }) {
         position: "relative",
       }}
     >
-      <IsometrieModule projectId={props.projectId} />
+      <IsometrieModule
+        projectId={props.projectId}
+        onImportValidatedProject={props.onImportValidatedProject}
+      />
     </div>
   );
 }

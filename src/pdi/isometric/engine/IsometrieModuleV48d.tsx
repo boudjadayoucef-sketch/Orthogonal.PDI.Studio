@@ -1377,9 +1377,210 @@ export function extractEditorStateFromSnapshot(snapshot: IsoProjectFileV474) {
   };
 }
 
-// PATCH 017F1 : le moteur recoit le projet actif de l onglet.
-function IsometrieModule(props: { projectId?: string }) {
+export type ImportedProjectIdStatus = "valid" | "missing" | "invalid";
+
+export interface ValidatedJsonProjectImportPayload {
+  snapshot: IsoProjectFileV474;
+  fileName: string;
+  sourceProjectId: string | null;
+  rawSourceProjectId?: string | null;
+  sourceProjectIdStatus: ImportedProjectIdStatus;
+  compatibility: {
+    sourceSchemaVersion: string;
+    migratedToSchemaVersion: "4.7.4";
+    wasLegacySchema: boolean;
+    hasPersistableContent: boolean;
+    nodesCount: number;
+    segmentsCount: number;
+    linesCount: number;
+    cad2dCount: number;
+    supportsCount: number;
+  };
+  flushActiveProject: () => SnapshotFlushResult;
+}
+
+export interface MultiProjectImportOutcome {
+  ok: boolean;
+  action:
+    | "opened_new_tab"
+    | "reactivated_existing_tab"
+    | "opened_copy_new_id"
+    | "cancelled_flush_failed"
+    | "rejected";
+  targetProjectId?: string;
+  targetTabId?: string;
+  reassignedProjectId?: boolean;
+  reason?: string;
+}
+
+export type OnImportValidatedJsonProject = (
+  payload: ValidatedJsonProjectImportPayload
+) => MultiProjectImportOutcome;
+
+export interface IsometrieModuleProps {
+  projectId?: string;
+  onImportValidatedProject?: OnImportValidatedJsonProject;
+}
+
+/**
+ * LOT P0-1 R2.2 — Valide strictement un identifiant projet issu d'un fichier JSON externe.
+ * Refuse "default", les chaînes vides/trop longues ou contenant des séparateurs de clés de stockage.
+ */
+export function isValidImportedProjectId(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  if (trimmed === "default" || trimmed === "null" || trimmed === "undefined" || trimmed === "NaN") {
+    return false;
+  }
+  return /^[A-Za-z0-9_-]+$/.test(trimmed);
+}
+
+/**
+ * LOT P0-1 R2.2 — Empreinte canonique du contenu métier d'un projet (hors métadonnées volatiles
+ * d'horodatage, ID et UID), utilisée pour distinguer un réimport identique d'un contenu divergent
+ * portant le même project ID.
+ */
+export function computeCanonicalImportContentFingerprint(snapshot: IsoProjectFileV474): string {
+  const {
+    id: _id,
+    ownerUid: _owner,
+    createdAt: _created,
+    updatedAt: _updated,
+    projectSetup: rawSetup,
+    ...stableProjectFields
+  } = snapshot.project;
+
+  const normalizedModel = {
+    ...snapshot.model,
+    supports: Array.isArray(snapshot.model.supports) ? snapshot.model.supports : [],
+    spools: Array.isArray(snapshot.model.spools) ? snapshot.model.spools : [],
+    welds: Array.isArray(snapshot.model.welds) ? snapshot.model.welds : [],
+    weldOverrides:
+      snapshot.model.weldOverrides && typeof snapshot.model.weldOverrides === "object"
+        ? snapshot.model.weldOverrides
+        : {},
+    cad2d: {
+      layers:
+        snapshot.model.cad2d?.layers && snapshot.model.cad2d.layers.length
+          ? snapshot.model.cad2d.layers
+          : DEFAULT_CAD2D_LAYERS,
+      entities: Array.isArray(snapshot.model.cad2d?.entities) ? snapshot.model.cad2d.entities : [],
+    },
+    envelope: snapshot.model.envelope
+      ? { ...DEFAULT_ENVELOPE_3D, ...snapshot.model.envelope }
+      : { ...DEFAULT_ENVELOPE_3D },
+  };
+
+  return JSON.stringify({
+    project: {
+      ...stableProjectFields,
+      projectSetup: cloneProjectSetup(rawSetup),
+    },
+    model: normalizedModel,
+    workspace: snapshot.workspace,
+  });
+}
+
+/**
+ * LOT P0-1 R2.2 (R22.1) — Lecture, parsing, validation de structure, migration non destructive
+ * et vérification de cohérence d'un JSON importé SANS muter aucun état du projet actif.
+ */
+export function validateAndPrepareJsonProjectImport(params: {
+  rawContent: string;
+  fileName?: string;
+  effectiveUid: string;
+}): Omit<ValidatedJsonProjectImportPayload, "flushActiveProject"> {
+  const { rawContent, effectiveUid } = params;
+  const fileName = (params.fileName || "projet.json").trim() || "projet.json";
+  const normalizedUid = typeof effectiveUid === "string" ? effectiveUid.trim() : "";
+  if (!normalizedUid) {
+    throw new Error("Utilisateur non identifié : import impossible");
+  }
+  if (typeof rawContent !== "string" || !rawContent.trim()) {
+    throw new Error("Fichier vide");
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    throw new Error("JSON invalide ou malformé");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Format de fichier projet invalide");
+  }
+
+  const rawRecord = parsed as Record<string, any>;
+  const rawSchemaVersion =
+    typeof rawRecord.schemaVersion === "string" && rawRecord.schemaVersion.trim()
+      ? rawRecord.schemaVersion.trim()
+      : "legacy";
+  const rawProject =
+    rawRecord.project && typeof rawRecord.project === "object" && !Array.isArray(rawRecord.project)
+      ? (rawRecord.project as Record<string, unknown>)
+      : {};
+
+  let sourceProjectId: string | null = null;
+  let rawSourceProjectId: string | null = null;
+  let sourceProjectIdStatus: ImportedProjectIdStatus = "missing";
+
+  if (
+    rawProject.id === undefined ||
+    rawProject.id === null ||
+    (typeof rawProject.id === "string" && rawProject.id.trim() === "")
+  ) {
+    sourceProjectIdStatus = "missing";
+  } else if (isValidImportedProjectId(rawProject.id)) {
+    sourceProjectIdStatus = "valid";
+    sourceProjectId = rawProject.id.trim();
+    rawSourceProjectId = sourceProjectId;
+  } else {
+    sourceProjectIdStatus = "invalid";
+    sourceProjectId = null;
+    rawSourceProjectId = String(rawProject.id);
+  }
+
+  // Migration non destructive (préserve 2D, ISO, dimension.locked, supports, spools, welds, weldOverrides, projectSetup et champs inconnus)
+  const migrated = migrateProjectFileV474(rawRecord, normalizedUid);
+  const snapshot: IsoProjectFileV474 = {
+    ...migrated,
+    project: {
+      ...migrated.project,
+      ownerUid: normalizedUid,
+    },
+  };
+
+  // Validation de cohérence complète (lève une erreur bloquante si le graphe est incohérent)
+  extractEditorStateFromSnapshot(snapshot);
+
+  const cad2dCount = snapshot.model.cad2d?.entities?.length || 0;
+  const supportsCount = snapshot.model.supports?.length || 0;
+
+  return {
+    snapshot,
+    fileName,
+    sourceProjectId,
+    rawSourceProjectId,
+    sourceProjectIdStatus,
+    compatibility: {
+      sourceSchemaVersion: rawSchemaVersion,
+      migratedToSchemaVersion: "4.7.4",
+      wasLegacySchema: rawSchemaVersion !== "4.7.4",
+      hasPersistableContent: hasPersistableProjectContent(snapshot),
+      nodesCount: snapshot.model.nodes.length,
+      segmentsCount: snapshot.model.segments.length,
+      linesCount: snapshot.model.lines.length,
+      cad2dCount,
+      supportsCount,
+    },
+  };
+}
+
+// PATCH 017F1 & LOT P0-1 R2.2 : le moteur recoit le projet actif et délègue l'import JSON à PdiUnifiedApp.
+function IsometrieModule(props: IsometrieModuleProps) {
   const projectId = props?.projectId;
+  const onImportValidatedProject = props?.onImportValidatedProject;
   // MIG-05-FIX-01 : Identité canonique Supabase UUID (0 dépendance Firebase Auth, 0 reload intempestif).
   const resolveStableUid = () =>
     resolveCanonicalIsometricUserUid({
@@ -1389,7 +1590,11 @@ function IsometrieModule(props: { projectId?: string }) {
   const initialAuthUidRef = useRef<string | null>(resolveStableUid());
   const [authReady, setAuthReady] = useState(true);
   const [userUid, setUserUid] = useState<string | null>(resolveStableUid());
-  const flushLatestSnapshotRef = useRef<() => void>(() => {});
+  const flushLatestSnapshotRef = useRef<() => SnapshotFlushResult>(() => ({
+    ok: true,
+    skipped: true,
+    fingerprint: "",
+  }));
   const resetInMemoryProjectStateRef = useRef<() => void>(() => {});
   useEffect(() => {
     const syncIdentity = () => {
@@ -8496,30 +8701,60 @@ function IsometrieModule(props: { projectId?: string }) {
     img.src = url;
   };
 
-  const importProjectJson=(file?:File)=>{
-    if(!file)return;
+  const importProjectJson = (file?: File) => {
+    if (!file) return;
     const effectiveUid = userUid || resolveStableUid() || "local-session";
-    const reader=new FileReader();
-    reader.onload=()=>{
-      try{
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
         const rawContent = String(reader.result || "");
-        if (!rawContent.trim()) {
-          throw new Error("Fichier vide");
+        // LOT P0-1 R2.2 (R22.1) : validation et migration sans aucune mutation de l'éditeur actif.
+        const prepared = validateAndPrepareJsonProjectImport({
+          rawContent,
+          fileName: file.name,
+          effectiveUid,
+        });
+
+        // LOT P0-1 R2.2 (R22.2) : délégation obligatoire vers PdiUnifiedApp (propriétaire des onglets).
+        if (!onImportValidatedProject) {
+          throw new Error("Gestionnaire d'onglets indisponible : import annulé pour préserver le projet actif.");
         }
-        const parsed = JSON.parse(rawContent);
-        const migrated = migrateProjectFileV474(parsed, effectiveUid);
-        const snapshot: IsoProjectFileV474 = {
-          ...migrated,
-          project: {
-            ...migrated.project,
-            ownerUid: effectiveUid,
-          },
-        };
-        applyProjectSnapshot(snapshot, `Projet ${snapshot.schemaVersion} chargé`);
-        const cad2dCount = snapshot.model.cad2d?.entities?.length || 0;
-        const supportsCount = snapshot.model.supports?.length || 0;
-        void pdiAlert(`Import terminé\n\n${snapshot.model.nodes.length} nœuds\n${snapshot.model.segments.length} tronçons\n${snapshot.model.lines.length} ligne(s)\n${cad2dCount} objet(s) 2D\n${supportsCount} support(s)\n\nMigration et validation réussies.`);
-      } catch(error) {
+
+        const outcome = onImportValidatedProject({
+          ...prepared,
+          flushActiveProject: () => flushLatestSnapshotRef.current(),
+        });
+
+        if (!outcome.ok) {
+          void pdiAlert(`Import annulé : ${outcome.reason || "échec de sauvegarde du projet actif"}`);
+          return;
+        }
+
+        const { nodesCount, segmentsCount, linesCount, cad2dCount, supportsCount } = prepared.compatibility;
+        const idNotice =
+          prepared.sourceProjectIdStatus === "invalid"
+            ? "\n\nNote : l'identifiant source du fichier était invalide/incompatible ; un nouvel identifiant unique a été attribué."
+            : prepared.sourceProjectIdStatus === "missing"
+              ? "\n\nNote : aucun identifiant source présent ; un nouvel identifiant unique a été généré."
+              : outcome.action === "opened_copy_new_id"
+                ? "\n\nNote : un projet existant portait le même identifiant avec un contenu différent ; une copie isolée a été ouverte sans écraser l'original."
+                : "";
+
+        if (outcome.action === "reactivated_existing_tab") {
+          void pdiAlert(
+            `Projet déjà ouvert\n\nL'onglet existant a été réactivé sans créer de doublon.\n\n${nodesCount} nœuds · ${segmentsCount} tronçons · ${linesCount} ligne(s) · ${cad2dCount} objet(s) 2D · ${supportsCount} support(s)`
+          );
+          return;
+        }
+
+        const header =
+          outcome.action === "opened_copy_new_id"
+            ? "Copie importée dans un nouvel onglet"
+            : "Import terminé — Nouvel onglet ouvert";
+        void pdiAlert(
+          `${header}\n\n${nodesCount} nœuds\n${segmentsCount} tronçons\n${linesCount} ligne(s)\n${cad2dCount} objet(s) 2D\n${supportsCount} support(s)\n\nMigration et validation réussies.${idNotice}`
+        );
+      } catch (error) {
         // En cas d'erreur ou d'invalidation, le projet courant reste STRICTEMENT intact. Aucune démo n'est chargée.
         void pdiAlert(`Import impossible: ${error instanceof Error ? error.message : "fichier invalide"}`);
       }
@@ -8609,10 +8844,24 @@ function IsometrieModule(props: { projectId?: string }) {
     setRecoveryChecked(true);
   },[authReady,userUid,activeProjectKey]);
 
-  // Ref toujours à jour pour flush synchrone fiable (beforeunload, pagehide, changement d'onglet, démontage React, switch compte)
-  flushLatestSnapshotRef.current = () => {
-    if (!authReady || !userUid || !recoveryChecked || recoveryCandidate || recoveryFailure) return;
-    if (!AUTOSAVE_CURRENT_KEY) return;
+  // Ref toujours à jour pour flush synchrone fiable (beforeunload, pagehide, changement d'onglet, démontage React, switch compte, import JSON R2.2)
+  flushLatestSnapshotRef.current = (): SnapshotFlushResult => {
+    if (!authReady || !userUid || !AUTOSAVE_CURRENT_KEY) {
+      return {
+        ok: false,
+        blocked: true,
+        fingerprint: "",
+        error: "Identité utilisateur ou clé autosave indisponible pour flusher le projet actif.",
+      };
+    }
+    if (!recoveryChecked || recoveryCandidate || recoveryFailure) {
+      return {
+        ok: false,
+        blocked: true,
+        fingerprint: "",
+        error: "Récupération du projet actif non finalisée : flush bloqué par sécurité.",
+      };
+    }
     const snapshot = buildProjectFileV474();
     const res = flushProjectSnapshotToStorage({
       snapshot,
@@ -8628,13 +8877,24 @@ function IsometrieModule(props: { projectId?: string }) {
         autosaveBaselineRef.current = res.fingerprint;
       }
       if (projectSetupLoadedContextRef.current === `${userUid}::${activeProjectKey}`) {
-        writeGuardedScopedProjectSetup({
+        const setupRes = writeGuardedScopedProjectSetup({
           userUid,
           activeProjectKey,
           engineProjectIdRef: projectIdRef.current,
           snapshotProjectId: snapshot.project.id,
           setup: projectSetup,
         });
+        if (!setupRes.ok) {
+          setSaveState("error");
+          setStatusMessage("Erreur de sauvegarde de la fiche projet active");
+          return {
+            ok: false,
+            blocked: setupRes.blocked,
+            fingerprint: res.fingerprint,
+            error: setupRes.error || "Échec d'écriture projectSetup",
+            isQuotaError: setupRes.isQuotaError,
+          };
+        }
       }
     } else {
       setSaveState("error");
@@ -8646,6 +8906,7 @@ function IsometrieModule(props: { projectId?: string }) {
             : "Erreur de sauvegarde locale"
       );
     }
+    return res;
   };
 
   useEffect(()=>{
