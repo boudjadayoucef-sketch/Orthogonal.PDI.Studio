@@ -1422,9 +1422,25 @@ export type OnImportValidatedJsonProject = (
   payload: ValidatedJsonProjectImportPayload
 ) => MultiProjectImportOutcome;
 
+export type DemoPresetKey =
+  | "poste"
+  | "gare"
+  | "complexe"
+  | "chambre_technique"
+  | "skid_filtration";
+
+export type DemoOpenRequest =
+  | { kind: "preset"; presetKey: DemoPresetKey }
+  | { kind: "catalog"; demoId: string };
+
+export type OnOpenPreparedDemoProject = (
+  payload: ValidatedJsonProjectImportPayload
+) => MultiProjectImportOutcome;
+
 export interface IsometrieModuleProps {
   projectId?: string;
   onImportValidatedProject?: OnImportValidatedJsonProject;
+  onOpenDemoProject?: OnOpenPreparedDemoProject;
 }
 
 /**
@@ -1582,10 +1598,626 @@ export function validateAndPrepareJsonProjectImport(params: {
   };
 }
 
-// PATCH 017F1 & LOT P0-1 R2.2 : le moteur recoit le projet actif et délègue l'import JSON à PdiUnifiedApp.
+export const DEMO_PRESET_PROJECT_IDS: Record<DemoPresetKey, string> = {
+  poste: "demo_preset_poste",
+  gare: "demo_preset_gare",
+  complexe: "demo_preset_complexe",
+  chambre_technique: "demo_preset_chambre_technique",
+  skid_filtration: "demo_preset_skid_filtration",
+};
+
+function sanitizeDemoProjectIdSuffix(raw: string): string {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return cleaned || "unnamed";
+}
+
+export function resolveCanonicalDemoProjectId(request: DemoOpenRequest): string {
+  if (request.kind === "preset") {
+    return DEMO_PRESET_PROJECT_IDS[request.presetKey];
+  }
+  const suffix = sanitizeDemoProjectIdSuffix(request.demoId);
+  return `demo_cat_${suffix}`.slice(0, 128);
+}
+
+function makeDeterministicDemoPorts(nodeId: string): IsoPort[] {
+  return [
+    { id: `${nodeId}_p0`, index: 0, role: "aux", dx: -1, dy: 0, dz: 0 },
+    { id: `${nodeId}_p1`, index: 1, role: "aux", dx: 1, dy: 0, dz: 0 },
+    { id: `${nodeId}_p2`, index: 2, role: "aux", dx: 0, dy: -1, dz: 0 },
+    { id: `${nodeId}_p3`, index: 3, role: "aux", dx: 0, dy: 1, dz: 0 },
+    { id: `${nodeId}_p4`, index: 4, role: "aux", dx: 0, dy: 0, dz: 1 },
+    { id: `${nodeId}_p5`, index: 5, role: "aux", dx: 0, dy: 0, dz: -1 },
+  ];
+}
+
+function makeDeterministicDemoNode(
+  id: string,
+  name: string,
+  x: number,
+  y: number,
+  z: number,
+  type: IsoNodeType = "normal"
+): IsoNode {
+  return {
+    id,
+    name,
+    x,
+    y,
+    z,
+    type,
+    ports: makeDeterministicDemoPorts(id),
+  };
+}
+
+function makeDeterministicDemoFitting(
+  id: string,
+  type: IsoFittingType,
+  localPosition: number,
+  dn: number
+): IsoFitting {
+  const base = makeFitting(type, localPosition, dn);
+  return { ...base, id };
+}
+
+function makeDefaultDemoLine(): PipingLine {
+  return {
+    id: DEFAULT_LINE_ID,
+    lineNumber: "",
+    service: "",
+    dn: 100,
+    nps: '4"',
+    material: "",
+    pressureClass: PDI_CLASSE_PAR_DEFAUT_017K3,
+    schedule: "40",
+    designPressure: 40,
+    color: "#9CA3AF",
+  };
+}
+
+function buildNormalizedDemoGeometry(params: {
+  prefix: string;
+  nodes: IsoNode[];
+  segments: IsoSegment[];
+  lines: PipingLine[];
+  dimensions: IsoDimension[];
+  supports: IsoPipingSupport[];
+  cad2dEntities: Cad2dEntity[];
+}) {
+  const { prefix } = params;
+  const nodeIdMap = new Map<string, string>();
+  const portIdMap = new Map<string, string>();
+  const segIdMap = new Map<string, string>();
+
+  const remappedNodes: IsoNode[] = params.nodes.map((node, ni) => {
+    const detNodeId = `${prefix}_n${ni + 1}`;
+    nodeIdMap.set(node.id, detNodeId);
+    const ports = Array.isArray(node.ports) && node.ports.length
+      ? node.ports.map((p, pi) => {
+          const detPortId = `${detNodeId}_p${pi}`;
+          portIdMap.set(p.id, detPortId);
+          return {
+            ...p,
+            id: detPortId,
+            index: typeof p.index === "number" ? p.index : pi,
+            connectedSegmentIds: undefined,
+          };
+        })
+      : makeDeterministicDemoPorts(detNodeId);
+    return {
+      ...node,
+      id: detNodeId,
+      ports,
+    };
+  });
+
+  const remappedSegments: IsoSegment[] = params.segments.map((seg, si) => {
+    const detSegId = `${prefix}_s${si + 1}`;
+    segIdMap.set(seg.id, detSegId);
+    const fittings = Array.isArray(seg.fittings)
+      ? seg.fittings.map((f, fi) => ({
+          ...f,
+          id: `${detSegId}_f${fi + 1}`,
+        }))
+      : [];
+    return {
+      ...seg,
+      id: detSegId,
+      fromNodeId: nodeIdMap.get(seg.fromNodeId) || seg.fromNodeId,
+      toNodeId: nodeIdMap.get(seg.toNodeId) || seg.toNodeId,
+      fromPortId: seg.fromPortId ? portIdMap.get(seg.fromPortId) || seg.fromPortId : undefined,
+      toPortId: seg.toPortId ? portIdMap.get(seg.toPortId) || seg.toPortId : undefined,
+      lineId: seg.lineId || DEFAULT_LINE_ID,
+      fittings,
+    };
+  });
+
+  // Pré-promotion déterministe des accessoires inline AVANT validateAndPrepareJsonProjectImport
+  // afin d'éliminer tout identifiant aléatoire equip_/port_/seg_ généré par migrateLegacyFittings
+  // et de donner un second port inline-out aux bouchons/brides pleines insérés en milieu de segment.
+  let promotedNodes: IsoNode[] = remappedNodes.map((n) => ({
+    ...n,
+    ports: n.ports ? n.ports.map((p) => ({ ...p })) : undefined,
+  }));
+  const promotedSegments: IsoSegment[] = [];
+  const origSegToFirstSplit = new Map<string, string>();
+  const generatedNodeIdMap = new Map<string, string>();
+  const generatedPortIdMap = new Map<string, string>();
+  const generatedSegIdMap = new Map<string, string>();
+  let equipCounter = 0;
+  let splitSegCounter = 0;
+
+  for (const seg of remappedSegments) {
+    if (!seg.fittings.length) {
+      origSegToFirstSplit.set(seg.id, seg.id);
+      promotedSegments.push(seg);
+      continue;
+    }
+
+    const legacyRes = migrateLegacyFittings(promotedNodes, [seg]);
+    const existingNodeIds = new Set(promotedNodes.map((n) => n.id));
+    promotedNodes = legacyRes.nodes.map((node) => {
+      if (existingNodeIds.has(node.id)) return node;
+      equipCounter += 1;
+      const canonNodeId = `${prefix}_eq${equipCounter}`;
+      generatedNodeIdMap.set(node.id, canonNodeId);
+      const basePorts = Array.isArray(node.ports) ? node.ports.map((p) => ({ ...p })) : [];
+      // Si un raccord 1 port (fond_bombe / bride_pleine) est promu en milieu de segment, lui allouer
+      // un second port inline-out opposé de façon déterministe pour éviter une erreur PORT_CAPACITY.
+      if (basePorts.length === 1 && (node.equipmentType === "fond_bombe" || node.equipmentType === "bride_pleine")) {
+        basePorts.push({
+          id: `${canonNodeId}_p1_inline_out`,
+          index: 1,
+          role: "inline-out",
+          dx: 1,
+          dy: 0,
+          dz: 0,
+        });
+      }
+      const canonPorts = basePorts.map((p, pi) => {
+        const canonPortId = `${canonNodeId}_p${pi}`;
+        generatedPortIdMap.set(p.id, canonPortId);
+        return {
+          ...p,
+          id: canonPortId,
+          index: pi,
+          connectedSegmentIds: undefined,
+        };
+      });
+      return {
+        ...node,
+        id: canonNodeId,
+        ports: canonPorts,
+      };
+    });
+
+    legacyRes.segments.forEach((splitSeg, partIdx) => {
+      splitSegCounter += 1;
+      const canonSegId = `${prefix}_ms${splitSegCounter}`;
+      generatedSegIdMap.set(splitSeg.id, canonSegId);
+      if (partIdx === 0) {
+        origSegToFirstSplit.set(seg.id, canonSegId);
+      }
+      const mappedFromNodeId = generatedNodeIdMap.get(splitSeg.fromNodeId) || splitSeg.fromNodeId;
+      const mappedToNodeId = generatedNodeIdMap.get(splitSeg.toNodeId) || splitSeg.toNodeId;
+      const mappedFromPortId = splitSeg.fromPortId
+        ? generatedPortIdMap.get(splitSeg.fromPortId) || splitSeg.fromPortId
+        : undefined;
+      const mappedToPortId = splitSeg.toPortId
+        ? generatedPortIdMap.get(splitSeg.toPortId) || splitSeg.toPortId
+        : undefined;
+      promotedSegments.push({
+        ...splitSeg,
+        id: canonSegId,
+        fromNodeId: mappedFromNodeId,
+        toNodeId: mappedToNodeId,
+        fromPortId: mappedFromPortId,
+        toPortId: mappedToPortId,
+        fittings: [],
+      });
+    });
+  }
+
+  // Canonicaliser les éventuels ports générés dynamiquement par normalizedGraphPorts
+  const normalized = normalizedGraphPorts(promotedNodes, promotedSegments);
+  const finalNodeIdSet = new Set(normalized.nodes.map((n) => n.id));
+  const finalPortCanonMap = new Map<string, string>();
+  const finalNodes: IsoNode[] = normalized.nodes.map((node) => {
+    const ports = (node.ports || []).map((p, pi) => {
+      const targetPortId = p.id.startsWith(`${node.id}_p`) ? p.id : `${node.id}_p${pi}`;
+      finalPortCanonMap.set(p.id, targetPortId);
+      return {
+        ...p,
+        id: targetPortId,
+        index: pi,
+      };
+    });
+    return { ...node, ports };
+  });
+  const finalSegments: IsoSegment[] = normalized.segments.map((seg, si) => {
+    const isCanon = seg.id.startsWith(`${prefix}_`);
+    const targetSegId = isCanon ? seg.id : `${prefix}_ms_f${si + 1}`;
+    return {
+      ...seg,
+      id: targetSegId,
+      fromPortId: seg.fromPortId ? finalPortCanonMap.get(seg.fromPortId) || seg.fromPortId : undefined,
+      toPortId: seg.toPortId ? finalPortCanonMap.get(seg.toPortId) || seg.toPortId : undefined,
+      fittings: [],
+    };
+  });
+
+  const finalNodeById = new Map(finalNodes.map((n) => [n.id, n]));
+  const finalSegById = new Map(finalSegments.map((s) => [s.id, s]));
+
+  const remappedSupports: IsoPipingSupport[] = params.supports.map((sup, idx) => {
+    const mappedOrigSegId = segIdMap.get(sup.segmentId) || sup.segmentId;
+    const targetSegId = origSegToFirstSplit.get(mappedOrigSegId) || mappedOrigSegId;
+    const targetSeg = finalSegById.get(targetSegId);
+    const fromNode = targetSeg ? finalNodeById.get(targetSeg.fromNodeId) : undefined;
+    const toNode = targetSeg ? finalNodeById.get(targetSeg.toNodeId) : undefined;
+    const safeRatio = Number.isFinite(sup.tRatio) ? Math.min(1, Math.max(0, sup.tRatio)) : 0.5;
+    const worldPos =
+      fromNode && toNode
+        ? pointOnSegment(fromNode, toNode, safeRatio)
+        : sup.worldPos
+          ? { ...sup.worldPos }
+          : { x: 0, y: 0, z: 0 };
+    const distanceFromFromNodeM = targetSeg
+      ? Number((safeRatio * (targetSeg.length || 0)).toFixed(3))
+      : sup.distanceFromFromNodeM;
+    return {
+      ...sup,
+      id: `${prefix}_sup${idx + 1}`,
+      segmentId: targetSegId,
+      tRatio: safeRatio,
+      distanceFromFromNodeM,
+      worldPos: {
+        x: Number(worldPos.x.toFixed(4)),
+        y: Number(worldPos.y.toFixed(4)),
+        z: Number(worldPos.z.toFixed(4)),
+      },
+      elevationZ: Number(worldPos.z.toFixed(4)),
+    };
+  });
+
+  const cad2dIdMap = new Map<string, string>();
+  const remappedCad2dEntities: Cad2dEntity[] = params.cad2dEntities.map((ent, idx) => {
+    const detCadId = `${prefix}_cad${idx + 1}`;
+    cad2dIdMap.set(ent.id, detCadId);
+    return {
+      ...ent,
+      id: detCadId,
+    };
+  });
+
+  const remapAnchor = (anchor: IsoDimensionAnchor): IsoDimensionAnchor => {
+    const nextNodeId = anchor.nodeId && nodeIdMap.has(anchor.nodeId)
+      ? nodeIdMap.get(anchor.nodeId)
+      : anchor.nodeId && finalNodeIdSet.has(anchor.nodeId)
+        ? anchor.nodeId
+        : anchor.nodeId;
+    const mappedOrigPortId = anchor.portId ? portIdMap.get(anchor.portId) || anchor.portId : undefined;
+    const nextPortId = mappedOrigPortId ? finalPortCanonMap.get(mappedOrigPortId) || mappedOrigPortId : undefined;
+    const nextEntityId = anchor.entityId ? cad2dIdMap.get(anchor.entityId) || anchor.entityId : undefined;
+    return {
+      ...anchor,
+      ...(nextNodeId ? { nodeId: nextNodeId } : {}),
+      ...(nextPortId ? { portId: nextPortId } : {}),
+      ...(nextEntityId ? { entityId: nextEntityId } : {}),
+    };
+  };
+
+  const remappedDimensions: IsoDimension[] = params.dimensions.map((d, idx) => ({
+    ...d,
+    id: `${prefix}_dim${idx + 1}`,
+    a: remapAnchor(d.a),
+    b: remapAnchor(d.b),
+    locked: typeof d.locked === "boolean" ? d.locked : false,
+  }));
+
+  const finalLines =
+    params.lines.length > 0
+      ? params.lines.map((l) => ({ ...l }))
+      : [makeDefaultDemoLine()];
+
+  const weldSpools = deriveSpoolsAndWelds(finalNodes, finalSegments, finalLines, {});
+
+  return {
+    lines: finalLines,
+    nodes: finalNodes,
+    segments: finalSegments,
+    dimensions: remappedDimensions,
+    supports: remappedSupports,
+    cad2dEntities: remappedCad2dEntities,
+    spools: weldSpools.spools,
+    welds: weldSpools.welds,
+  };
+}
+
+/**
+ * LOT P0-1 R2.2 FIX-02 R1 — Construit et valide un snapshot v4.7.4 déterministe et autonome
+ * pour tout exemple/démo (5 préconfigurés + 50 plans du catalogue), prêt à être transmis
+ * à l'orchestrateur multi-onglets R2.2 FIX-01 sans jamais muter le projet actif.
+ */
+export function buildValidatedDemoProjectImport(params: {
+  request: DemoOpenRequest;
+  effectiveUid: string;
+}): {
+  prepared: Omit<ValidatedJsonProjectImportPayload, "flushActiveProject">;
+  statusMessage: string;
+  autocadPrompt: string;
+} {
+  const { request, effectiveUid } = params;
+  const normalizedUid = typeof effectiveUid === "string" ? effectiveUid.trim() : "";
+  if (!normalizedUid) {
+    throw new Error("Utilisateur non identifié : ouverture de la démo impossible.");
+  }
+
+  const canonicalProjectId = resolveCanonicalDemoProjectId(request);
+  const stableTimestamp = "2026-01-01T00:00:00.000Z";
+  const prefix = canonicalProjectId;
+
+  let projectName = "";
+  let wilaya = "Site Central / Région Industrielle";
+  let pressDesign = 40;
+  let fileName = `${canonicalProjectId}.json`;
+  let rawLines: PipingLine[] = [makeDefaultDemoLine()];
+  let rawNodes: IsoNode[] = [];
+  let rawSegments: IsoSegment[] = [];
+  let rawDimensions: IsoDimension[] = [];
+  let rawSupports: IsoPipingSupport[] = [];
+  let rawCad2dEntities: Cad2dEntity[] = [];
+  let rawCad2dLayers: Cad2dLayer[] = DEFAULT_CAD2D_LAYERS.map((l) => ({ ...l }));
+  let envelope: IsoEnvelope3D = { ...DEFAULT_ENVELOPE_3D };
+  let statusMessage = "";
+  let autocadPrompt = "";
+
+  if (request.kind === "preset") {
+    if (request.presetKey === "poste") {
+      const a = makeDeterministicDemoNode(`${prefix}_n1`, "Entrée poste", 0, 0, 0, "entree_poste");
+      const b = makeDeterministicDemoNode(`${prefix}_n2`, "Sortie poste", 12, 0, 0, "sortie_poste");
+      const s: IsoSegment = {
+        id: `${prefix}_s1`,
+        fromNodeId: a.id,
+        toNodeId: b.id,
+        fromPortId: a.ports![1].id,
+        toPortId: b.ports![0].id,
+        lineId: DEFAULT_LINE_ID,
+        dn: 150,
+        pn: "PN40",
+        material: "Acier API 5L Gr. B",
+        length: 12,
+        type: "straight",
+        fittings: [
+          makeDeterministicDemoFitting(`${prefix}_s1_f1`, "jmi", 0.08, 150),
+          makeDeterministicDemoFitting(`${prefix}_s1_f2`, "vanne_passage_total", 0.12, 150),
+        ],
+      };
+      projectName = "Exemple poste";
+      pressDesign = 40;
+      rawNodes = [a, b];
+      rawSegments = [s];
+      statusMessage = "✨ Exemple poste ouvert dans un onglet dédié.";
+      autocadPrompt = "COMMANDE [DEMO_POSTE] : Exemple poste chargé dans son propre onglet.";
+    } else if (request.presetKey === "gare") {
+      const a = makeDeterministicDemoNode(`${prefix}_n1`, 'Entrée gazoduc DN700 (28")', 0, 0, 0, "entree_poste");
+      const b = makeDeterministicDemoNode(`${prefix}_n2`, "Té de piquage", 6, 0, 0, "piquage");
+      const c = makeDeterministicDemoNode(`${prefix}_n3`, "Gare racleur départ", 8, 3, 0.8, "gare_depart");
+      const d = makeDeterministicDemoNode(`${prefix}_n4`, "Sas racleur", 14, 3, 0.8, "gare_depart");
+      const s1: IsoSegment = {
+        id: `${prefix}_s1`,
+        fromNodeId: a.id,
+        toNodeId: b.id,
+        fromPortId: a.ports![1].id,
+        toPortId: b.ports![0].id,
+        lineId: DEFAULT_LINE_ID,
+        dn: 700,
+        pn: "Class 600",
+        material: "Acier API 5L X52",
+        length: 6,
+        type: "straight",
+        fittings: [
+          makeDeterministicDemoFitting(`${prefix}_s1_f1`, "vanne_passage_total", 0.45, 700),
+          makeDeterministicDemoFitting(`${prefix}_s1_f2`, "te_reduit", 0.95, 700),
+        ],
+      };
+      const s2: IsoSegment = {
+        id: `${prefix}_s2`,
+        fromNodeId: b.id,
+        toNodeId: c.id,
+        fromPortId: b.ports![3].id,
+        toPortId: c.ports![0].id,
+        lineId: DEFAULT_LINE_ID,
+        dn: 600,
+        pn: "Class 600",
+        material: "Acier API 5L X52",
+        length: 3.5,
+        type: "riser",
+        fittings: [
+          makeDeterministicDemoFitting(`${prefix}_s2_f1`, "coude_90", 0.8, 600),
+          makeDeterministicDemoFitting(`${prefix}_s2_f2`, "piquage", 0.3, 600),
+        ],
+      };
+      const s3: IsoSegment = {
+        id: `${prefix}_s3`,
+        fromNodeId: c.id,
+        toNodeId: d.id,
+        fromPortId: c.ports![1].id,
+        toPortId: d.ports![0].id,
+        lineId: DEFAULT_LINE_ID,
+        dn: 600,
+        pn: "Class 600",
+        material: "Acier API 5L X52",
+        length: 6,
+        type: "straight",
+        fittings: [
+          makeDeterministicDemoFitting(`${prefix}_s3_f1`, "gare_racleur_depart", 0.25, 600),
+          makeDeterministicDemoFitting(`${prefix}_s3_f2`, "event", 0.7, 600),
+        ],
+      };
+      projectName = "Exemple gare racleur";
+      pressDesign = 100;
+      rawNodes = [a, b, c, d];
+      rawSegments = [s1, s2, s3];
+      statusMessage = "✨ Exemple gare racleur ouvert dans un onglet dédié.";
+      autocadPrompt = "COMMANDE [DEMO_GARE] : Exemple gare racleur chargé dans son propre onglet.";
+    } else if (request.presetKey === "complexe") {
+      const demo = generateComplexIndustrialIsoDemo();
+      projectName = demo.projectName;
+      wilaya = demo.wilaya;
+      pressDesign = demo.pressDesign;
+      rawLines = demo.lines;
+      rawNodes = demo.nodes;
+      rawSegments = demo.segments;
+      rawDimensions = demo.dimensions;
+      rawSupports = demo.supports;
+      rawCad2dEntities = demo.cad2dEntities;
+      rawCad2dLayers = demo.cad2dLayers;
+      statusMessage = "✨ Démo Industrielle Complète ouverte : Réseau 3D, By-Pass, 26 raccords, 10 supports MSS SP-58 / GC, cotations et cartouche.";
+      autocadPrompt = "COMMANDE [DEMO] : Réseau complet chargé (ASME B31.3 / MSS SP-58). Inspectez les onglets BOM, Supports & GC.";
+    } else if (request.presetKey === "chambre_technique") {
+      const demo = generateChambreTechniqueDemo();
+      projectName = demo.projectName;
+      wilaya = demo.wilaya;
+      pressDesign = demo.pressDesign;
+      rawLines = demo.lines;
+      rawNodes = demo.nodes;
+      rawSegments = demo.segments;
+      rawDimensions = demo.dimensions;
+      rawSupports = demo.supports;
+      rawCad2dEntities = demo.cad2dEntities;
+      rawCad2dLayers = demo.cad2dLayers;
+      envelope = {
+        ...DEFAULT_ENVELOPE_3D,
+        active: demo.envelopeActive,
+        length: demo.envelopeLength,
+        width: demo.envelopeWidth,
+        height: demo.envelopeHeight,
+        x: demo.envelopeX,
+        y: demo.envelopeY,
+        z: demo.envelopeZ,
+        preset: demo.envelopePreset,
+      };
+      statusMessage = "✨ Démo Chambre Technique ouverte : 2 lignes d'eau glacée parallèles DN100 (Aller/Retour), vannes, manomètres, supports et cotations.";
+      autocadPrompt = "COMMANDE [DEMO_CT] : Chambre Technique chargée. Le gabarit d'espace représente le local.";
+    } else if (request.presetKey === "skid_filtration") {
+      const demo = generateSkidFiltrationDemo();
+      projectName = demo.projectName;
+      wilaya = demo.wilaya;
+      pressDesign = demo.pressDesign;
+      rawLines = demo.lines;
+      rawNodes = demo.nodes;
+      rawSegments = demo.segments;
+      rawDimensions = demo.dimensions;
+      rawSupports = demo.supports;
+      rawCad2dEntities = demo.cad2dEntities;
+      rawCad2dLayers = demo.cad2dLayers;
+      envelope = {
+        ...DEFAULT_ENVELOPE_3D,
+        active: demo.envelopeActive,
+        length: demo.envelopeLength,
+        width: demo.envelopeWidth,
+        height: demo.envelopeHeight,
+        x: demo.envelopeX,
+        y: demo.envelopeY,
+        z: demo.envelopeZ,
+        preset: demo.envelopePreset,
+      };
+      statusMessage = "✨ Démo Skid de Filtration ouverte : 3 lignes parallèles DN150 (WN Flanges, réducteurs, vannes, patins mss_type_39, cotations).";
+      autocadPrompt = "COMMANDE [DEMO_SKID] : Skid de filtration conforme à isometrie.png chargé.";
+    } else {
+      throw new Error(`Préset démo inconnu : ${String((request as { presetKey?: unknown }).presetKey)}`);
+    }
+  } else {
+    const plan = PDI_DEMO_PLANS_50.find((p) => p.id === request.demoId);
+    const demo = generateDemoPlanById(request.demoId);
+    if (!plan || !demo) {
+      throw new Error(`Plan démo introuvable dans le catalogue : ${request.demoId}`);
+    }
+    projectName = demo.projectName;
+    wilaya = demo.wilaya;
+    pressDesign = demo.pressDesign;
+    fileName = `${canonicalProjectId}.json`;
+    rawLines = demo.lines;
+    rawNodes = demo.nodes;
+    rawSegments = demo.segments;
+    rawDimensions = demo.dimensions;
+    rawSupports = demo.supports;
+    rawCad2dEntities = demo.cad2dEntities;
+    rawCad2dLayers = demo.cad2dLayers;
+    envelope = {
+      ...DEFAULT_ENVELOPE_3D,
+      active: demo.envelopeActive,
+      length: demo.envelopeLength,
+      width: demo.envelopeWidth,
+      height: demo.envelopeHeight,
+      x: demo.envelopeX,
+      y: demo.envelopeY,
+      z: demo.envelopeZ,
+      preset: demo.envelopePreset,
+    };
+    statusMessage = `✨ Démo ${plan.code} — ${plan.title} (${plan.norm}, ${plan.dnRange}, ${plan.pressureClass}) : ${demo.nodes.length} nœuds, ${demo.segments.length} tronçons, ${demo.supports.length} supports MSS SP-58.`;
+    autocadPrompt = `COMMANDE [DEMO_${plan.code}] : ${plan.title} chargé (${plan.orientationSummary}).`;
+  }
+
+  const normalizedGeom = buildNormalizedDemoGeometry({
+    prefix,
+    nodes: rawNodes,
+    segments: rawSegments,
+    lines: rawLines,
+    dimensions: rawDimensions,
+    supports: rawSupports,
+    cad2dEntities: rawCad2dEntities,
+  });
+
+  const snapshot = buildProjectFileV474FromState({
+    projectId: canonicalProjectId,
+    ownerUid: normalizedUid,
+    projectName,
+    wilaya,
+    pressDesign,
+    createdAt: stableTimestamp,
+    updatedAt: stableTimestamp,
+    unitSystem: "metric",
+    projectSetup: cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP),
+    lines: normalizedGeom.lines,
+    nodes: normalizedGeom.nodes,
+    segments: normalizedGeom.segments,
+    dimensions: normalizedGeom.dimensions,
+    supports: normalizedGeom.supports,
+    spools: normalizedGeom.spools,
+    welds: normalizedGeom.welds,
+    weldOverrides: {},
+    cad2dLayers: rawCad2dLayers,
+    cad2dEntities: normalizedGeom.cad2dEntities,
+    envelope,
+    showGrid: true,
+    showDimensions: true,
+    showPipeLabels: true,
+    showLabels: true,
+    showWelds: true,
+    isoSnapStep: 0.25,
+    viewport: { zoom: 1, panX: 0, panY: 0 },
+    workspaceVisualStyle: { ...DEFAULT_WORKSPACE_VISUAL_STYLE },
+    tagDisplay: false,
+  });
+
+  const prepared = validateAndPrepareJsonProjectImport({
+    rawContent: JSON.stringify(snapshot),
+    fileName,
+    effectiveUid: normalizedUid,
+  });
+
+  return { prepared, statusMessage, autocadPrompt };
+}
+
+// PATCH 017F1, LOT P0-1 R2.2 & FIX-02 R1 : le moteur reçoit le projet actif et délègue l'import JSON & les démos à PdiUnifiedApp.
 function IsometrieModule(props: IsometrieModuleProps) {
   const projectId = props?.projectId;
   const onImportValidatedProject = props?.onImportValidatedProject;
+  const onOpenDemoProject = props?.onOpenDemoProject;
   // MIG-05-FIX-01 : Identité canonique Supabase UUID (0 dépendance Firebase Auth, 0 reload intempestif).
   const resolveStableUid = () =>
     resolveCanonicalIsometricUserUid({
@@ -8045,161 +8677,73 @@ function IsometrieModule(props: IsometrieModuleProps) {
     setSelectedNodeId(id);
   };
 
-  const loadPresetPoste=()=>{
-    const a=makeNode("Entrée poste",0,0,0,"entree_poste");
-    const b=makeNode("Sortie poste",12,0,0,"sortie_poste");
-    const s:IsoSegment={id:uid("seg"),fromNodeId:a.id,toNodeId:b.id,dn:150,pn:"PN40",
-      material:"Acier API 5L Gr. B",length:12,type:"straight",fittings:[
-        makeFitting("jmi",.08,150),makeFitting("vanne_passage_total",.12,150)
-      ]};
-    commitGraph([a,b], [s]); setFromNode(a.id); setToNode(b.id);
-    setSelectedSegmentId(s.id); resetView();
+  const openDemoProjectInTab = (request: DemoOpenRequest) => {
+    const delegate = onOpenDemoProject || onImportValidatedProject;
+    if (!delegate) {
+      void pdiAlert(
+        "Gestionnaire d'onglets indisponible : ouverture de la démo annulée pour préserver le projet actif."
+      );
+      return;
+    }
+    const effectiveUid = userUid || resolveStableUid() || "local-session";
+    try {
+      const { prepared, statusMessage: okStatus, autocadPrompt: okPrompt } =
+        buildValidatedDemoProjectImport({
+          request,
+          effectiveUid,
+        });
+      const outcome = delegate({
+        ...prepared,
+        flushActiveProject: () => flushLatestSnapshotRef.current(),
+      });
+      if (!outcome.ok) {
+        void pdiAlert(
+          `Ouverture démo annulée : ${outcome.reason || "échec de sauvegarde du projet actif"}`
+        );
+        return;
+      }
+      if (outcome.action === "reactivated_existing_tab") {
+        setStatusMessage("Onglet démo déjà ouvert — réactivé sans créer de doublon.");
+        setAutocadPrompt(okPrompt);
+        return;
+      }
+      if (outcome.action === "opened_copy_new_id") {
+        setStatusMessage(`${okStatus} (copie ouverte dans un nouvel onglet pour préserver l'existant).`);
+        setAutocadPrompt(okPrompt);
+        return;
+      }
+      setStatusMessage(okStatus);
+      setAutocadPrompt(okPrompt);
+    } catch (error) {
+      // Zéro mutation du projet actif si la préparation ou la validation de la démo échoue.
+      void pdiAlert(
+        `Ouverture démo impossible : ${error instanceof Error ? error.message : "erreur interne"}`
+      );
+    }
   };
 
-  const loadPresetGare=()=>{
-    const a=makeNode('Entrée gazoduc DN700 (28")',0,0,0,"entree_poste");
-    const b=makeNode("Té de piquage",6,0,0,"piquage");
-    const c=makeNode("Gare racleur départ",8,3,.8,"gare_depart");
-    const d=makeNode("Sas racleur",14,3,.8,"gare_depart");
-    const s1:IsoSegment={id:uid("seg"),fromNodeId:a.id,toNodeId:b.id,dn:700,pn:"Class 600",
-      material:"Acier API 5L X52",length:6,type:"straight",
-      fittings:[makeFitting("vanne_passage_total",.45,700),makeFitting("te_reduit",.95,700)]};
-    const s2:IsoSegment={id:uid("seg"),fromNodeId:b.id,toNodeId:c.id,dn:600,pn:"Class 600",
-      material:"Acier API 5L X52",length:3.5,type:"riser",
-      fittings:[makeFitting("coude_90",.8,600),makeFitting("piquage",.3,600)]};
-    const s3:IsoSegment={id:uid("seg"),fromNodeId:c.id,toNodeId:d.id,dn:600,pn:"Class 600",
-      material:"Acier API 5L X52",length:6,type:"straight",
-      fittings:[makeFitting("gare_racleur_depart",.25,600),makeFitting("event",.7,600)]};
-    commitGraph([a,b,c,d], [s1,s2,s3]); setFromNode(a.id); setToNode(b.id);
-    setSelectedSegmentId(s1.id); resetView();
+  const loadPresetPoste = () => {
+    openDemoProjectInTab({ kind: "preset", presetKey: "poste" });
+  };
+
+  const loadPresetGare = () => {
+    openDemoProjectInTab({ kind: "preset", presetKey: "gare" });
   };
 
   const loadPresetDemoComplexe = () => {
-    const demo = generateComplexIndustrialIsoDemo();
-    commitGraph(
-      demo.nodes,
-      demo.segments,
-      demo.lines,
-      demo.dimensions,
-      demo.cad2dEntities,
-      cad2dLayers,
-      demo.supports
-    );
-    setCad2dLayers(demo.cad2dLayers);
-    setFromNode(demo.nodes[0]?.id || "");
-    setToNode(demo.nodes[demo.nodes.length - 1]?.id || "");
-    setSelectedSegmentId(demo.segments[0]?.id || null);
-    setSelectedSupportId(demo.supports[0]?.id || null);
-    setStatusMessage("✨ Démo Industrielle Complète chargée : Réseau 3D, By-Pass, 26 raccords, 10 supports MSS SP-58 / GC, cotations et cartouche.");
-    setAutocadPrompt("COMMANDE [DEMO] : Réseau complet chargé (ASME B31.3 / MSS SP-58). Inspectez les onglets BOM, Supports & GC.");
-    setTimeout(() => {
-      resetView();
-    }, 60);
+    openDemoProjectInTab({ kind: "preset", presetKey: "complexe" });
   };
 
   const loadPresetChambreTechnique = () => {
-    const demo = generateChambreTechniqueDemo();
-    commitGraph(
-      demo.nodes,
-      demo.segments,
-      demo.lines,
-      demo.dimensions,
-      demo.cad2dEntities,
-      cad2dLayers,
-      demo.supports
-    );
-    setCad2dLayers(demo.cad2dLayers);
-    setFromNode(demo.nodes[0]?.id || "");
-    setToNode(demo.nodes[demo.nodes.length - 1]?.id || "");
-    setSelectedSegmentId(demo.segments[0]?.id || null);
-    setSelectedSupportId(demo.supports[0]?.id || null);
-    setEnvelopeActive(demo.envelopeActive);
-    setEnvelopeLength(demo.envelopeLength);
-    setEnvelopeWidth(demo.envelopeWidth);
-    setEnvelopeHeight(demo.envelopeHeight);
-    setEnvelopeX(demo.envelopeX);
-    setEnvelopeY(demo.envelopeY);
-    setEnvelopeZ(demo.envelopeZ);
-    setEnvelopePreset(demo.envelopePreset);
-    setStatusMessage("✨ Démo Chambre Technique chargée : 2 lignes d'eau glacée parallèles DN100 (Aller/Retour), vannes, manomètres, supports et cotations.");
-    setAutocadPrompt("COMMANDE [DEMO_CT] : Chambre Technique chargée. Le gabarit d'espace représente le local.");
-    setTimeout(() => {
-      resetView();
-    }, 60);
+    openDemoProjectInTab({ kind: "preset", presetKey: "chambre_technique" });
   };
 
   const loadPresetSkidFiltration = () => {
-    const demo = generateSkidFiltrationDemo();
-    commitGraph(
-      demo.nodes,
-      demo.segments,
-      demo.lines,
-      demo.dimensions,
-      demo.cad2dEntities,
-      cad2dLayers,
-      demo.supports
-    );
-    setCad2dLayers(demo.cad2dLayers);
-    setFromNode(demo.nodes[0]?.id || "");
-    setToNode(demo.nodes[demo.nodes.length - 1]?.id || "");
-    setSelectedSegmentId(demo.segments[0]?.id || null);
-    setSelectedSupportId(demo.supports[0]?.id || null);
-    setEnvelopeActive(demo.envelopeActive);
-    setEnvelopeLength(demo.envelopeLength);
-    setEnvelopeWidth(demo.envelopeWidth);
-    setEnvelopeHeight(demo.envelopeHeight);
-    setEnvelopeX(demo.envelopeX);
-    setEnvelopeY(demo.envelopeY);
-    setEnvelopeZ(demo.envelopeZ);
-    setEnvelopePreset(demo.envelopePreset);
-    setStatusMessage("✨ Démo Skid de Filtration chargée : 3 lignes parallèles DN150 (WN Flanges, réducteurs, vannes, patins mss_type_39, cotations).");
-    setAutocadPrompt("COMMANDE [DEMO_SKID] : Skid de filtration conforme à isometrie.png chargé.");
-    setTimeout(() => {
-      resetView();
-    }, 60);
+    openDemoProjectInTab({ kind: "preset", presetKey: "skid_filtration" });
   };
 
   const loadDemoPlanFromCatalog = (demoId: string) => {
-    const plan = PDI_DEMO_PLANS_50.find((p) => p.id === demoId);
-    const demo = generateDemoPlanById(demoId);
-    if (!plan || !demo) return;
-    setProjectName(demo.projectName);
-    setWilaya(demo.wilaya);
-    setPressDesign(demo.pressDesign);
-    commitGraph(
-      demo.nodes,
-      demo.segments,
-      demo.lines,
-      demo.dimensions,
-      demo.cad2dEntities,
-      demo.cad2dLayers,
-      demo.supports
-    );
-    setCad2dLayers(demo.cad2dLayers);
-    setFromNode(demo.nodes[0]?.id || "");
-    setToNode(demo.nodes[demo.nodes.length - 1]?.id || "");
-    setSelectedSegmentId(demo.segments[0]?.id || null);
-    setSelectedSupportId(demo.supports[0]?.id || null);
-    setEnvelopeActive(demo.envelopeActive);
-    setEnvelopeLength(demo.envelopeLength);
-    setEnvelopeWidth(demo.envelopeWidth);
-    setEnvelopeHeight(demo.envelopeHeight);
-    setEnvelopeX(demo.envelopeX);
-    setEnvelopeY(demo.envelopeY);
-    setEnvelopeZ(demo.envelopeZ);
-    if (demo.envelopePreset !== envelopePreset) {
-      skipNextEnvelopePresetEffectRef.current = true;
-    }
-    setEnvelopePreset(demo.envelopePreset);
-    setStatusMessage(
-      `✨ Démo ${plan.code} — ${plan.title} (${plan.norm}, ${plan.dnRange}, ${plan.pressureClass}) : ${demo.nodes.length} nœuds, ${demo.segments.length} tronçons, ${demo.supports.length} supports MSS SP-58.`
-    );
-    setAutocadPrompt(
-      `COMMANDE [DEMO_${plan.code}] : ${plan.title} chargé (${plan.orientationSummary}).`
-    );
-    setTimeout(() => {
-      resetView();
-    }, 60);
+    openDemoProjectInTab({ kind: "catalog", demoId });
   };
 
   const printIso=()=>{
@@ -10941,10 +11485,7 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
 
         <button
           type="button"
-          onClick={() => {
-            loadPresetDemoComplexe();
-            setStatusMessage("✨ Démo Tuyauterie 3D Extrudée chargée : Testez les 3 Rendus Synchronisés !");
-          }}
+          onClick={loadPresetDemoComplexe}
           className="px-3 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-600 hover:from-indigo-500 hover:to-pink-500 text-white flex items-center gap-1.5 shadow-md border border-purple-400/40 active:scale-95 ml-1"
           title="Recharger la Démo Industrielle Complète avec Géométrie 3D, By-Pass et 3 Rendus"
         >

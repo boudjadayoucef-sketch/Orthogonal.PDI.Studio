@@ -4,13 +4,17 @@
  */
 
 import React from "react";
-import IsometrieModule, { type OnImportValidatedJsonProject } from "./engine/IsometrieModuleV48d";
+import IsometrieModule, {
+  type OnImportValidatedJsonProject,
+  type OnOpenPreparedDemoProject,
+} from "./engine/IsometrieModuleV48d";
 
 export interface IsoWorkspaceProps {
   projectId?: string;
   initialProjectId?: string;
   readOnly?: boolean;
   onImportValidatedProject?: OnImportValidatedJsonProject;
+  onOpenDemoProject?: OnOpenPreparedDemoProject;
 }
 
 export const IsoWorkspace: React.FC<IsoWorkspaceProps> = (props) => {
@@ -22,6 +26,7 @@ export const IsoWorkspace: React.FC<IsoWorkspaceProps> = (props) => {
       <IsometrieModule
         projectId={props.projectId ?? props.initialProjectId}
         onImportValidatedProject={props.onImportValidatedProject}
+        onOpenDemoProject={props.onOpenDemoProject}
       />
     </div>
   );

@@ -1360,6 +1360,12 @@ export function orchestrateMultiProjectJsonImport(params: {
   };
 }
 
+/**
+ * LOT P0-1 R2.2 FIX-02 R1 — Alias sémantique vers l'orchestrateur unique R2.2 FIX-01
+ * partagé entre l'import JSON et l'ouverture multi-onglets des Exemples & Démos.
+ */
+export const orchestrateMultiProjectPreparedProject = orchestrateMultiProjectJsonImport;
+
 export function resolveScopedTabsStorageKeys(
   ownerUid?: string | null,
   explicitEnv?: Record<string, unknown>
@@ -2492,14 +2498,14 @@ export default function PdiUnifiedApp() {
     persistTabs(tabs,next?.id || null);
   };
 
-  // LOT P0-1 R2.2 : réception de l'import JSON validé depuis l'éditeur ISO -> ouverture isolée dans un onglet dédié.
-  const handleImportValidatedIsoProject = (
+  // LOT P0-1 R2.2 FIX-02 R1 : chemin unique partagé entre l'import JSON et l'ouverture des Démo/Exemples multi-onglets.
+  const openPreparedIsoProjectInTab = (
     payload: ValidatedJsonProjectImportPayload
   ): MultiProjectImportOutcome => {
     const ownerUid = currentOwnerUidRef.current || payload.snapshot.project.ownerUid;
     const currentActiveTab = workspaceTabs.find((t) => t.id === activeTabId) || workspaceTabs[0] || null;
     const currentActiveProjectId = currentActiveTab?.projectId || "default";
-    const result = orchestrateMultiProjectJsonImport({
+    const result = orchestrateMultiProjectPreparedProject({
       payload,
       ownerUid,
       workspaceTabs,
@@ -2526,6 +2532,16 @@ export default function PdiUnifiedApp() {
       reason: result.reason,
     };
   };
+
+  // LOT P0-1 R2.2 : réception de l'import JSON validé depuis l'éditeur ISO -> ouverture isolée dans un onglet dédié.
+  const handleImportValidatedIsoProject = (
+    payload: ValidatedJsonProjectImportPayload
+  ): MultiProjectImportOutcome => openPreparedIsoProjectInTab(payload);
+
+  // LOT P0-1 R2.2 FIX-02 R1 : réception d'un projet Démo/Exemple préparé -> même orchestrateur multi-onglets R2.2 FIX-01.
+  const handleOpenDemoIsoProject = (
+    payload: ValidatedJsonProjectImportPayload
+  ): MultiProjectImportOutcome => openPreparedIsoProjectInTab(payload);
 
   // ÉTAPE 5 : Modal Nouveau Projet & Raccordement ISO
   const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
@@ -3421,11 +3437,12 @@ export default function PdiUnifiedApp() {
           +
         </button>
       </div>
-      {/* PATCH 017F1, LOT P0-1.5 & R2.2 : remontage propre du moteur a chaque changement de compte ou de projet + import JSON délégué. */}
+      {/* PATCH 017F1, LOT P0-1.5, R2.2 & FIX-02 R1 : remontage propre du moteur à chaque changement de compte/projet + import JSON & démos délégués. */}
       <div key={`${currentOwnerUid || "anon"}::${activeProjectId}`} style={{ width: "100%", height: "100%" }}>
         <PdiIsometricEditor
           projectId={activeProjectId}
           onImportValidatedProject={handleImportValidatedIsoProject}
+          onOpenDemoProject={handleOpenDemoIsoProject}
         />
       </div>
     </PdiModuleErrorBoundary>

@@ -12,12 +12,16 @@
  */
 
 import React from "react";
-import IsometrieModule, { type OnImportValidatedJsonProject } from "./engine/IsometrieModuleV48d";
+import IsometrieModule, {
+  type OnImportValidatedJsonProject,
+  type OnOpenPreparedDemoProject,
+} from "./engine/IsometrieModuleV48d";
 
-// PATCH 017F1 & LOT P0-1 R2.2 : le wrapper transmet le projet actif et le callback d'import délégué au moteur.
+// PATCH 017F1 & LOT P0-1 R2.2 FIX-02 R1 : le wrapper transmet le projet actif, l'import JSON délégué et l'ouverture démo multi-onglets.
 export default function PdiIsometricEditor(props: {
   projectId?: string;
   onImportValidatedProject?: OnImportValidatedJsonProject;
+  onOpenDemoProject?: OnOpenPreparedDemoProject;
 }) {
   return (
     <div
@@ -33,6 +37,7 @@ export default function PdiIsometricEditor(props: {
       <IsometrieModule
         projectId={props.projectId}
         onImportValidatedProject={props.onImportValidatedProject}
+        onOpenDemoProject={props.onOpenDemoProject}
       />
     </div>
   );
