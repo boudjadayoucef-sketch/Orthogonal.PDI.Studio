@@ -44,6 +44,7 @@ interface Iso3DViewerModalProps {
   isOpen?: boolean;
   onClose?: () => void;
   data: Viewer3dDataPayload;
+  selectedEntityId?: string | null;
   onSwitchToIso?: () => void;
   onSwitchToWeldMap?: () => void;
   onEntitySelected?: (entity: Selected3dEntity | null) => void;
@@ -54,6 +55,7 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
   isOpen = true,
   onClose,
   data,
+  selectedEntityId = null,
   onSwitchToIso,
   onSwitchToWeldMap,
   onEntitySelected,
@@ -64,7 +66,7 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
 
   // Options du viewer
   const [options, setOptions] = useState<Viewer3dOptions>({
-    shadingMode: "color_by_spool",
+    shadingMode: "iso_sync",
     projection: "perspective",
     showWelds: true,
     showSupports: true,
@@ -77,6 +79,7 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
     clippingPlaneEnabled: false,
     clippingZPercent: 100,
     selectedSpoolId: "all",
+    selectedEntityId: selectedEntityId || null,
     ambientOcclusion: true,
     bloomHighlights: true,
     wallThicknessVisible: true,
@@ -172,10 +175,16 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
   ]);
 
   useEffect(() => {
+    const effectiveId = selectedEntityId || selectedEntity?.id || null;
     if (sceneManagerRef.current && (isOpen || embedded)) {
-      sceneManagerRef.current.setSelectedEntityId(selectedEntity?.id || null);
+      sceneManagerRef.current.setSelectedEntityId(effectiveId);
     }
-  }, [selectedEntity, isOpen, embedded]);
+  }, [selectedEntityId, selectedEntity, isOpen, embedded]);
+
+  useEffect(() => {
+    if (!selectedEntityId) return;
+    setSelectedEntity((prev) => (prev?.id === selectedEntityId ? prev : null));
+  }, [selectedEntityId]);
 
   if (!isOpen && !embedded) return null;
 
@@ -301,8 +310,20 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
             <div className="flex items-center gap-0.5 pr-1.5 border-r border-slate-800">
               <button
                 type="button"
+                onClick={() => handleShadingChange("iso_sync")}
+                title="Couleurs synchronisées avec le plan Isométrique 2D"
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all ${
+                  options.shadingMode === "iso_sync"
+                    ? "bg-cyan-600 text-white shadow-sm"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" /> ISO 2D
+              </button>
+              <button
+                type="button"
                 onClick={() => handleShadingChange("color_by_spool")}
-                title="Coloration par Spool (Recommandé)"
+                title="Coloration par Spool"
                 className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all ${
                   options.shadingMode === "color_by_spool"
                     ? "bg-cyan-600 text-white shadow-sm"
@@ -468,11 +489,11 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
 
 
 
-          {/* Pavé de navigation D-Pad interactif (bas droit) */}
+          {/* Pavé de navigation D-Pad compact (bas droit) */}
           {showUiPanels && (
-            <div className="absolute bottom-3 right-3 bg-slate-900/90 backdrop-blur-md border border-slate-800 rounded-2xl p-2 shadow-2xl flex flex-col items-center gap-1 z-10 select-none">
-            <span className="text-[9px] font-black uppercase tracking-wider text-slate-400">Navigation</span>
-            <div className="grid grid-cols-3 gap-1">
+            <div className="absolute bottom-2.5 right-2.5 bg-slate-900/85 border border-slate-800 rounded-xl p-1.5 shadow-xl flex flex-col items-center gap-1 z-10 select-none">
+            <span className="text-[8px] font-black uppercase tracking-wider text-slate-400">Nav</span>
+            <div className="grid grid-cols-3 gap-0.5">
               <div />
               <button
                 type="button"
@@ -480,7 +501,7 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
                 onPointerUp={() => sceneManagerRef.current?.stopPanContinuous()}
                 onPointerLeave={() => sceneManagerRef.current?.stopPanContinuous()}
                 onClick={() => sceneManagerRef.current?.panLateral(0, 1)}
-                className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-cyan-600 active:scale-95 text-slate-200 hover:text-white flex items-center justify-center transition-all border border-slate-700/60 shadow-sm"
+                className="w-6 h-6 rounded-md bg-slate-800 hover:bg-cyan-600 active:scale-95 text-slate-200 hover:text-white flex items-center justify-center text-[10px] transition-all border border-slate-700/60"
                 title="Déplacer vers le haut (Maintenir ou Flèche Haut)"
               >
                 ▲
@@ -493,7 +514,7 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
                 onPointerUp={() => sceneManagerRef.current?.stopPanContinuous()}
                 onPointerLeave={() => sceneManagerRef.current?.stopPanContinuous()}
                 onClick={() => sceneManagerRef.current?.panLateral(-1, 0)}
-                className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-cyan-600 active:scale-95 text-slate-200 hover:text-white flex items-center justify-center transition-all border border-slate-700/60 shadow-sm"
+                className="w-6 h-6 rounded-md bg-slate-800 hover:bg-cyan-600 active:scale-95 text-slate-200 hover:text-white flex items-center justify-center text-[10px] transition-all border border-slate-700/60"
                 title="Navigation latérale gauche (Maintenir ou Flèche Gauche)"
               >
                 ◀
@@ -501,7 +522,7 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
               <button
                 type="button"
                 onClick={handleFit}
-                className="w-8 h-8 rounded-lg bg-cyan-950 hover:bg-cyan-800 active:scale-95 text-cyan-300 hover:text-white flex items-center justify-center text-[10px] font-black transition-all border border-cyan-700/60 shadow-sm"
+                className="w-6 h-6 rounded-md bg-cyan-950 hover:bg-cyan-800 active:scale-95 text-cyan-300 hover:text-white flex items-center justify-center text-[10px] font-black transition-all border border-cyan-700/60"
                 title="Recadrer tout (Touche 0)"
               >
                 🎯
@@ -512,7 +533,7 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
                 onPointerUp={() => sceneManagerRef.current?.stopPanContinuous()}
                 onPointerLeave={() => sceneManagerRef.current?.stopPanContinuous()}
                 onClick={() => sceneManagerRef.current?.panLateral(1, 0)}
-                className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-cyan-600 active:scale-95 text-slate-200 hover:text-white flex items-center justify-center transition-all border border-slate-700/60 shadow-sm"
+                className="w-6 h-6 rounded-md bg-slate-800 hover:bg-cyan-600 active:scale-95 text-slate-200 hover:text-white flex items-center justify-center text-[10px] transition-all border border-slate-700/60"
                 title="Navigation latérale droite (Maintenir ou Flèche Droite)"
               >
                 ▶
@@ -525,7 +546,7 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
                 onPointerUp={() => sceneManagerRef.current?.stopPanContinuous()}
                 onPointerLeave={() => sceneManagerRef.current?.stopPanContinuous()}
                 onClick={() => sceneManagerRef.current?.panLateral(0, -1)}
-                className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-cyan-600 active:scale-95 text-slate-200 hover:text-white flex items-center justify-center transition-all border border-slate-700/60 shadow-sm"
+                className="w-6 h-6 rounded-md bg-slate-800 hover:bg-cyan-600 active:scale-95 text-slate-200 hover:text-white flex items-center justify-center text-[10px] transition-all border border-slate-700/60"
                 title="Déplacer vers le bas (Maintenir ou Flèche Bas)"
               >
                 ▼
@@ -583,24 +604,28 @@ export const Iso3DViewerModal: React.FC<Iso3DViewerModalProps> = ({
           </div>
           )}
 
-          {/* Encart technique inspecteur d'élément sélectionné ou survolé (haut droit) */}
+          {/* Encart technique inspecteur compact d'élément sélectionné ou survolé (haut droit) */}
           {showUiPanels && (selectedEntity || hoveredEntity) && (
-            <div className="absolute top-3 right-3 w-80 bg-slate-900/90 backdrop-blur-md border border-cyan-500/40 rounded-2xl p-4 shadow-2xl animate-in fade-in slide-in-from-top-2 duration-150">
+            <div
+              className={`absolute top-2.5 right-2.5 w-60 bg-slate-900/88 border border-cyan-500/40 rounded-xl p-2.5 shadow-xl animate-in fade-in slide-in-from-top-2 duration-150 ${
+                selectedEntity ? "" : "pointer-events-none"
+              }`}
+            >
               {(() => {
                 const item = selectedEntity || hoveredEntity!;
                 return (
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                      <div className="flex items-center gap-2">
-                        <span className="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" />
-                        <span className="text-xs font-black text-white uppercase tracking-wider">{item.label}</span>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5 border-b border-slate-800 pb-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="w-2 h-2 rounded-full bg-cyan-400 shrink-0" />
+                        <span className="text-[10px] font-bold text-white uppercase tracking-wide truncate">{item.label}</span>
                       </div>
-                      <span className="px-2 py-0.5 rounded text-[9px] font-mono font-bold bg-slate-800 text-slate-300">
+                      <span className="px-1.5 py-0.5 rounded text-[8px] font-mono font-bold bg-slate-800 text-slate-300 shrink-0">
                         {item.type}
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <div className="grid grid-cols-2 gap-1.5 text-[10px]">
                       {item.dn && (
                         <div className="bg-slate-950/60 p-2 rounded-lg border border-slate-800/60">
                           <span className="text-slate-400 block text-[10px]">Diamètre Nominal</span>

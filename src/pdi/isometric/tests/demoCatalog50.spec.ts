@@ -6,6 +6,8 @@ import {
   getDemoPlansByCategory,
 } from "../demo/pdiDemoCatalog50";
 import { validateProjectGraph } from "../core/IsoTopologyGraph";
+import { FITTING_LABELS } from "../types/isoGraphTypes";
+import { PDI_INTERNATIONAL_PIPING_CATALOG } from "../../catalog/trouvayCauvinCatalog";
 
 describe("Catalogue des 50 plans démo isométriques (PD&I Studio)", () => {
   it("contient exactement 50 plans uniques répartis sur les 7 sous-groupes", () => {
@@ -164,5 +166,68 @@ describe("Catalogue des 50 plans démo isométriques (PD&I Studio)", () => {
 
   it("retourne null pour un identifiant inexistant", () => {
     expect(generateDemoPlanById("inexistant_999")).toBeNull();
+  });
+
+  it("synchronise tous les éléments des 50 démos avec la bibliothèque sans anomalie de branchement", () => {
+    const usedTypes = new Set<string>();
+    const newFive = [
+      "filtre_y",
+      "lunette_isolement",
+      "compensateur_dilatation",
+      "thermometre",
+      "debitmetre",
+    ];
+
+    for (const descriptor of PDI_DEMO_PLANS_50) {
+      const demo = generateDemoPlanById(descriptor.id)!;
+
+      const issues = validateProjectGraph(demo.nodes, demo.segments, demo.lines);
+      const dnWarnings = issues.filter((i) => i.code === "DN_MISMATCH");
+      expect(
+        dnWarnings,
+        `${descriptor.code} contient des DN_MISMATCH: ${JSON.stringify(dnWarnings)}`
+      ).toEqual([]);
+
+      for (const node of demo.nodes) {
+        if (node.type === "tee") {
+          expect(node.equipmentType, `${descriptor.code}: noeud tee sans equipmentType`).toBeTruthy();
+        }
+        if (node.equipmentType) {
+          usedTypes.add(node.equipmentType);
+          expect(node.equipmentType in FITTING_LABELS, `Label manquant: ${node.equipmentType}`).toBe(true);
+          expect(
+            node.equipmentType in PDI_INTERNATIONAL_PIPING_CATALOG,
+            `Catalogue manquant: ${node.equipmentType}`
+          ).toBe(true);
+        }
+      }
+
+      for (const seg of demo.segments) {
+        for (const f of seg.fittings || []) {
+          usedTypes.add(f.type);
+          expect(f.localPosition, `${descriptor.code}/${f.id}: localPosition hors [0,1]`).toBeGreaterThanOrEqual(0);
+          expect(f.localPosition, `${descriptor.code}/${f.id}: localPosition hors [0,1]`).toBeLessThanOrEqual(1);
+          expect(f.cumulativePosition ?? 0).toBeGreaterThanOrEqual(0);
+          expect(f.type in FITTING_LABELS, `Label manquant: ${f.type}`).toBe(true);
+          expect(f.type in PDI_INTERNATIONAL_PIPING_CATALOG, `Catalogue manquant: ${f.type}`).toBe(true);
+        }
+      }
+
+      for (const ent of demo.cad2dEntities) {
+        const src = (ent.metadata as Record<string, unknown> | undefined)?.source;
+        if (src === "demo_civil_envelope" || src === "demo_foundation_pad") {
+          expect(
+            (ent.metadata as Record<string, unknown> | undefined)?.nonBlocking,
+            `${descriptor.code}/${ent.id}: enveloppe GC bloquante`
+          ).toBe(true);
+        }
+      }
+    }
+
+    for (const type of newFive) {
+      expect(type in FITTING_LABELS, `Nouveau label manquant: ${type}`).toBe(true);
+      expect(type in PDI_INTERNATIONAL_PIPING_CATALOG, `Nouveau catalogue manquant: ${type}`).toBe(true);
+      expect(usedTypes.has(type), `Nouveau composant non illustré dans les démos: ${type}`).toBe(true);
+    }
   });
 });

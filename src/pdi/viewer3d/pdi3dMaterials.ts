@@ -48,6 +48,7 @@ export interface MaterialPalette {
   wallCrossingGlow: THREE.MeshBasicMaterial;
   getSpoolMaterial: (spoolId?: string, spoolColor?: string, mode?: RenderShadingMode) => THREE.Material;
   getServiceMaterial: (service?: string, mode?: RenderShadingMode) => THREE.Material;
+  getColorMaterial: (hexColor?: string) => THREE.Material;
 }
 
 const SPOOL_COLOR_PALETTE = [
@@ -244,9 +245,8 @@ export function createPdi3dMaterialPalette(): MaterialPalette {
   const volumeWallGlass = new THREE.MeshPhysicalMaterial({
     color: 0x38bdf8,
     transparent: true,
-    opacity: 0.14,
+    opacity: 0.08,
     roughness: 0.25,
-    transmission: 0.55,
     metalness: 0.1,
     side: THREE.DoubleSide,
     depthWrite: false,
@@ -302,6 +302,27 @@ export function createPdi3dMaterialPalette(): MaterialPalette {
 
   const spoolCache = new Map<string, THREE.MeshStandardMaterial>();
   const serviceCache = new Map<string, THREE.MeshStandardMaterial>();
+  const colorCache = new Map<string, THREE.MeshStandardMaterial>();
+
+  const getColorMaterial = (hexColor?: string) => {
+    const normalized = (hexColor || "#38bdf8").trim().toLowerCase();
+    const existing = colorCache.get(normalized);
+    if (existing) return existing;
+    let color: THREE.Color;
+    try {
+      color = new THREE.Color(normalized);
+    } catch {
+      color = new THREE.Color("#38bdf8");
+    }
+    const mat = new THREE.MeshStandardMaterial({
+      color,
+      metalness: 0.55,
+      roughness: 0.34,
+      envMapIntensity: 1.1,
+    });
+    colorCache.set(normalized, mat);
+    return mat;
+  };
 
   const getSpoolMaterial = (spoolId?: string, spoolColor?: string, mode: RenderShadingMode = "color_by_spool") => {
     if (mode === "wireframe") return wireframeMat;
@@ -389,5 +410,6 @@ export function createPdi3dMaterialPalette(): MaterialPalette {
     wallCrossingGlow,
     getSpoolMaterial,
     getServiceMaterial,
+    getColorMaterial,
   };
 }

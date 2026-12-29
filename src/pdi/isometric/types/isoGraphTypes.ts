@@ -25,7 +25,9 @@ export type IsoFittingType =
   | "clapet" | "clapet_bille" | "soupape" | "robinet_pointeau"
   | "purge" | "event" | "manometre" | "prise_pression" | "piquage"
   | "poste_sectionnement" | "poste_coupure" | "poste_detente"
-  | "gare_racleur_depart" | "gare_racleur_arrivee";
+  | "gare_racleur_depart" | "gare_racleur_arrivee"
+  | "filtre_y" | "lunette_isolement" | "compensateur_dilatation"
+  | "thermometre" | "debitmetre";
 
 export type IsoEquipmentType = IsoFittingType;
 export type IsoPortRole = "inline-in" | "inline-out" | "branch" | "aux";
@@ -442,7 +444,13 @@ export const FITTING_LABELS: Record<IsoFittingType, string> = {
   poste_coupure: "Poste de coupure d'urgence ESD",
   poste_detente: "Poste de détente et régulation",
   gare_racleur_depart: "Gare de racleur départ (Launcher)",
-  gare_racleur_arrivee: "Gare de racleur arrivée (Receiver)"
+  gare_racleur_arrivee: "Gare de racleur arrivée (Receiver)",
+  // Filtration, isolement, dilatation et métrologie
+  filtre_y: "Filtre en Y (Y-Strainer) ASME/DIN",
+  lunette_isolement: "Lunette d'isolement (Spectacle Blind) ASME B16.48",
+  compensateur_dilatation: "Compensateur de dilatation à soufflet EJMA",
+  thermometre: "Thermomètre avec doigt de gant TI ASME PTC 19.3",
+  debitmetre: "Débitmètre industriel en ligne ISO 5167"
 };
 
 export const FITTING_TYPES = Object.keys(FITTING_LABELS) as IsoFittingType[];

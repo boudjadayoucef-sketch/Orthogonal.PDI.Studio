@@ -7,11 +7,12 @@
  * Version : 021C-ETAPE-C (05 Septembre 2026)
  */
 
-import type { IsoNode, IsoSegment } from "../isometric/types/isoGraphTypes";
+import type { IsoNode, IsoSegment, PipingLine } from "../isometric/types/isoGraphTypes";
 import type { PdiWeldEntry, PdiSpoolEntry } from "../welding/isoWeldSpoolEngine";
 import type { IsoPipingSupport } from "../isometric/supports/pdiMssSupportEngine";
 
 export type RenderShadingMode =
+  | "iso_sync"        // Couleurs strictement synchronisées avec l'isométrique 2D
   | "realistic"       // PBR Acier industriel avec reflets métalliques
   | "color_by_spool"  // Coloration par sous-ensemble préfabriqué (Spools SP-01, SP-02...)
   | "color_by_service"// Coloration selon fluide / service (Gaz, Eau, Vapeur, Hydrocarbure)
@@ -107,6 +108,8 @@ export interface Selected3dEntity {
 export interface Viewer3dDataPayload {
   nodes: IsoNode[];
   segments: IsoSegment[];
+  lines?: PipingLine[];
+  resolvedPipeColors?: Record<string, string>;
   welds: PdiWeldEntry[];
   spools: PdiSpoolEntry[];
   supports: IsoPipingSupport[];

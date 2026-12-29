@@ -134,28 +134,36 @@ export class Pdi3dSceneManager {
 
   private createTextSprite(text: string, bgColor: string, textColor: string): THREE.Sprite {
     const canvas = document.createElement("canvas");
-    canvas.width = 320;
-    canvas.height = 72;
+    canvas.width = 256;
+    canvas.height = 56;
     const ctx = canvas.getContext("2d");
     if (ctx) {
       ctx.fillStyle = bgColor;
-      if (ctx.roundRect) ctx.roundRect(6, 6, 308, 60, 12);
-      else ctx.fillRect(6, 6, 308, 60);
+      if (ctx.roundRect) ctx.roundRect(4, 4, 248, 48, 10);
+      else ctx.fillRect(4, 4, 248, 48);
       ctx.fill();
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 2;
       ctx.strokeStyle = textColor;
       ctx.stroke();
       ctx.fillStyle = textColor;
-      ctx.font = "bold 26px 'Space Grotesk', monospace, sans-serif";
+      ctx.font = "bold 20px 'Space Grotesk', monospace, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(text, 160, 36);
+      ctx.fillText(text, 128, 28);
     }
     const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
     tex.minFilter = THREE.LinearFilter;
-    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      opacity: 0.82,
+      depthTest: true,
+      depthWrite: false,
+    });
     const sprite = new THREE.Sprite(mat);
-    sprite.scale.set(1.9, 0.45, 1);
+    sprite.renderOrder = -1;
+    sprite.scale.set(0.95, 0.21, 1);
     return sprite;
   }
 
@@ -225,26 +233,26 @@ export class Pdi3dSceneManager {
 
       // Flèche Axe Est (+X) - Rouge / Ambre
       const dirX = new THREE.Vector3(1, 0, 0);
-      const arrowX = new THREE.ArrowHelper(dirX, new THREE.Vector3(0, 0.01, 0), 3.5, 0xef4444, 0.6, 0.25);
+      const arrowX = new THREE.ArrowHelper(dirX, new THREE.Vector3(0, 0.01, 0), 3.5, 0xef4444, 0.5, 0.2);
       this.worldOriginGroup.add(arrowX);
-      const labelX = this.createTextSprite("EST (+X)", "rgba(15, 23, 42, 0.85)", "#ef4444");
-      labelX.position.set(4.4, 0.4, 0);
+      const labelX = this.createTextSprite("EST (+X)", "rgba(15, 23, 42, 0.68)", "#ef4444");
+      labelX.position.set(4.0, 0.22, 0);
       this.worldOriginGroup.add(labelX);
 
       // Flèche Axe Nord (+Y CAD / +Z Three.js) - Vert Émeraude
       const dirZ = new THREE.Vector3(0, 0, 1);
-      const arrowZ = new THREE.ArrowHelper(dirZ, new THREE.Vector3(0, 0.01, 0), 3.5, 0x10b981, 0.6, 0.25);
+      const arrowZ = new THREE.ArrowHelper(dirZ, new THREE.Vector3(0, 0.01, 0), 3.5, 0x10b981, 0.5, 0.2);
       this.worldOriginGroup.add(arrowZ);
-      const labelZ = this.createTextSprite("NORD (+Y)", "rgba(15, 23, 42, 0.85)", "#10b981");
-      labelZ.position.set(0, 0.4, 4.4);
+      const labelZ = this.createTextSprite("NORD (+Y)", "rgba(15, 23, 42, 0.68)", "#10b981");
+      labelZ.position.set(0, 0.22, 4.0);
       this.worldOriginGroup.add(labelZ);
 
       // Flèche Axe Élévation (+Z CAD / +Y Three.js) - Bleu Cyan Vertical
       const dirY = new THREE.Vector3(0, 1, 0);
-      const arrowY = new THREE.ArrowHelper(dirY, new THREE.Vector3(0, 0, 0), 3.5, 0x06b6d4, 0.6, 0.25);
+      const arrowY = new THREE.ArrowHelper(dirY, new THREE.Vector3(0, 0, 0), 3.5, 0x06b6d4, 0.5, 0.2);
       this.worldOriginGroup.add(arrowY);
-      const labelY = this.createTextSprite("ÉLÉVATION (+Z)", "rgba(15, 23, 42, 0.85)", "#06b6d4");
-      labelY.position.set(0, 4.3, 0);
+      const labelY = this.createTextSprite("ÉLÉVATION (+Z)", "rgba(15, 23, 42, 0.68)", "#06b6d4");
+      labelY.position.set(0, 3.85, 0);
       this.worldOriginGroup.add(labelY);
     }
 
@@ -274,6 +282,12 @@ export class Pdi3dSceneManager {
     const { nodes, segments, welds, spools, supports } = data;
     const nodeMap = new Map(nodes.map((n) => [n.id, n]));
     const segMap = new Map(segments.map((s) => [s.id, s]));
+    const lineColorMap = new Map((data.lines || []).map((l) => [l.id, l.color]));
+    const resolveSegHex = (seg: typeof segments[0]): string =>
+      data.resolvedPipeColors?.[seg.id] ||
+      seg.color ||
+      (seg.lineId ? lineColorMap.get(seg.lineId) : undefined) ||
+      "#38bdf8";
 
     // Repère CAD Tuyauterie -> Repère Three.js : X = Est, Y = Élévation (Haut), Z = Nord
     const toThree = (x: number, y: number, z: number) => new THREE.Vector3(x, z, y);
@@ -296,13 +310,18 @@ export class Pdi3dSceneManager {
         continue;
       }
 
+      const segHex = resolveSegHex(seg);
       let mat: THREE.Material;
       if (this.currentOptions.selectedEntityId === seg.id) {
         mat = this.materials.highlightSelected;
+      } else if (this.currentOptions.shadingMode === "iso_sync") {
+        mat = this.materials.getColorMaterial(segHex);
       } else if (this.currentOptions.shadingMode === "color_by_spool") {
         mat = this.materials.getSpoolMaterial(spoolId, spoolColor, "color_by_spool");
       } else if (this.currentOptions.shadingMode === "color_by_service") {
-        mat = this.materials.getServiceMaterial(seg.service || seg.lineFunction, "color_by_service");
+        mat = seg.color || lineColorMap.get(seg.lineId || "")
+          ? this.materials.getColorMaterial(segHex)
+          : this.materials.getServiceMaterial(seg.service || seg.lineFunction, "color_by_service");
       } else if (this.currentOptions.shadingMode === "wireframe") {
         mat = this.materials.wireframeMat;
       } else {
@@ -365,198 +384,240 @@ export class Pdi3dSceneManager {
 
       this.modelRoot.add(pipeMesh);
 
-      // Raccords en ligne (Inline Fittings : brides, vannes, clapets)
+      // Raccords en ligne (Inline Fittings : brides, vannes, clapets, filtres, lunettes, compensateurs, instrumentation...)
       if (seg.fittings && Array.isArray(seg.fittings)) {
         for (const fit of seg.fittings) {
           let alpha = 0.5;
-          if (typeof fit.localPosition === "number" && fit.localPosition >= 0 && fit.localPosition <= 1) {
+          const hasRatio = typeof fit.localPosition === "number" && fit.localPosition >= 0 && fit.localPosition <= 1;
+          const hasCum = typeof fit.cumulativePosition === "number" && fit.cumulativePosition > 0 && segLen > 0.01;
+          if (hasRatio && hasCum) {
+            const cumAlpha = fit.cumulativePosition / segLen;
+            alpha = Math.abs(fit.localPosition - cumAlpha) <= 0.15
+              ? fit.localPosition
+              : Math.max(0.06, Math.min(0.94, cumAlpha));
+          } else if (hasRatio) {
             alpha = fit.localPosition;
-          } else if (typeof fit.cumulativePosition === "number" && segLen > 0.01) {
-            alpha = Math.max(0.05, Math.min(0.95, fit.cumulativePosition / segLen));
+          } else if (hasCum) {
+            alpha = Math.max(0.06, Math.min(0.94, fit.cumulativePosition / segLen));
           }
           const fitPos = new THREE.Vector3().lerpVectors(p1, p2, alpha);
           const fitDn = fit.dn || seg.dn;
+          const isFitSel = this.currentOptions.selectedEntityId === fit.id;
+          const fitMat = isFitSel ? this.materials.highlightSelected : mat;
+          const branchUp = Math.abs(normDir.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
 
           if (fit.type === "clapet" || fit.type === "clapet_bille" || fit.type.includes("clapet")) {
-            const clapet = this.factory.createCheckValveMesh(fitPos, normDir, fitDn, mat, {
+            this.modelRoot.add(this.factory.createCheckValveMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Clapet anti-retour DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(clapet);
-          } else if (fit.type === "soupape" || fit.type.includes("soupape")) {
-            const psv = this.factory.createSafetyValveMesh(fitPos, normDir, fitDn, mat, {
+            }));
+          } else if (fit.type === "soupape") {
+            this.modelRoot.add(this.factory.createSafetyValveMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
-              label: fit.label || `Soupape de sécurité DN${fitDn}`,
+              label: fit.label || `Soupape de sécurité PSV DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(psv);
-          } else if (fit.type === "vanne_boisseau") {
-            const bv = this.factory.createBallValveMesh(fitPos, normDir, fitDn, mat, {
+            }));
+          } else if (fit.type === "vanne_soupape") {
+            this.modelRoot.add(this.factory.createValveMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
-              label: fit.label || `Vanne boisseau DN${fitDn}`,
+              label: fit.label || `Vanne soupape (Globe) DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(bv);
+            }, "globe"));
+          } else if (fit.type === "vanne_opercule") {
+            this.modelRoot.add(this.factory.createValveMesh(fitPos, normDir, fitDn, fitMat, {
+              id: fit.id,
+              label: fit.label || `Vanne à opercule (Gate) DN${fitDn}`,
+              dn: fitDn,
+              spoolId,
+            }, "gate"));
+          } else if (fit.type === "vanne_boisseau" || fit.type === "vanne_passage_total") {
+            this.modelRoot.add(this.factory.createBallValveMesh(fitPos, normDir, fitDn, fitMat, {
+              id: fit.id,
+              label: fit.label || `Vanne boisseau / passage intégral DN${fitDn}`,
+              dn: fitDn,
+              spoolId,
+            }));
           } else if (fit.type === "vanne_papillon") {
-            const bfv = this.factory.createButterflyValveMesh(fitPos, normDir, fitDn, mat, {
+            this.modelRoot.add(this.factory.createButterflyValveMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Vanne papillon DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(bfv);
+            }));
           } else if (fit.type === "robinet_pointeau") {
-            const nv = this.factory.createNeedleValveMesh(fitPos, normDir, fitDn, mat, {
+            this.modelRoot.add(this.factory.createNeedleValveMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Robinet pointeau DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(nv);
-          } else if (fit.type.includes("vanne") || fit.type.includes("robinet")) {
-            const valve = this.factory.createValveMesh(fitPos, normDir, fitDn, mat, {
+            }));
+          } else if (fit.type.includes("vanne") || fit.type.includes("robinet") || fit.type.startsWith("poste_")) {
+            this.modelRoot.add(this.factory.createValveMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
-              label: fit.label || `Vanne DN${fitDn}`,
+              label: fit.label || `Vanne / Poste DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(valve);
+            }, "standard"));
+          } else if (fit.type === "gare_racleur_depart" || fit.type === "gare_racleur_arrivee") {
+            this.modelRoot.add(this.factory.createPigTrapMesh(fitPos, normDir, fit.type === "gare_racleur_depart", fitDn, fitMat, {
+              id: fit.id,
+              label: fit.label || `Gare racleur DN${fitDn}`,
+              dn: fitDn,
+              spoolId,
+            }));
+          } else if (fit.type === "lunette_isolement") {
+            this.modelRoot.add(this.factory.createSpectacleBlindMesh(fitPos, normDir, fitDn, fitMat, {
+              id: fit.id,
+              label: fit.label || `Lunette d'isolement DN${fitDn}`,
+              dn: fitDn,
+              spoolId,
+            }));
+          } else if (fit.type === "compensateur_dilatation") {
+            this.modelRoot.add(this.factory.createExpansionJointMesh(fitPos, normDir, fitDn, fitMat, {
+              id: fit.id,
+              label: fit.label || `Compensateur EJMA DN${fitDn}`,
+              dn: fitDn,
+              spoolId,
+            }));
           } else if (fit.type === "bride_pleine") {
-            const blind = this.factory.createBlindFlangeMesh(fitPos, normDir, fitDn, mat, {
+            this.modelRoot.add(this.factory.createBlindFlangeMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Bride pleine DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(blind);
+            }));
           } else if (fit.type === "jmi") {
-            const jmi = this.factory.createInsulatingJointMesh(fitPos, normDir, fitDn, mat, {
+            this.modelRoot.add(this.factory.createInsulatingJointMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Joint Isolant JMI DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(jmi);
+            }));
           } else if (fit.type.includes("bride") || fit.type === "joint") {
-            const flange = this.factory.createFlangeMesh(fitPos, normDir, fitDn, mat, {
+            this.modelRoot.add(this.factory.createFlangeMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Bride DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(flange);
-          } else if (fit.type.includes("filtre") || fit.type.includes("strainer")) {
-            const filter = this.factory.createFilterMesh(fitPos, normDir, fitDn, mat, {
+            }));
+          } else if (fit.type === "filtre_y" || fit.type.includes("filtre") || fit.type.includes("strainer")) {
+            this.modelRoot.add(this.factory.createFilterMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
-              label: fit.label || `Filtre DN${fitDn}`,
+              label: fit.label || `Filtre en Y DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(filter);
+            }));
+          } else if (fit.type === "debitmetre") {
+            this.modelRoot.add(this.factory.createFlowmeterMesh(fitPos, normDir, fitDn, fitMat, {
+              id: fit.id,
+              label: fit.label || `Débitmètre FE DN${fitDn}`,
+              dn: fitDn,
+              spoolId,
+            }));
           } else if (fit.type === "diaphragme" || fit.type.includes("debit")) {
-            const orifice = this.factory.createFlowmeterOrificeMesh(fitPos, normDir, fitDn, mat, {
+            this.modelRoot.add(this.factory.createFlowmeterOrificeMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Diaphragme Débitmètre DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(orifice);
-          } else if ((fit.type as string) === "manometre" || (fit.type as string) === "prise_pression") {
-            const pi = this.factory.createPressureGaugeMesh(fitPos, new THREE.Vector3(0, 1, 0), fitDn, {
+            }));
+          } else if (fit.type === "manometre" || fit.type === "prise_pression") {
+            this.modelRoot.add(this.factory.createPressureGaugeMesh(fitPos, branchUp, fitDn, {
               id: fit.id,
               label: fit.label || `Manomètre PI DN${fitDn}`,
               spoolId,
-            });
-            this.modelRoot.add(pi);
-          } else if ((fit.type as string) === "thermometre") {
-            const ti = this.factory.createThermometerMesh(fitPos, new THREE.Vector3(0, 1, 0), fitDn, {
+            }));
+          } else if (fit.type === "thermometre") {
+            this.modelRoot.add(this.factory.createThermometerMesh(fitPos, branchUp, fitDn, {
               id: fit.id,
               label: fit.label || `Thermomètre TI DN${fitDn}`,
               spoolId,
-            });
-            this.modelRoot.add(ti);
-          } else if ((fit.type as string) === "purge" || (fit.type as string) === "event") {
-            const vent = this.factory.createVentDrainMesh(fitPos, new THREE.Vector3(0, 1, 0), fitDn, mat, {
+            }));
+          } else if (fit.type === "purge" || fit.type === "event") {
+            const ventDir = fit.type === "purge" ? branchUp.clone().negate() : branchUp;
+            this.modelRoot.add(this.factory.createVentDrainMesh(fitPos, ventDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || (fit.type === "purge" ? `Purge DN${fitDn}` : `Évent DN${fitDn}`),
               spoolId,
-            });
-            this.modelRoot.add(vent);
+            }));
           } else if ((fit.type as string) === "massif_beton_gc") {
-            const pad = this.factory.createCivilPadMesh(new THREE.Vector3(fitPos.x, 0, fitPos.z), 1.0, 1.0, 0.3, {
+            this.modelRoot.add(this.factory.createCivilPadMesh(new THREE.Vector3(fitPos.x, 0, fitPos.z), 1.0, 1.0, 0.3, {
               id: fit.id,
               label: fit.label || "Massif Béton GC",
-            });
-            this.modelRoot.add(pad);
+            }));
           } else if ((fit.type as string) === "traversee_murale_gc") {
             const wallGroup = new THREE.Group();
-            const wallGeom = new THREE.BoxGeometry(0.3, 1.2, 1.2);
-            const wallMesh = new THREE.Mesh(wallGeom, (this.materials as any).concretePad || this.materials.carbonSteel);
-            wallGroup.add(wallMesh);
-
-            const sleeveGeom = new THREE.CylinderGeometry(0.18, 0.18, 0.4, 24);
-            const sleeveMesh = new THREE.Mesh(sleeveGeom, this.materials.supportSteel);
+            const wallMesh = new THREE.Mesh(new THREE.BoxGeometry(0.3, 1.2, 1.2), this.materials.concretePad);
+            const sleeveMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.4, 24), this.materials.supportSteel);
             sleeveMesh.rotation.z = Math.PI / 2;
-            wallGroup.add(sleeveMesh);
-
+            wallGroup.add(wallMesh, sleeveMesh);
             wallGroup.position.copy(fitPos);
-            wallGroup.userData = {
-              isPdiEntity: true,
-              entityType: "genie_civil",
-              label: fit.label || "Traversée Murale GC",
-              id: fit.id,
-            };
+            wallGroup.userData = { isPdiEntity: true, entityType: "genie_civil", label: fit.label || "Traversée Murale GC", id: fit.id };
             this.modelRoot.add(wallGroup);
           } else if (fit.type === "fond_bombe") {
-            const cap = this.factory.createPipeCapMesh(fitPos, normDir, fitDn, mat, {
+            this.modelRoot.add(this.factory.createPipeCapMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Fond bombé DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(cap);
+            }));
           } else if (fit.type.includes("reduction") || fit.type.includes("reduc")) {
-            const red = this.factory.createReducerMesh(fitPos, normDir, fitDn, Math.max(15, Math.round(fitDn * 0.7)), false, mat, {
+            const isEcc = fit.type === "reduction_excentrique";
+            const smallDn = seg.reducedDn && seg.reducedDn < fitDn ? seg.reducedDn : Math.max(15, Math.round(fitDn * 0.7));
+            this.modelRoot.add(this.factory.createReducerMesh(fitPos, normDir, fitDn, smallDn, isEcc, fitMat, {
               id: fit.id,
-              label: fit.label || `Réduction DN${fitDn}`,
+              label: fit.label || `${isEcc ? "Réduction excentrique" : "Réduction concentrique"} DN${fitDn}→DN${smallDn}`,
               spoolId,
-            });
-            this.modelRoot.add(red);
+            }));
+          } else if (fit.type === "te_barre") {
+            this.modelRoot.add(this.factory.createBarredTeeMesh(fitPos, normDir, branchUp, fitDn, fitMat, {
+              id: fit.id,
+              label: fit.label || `Té barré raclable DN${fitDn}`,
+              spoolId,
+            }));
+          } else if (fit.type === "croix") {
+            this.modelRoot.add(this.factory.createCrossMesh(fitPos, normDir, branchUp, fitDn, fitMat, {
+              id: fit.id,
+              label: fit.label || `Croix 4 voies DN${fitDn}`,
+              spoolId,
+            }));
+          } else if (fit.type === "weldolet" || fit.type === "sockolet" || fit.type === "threadolet") {
+            this.modelRoot.add(this.factory.createOletMesh(fitPos, normDir, branchUp, fitDn, fit.type, fitMat, {
+              id: fit.id,
+              label: fit.label || `${fit.type} MSS SP-97 DN${fitDn}`,
+              spoolId,
+            }));
           } else if (fit.type.includes("te")) {
             const teeGroup = new THREE.Group();
-            const mainGeom = new THREE.CylinderGeometry(0.08, 0.08, 0.35, 24);
-            const mainMesh = new THREE.Mesh(mainGeom, mat);
-            mainMesh.rotation.z = Math.PI / 2;
-            const branchGeom = new THREE.CylinderGeometry(0.07, 0.07, 0.22, 24);
-            const branchMesh = new THREE.Mesh(branchGeom, mat);
-            branchMesh.position.y = 0.11;
-            teeGroup.add(mainMesh);
-            teeGroup.add(branchMesh);
+            const r = Math.max(0.028, (getPipeStandardDimensions(fitDn).odM / 2) * 1.05);
+            const mainMesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, Math.max(0.24, r * 4.8), 24), fitMat);
+            mainMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), normDir);
+            const branchMesh = new THREE.Mesh(new THREE.CylinderGeometry(r * (fit.type === "te_reduit" ? 0.78 : 0.96), r * (fit.type === "te_reduit" ? 0.78 : 0.96), Math.max(0.16, r * 3.0), 24), fitMat);
+            branchMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), branchUp);
+            branchMesh.position.copy(branchUp.clone().multiplyScalar(Math.max(0.08, r * 1.5)));
+            teeGroup.add(mainMesh, branchMesh);
             teeGroup.position.copy(fitPos);
-            teeGroup.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), normDir);
             teeGroup.userData = { isPdiEntity: true, entityType: "fitting", label: fit.label || `Té DN${fitDn}`, id: fit.id, dn: fitDn, spoolId };
             this.modelRoot.add(teeGroup);
           } else if (fit.type.includes("coude")) {
-            const elbow = this.factory.createElbowMesh(fitPos, normDir, new THREE.Vector3(0, 1, 0), fitDn, mat, {
+            const rMult = fit.type === "coude_5d" ? 5.0 : fit.type === "coude_3d" ? 3.0 : fit.type === "coude_90_sr" ? 1.0 : 1.5;
+            this.modelRoot.add(this.factory.createElbowMesh(fitPos, normDir, branchUp, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Coude DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(elbow);
+            }, { radiusMultiplier: rMult, isReturn180: fit.type === "coude_180" }));
           } else {
-            // Fallback universel pour tout composant ou raccord en ligne
-            const genFlange = this.factory.createFlangeMesh(fitPos, normDir, fitDn, mat, {
+            this.modelRoot.add(this.factory.createFlangeMesh(fitPos, normDir, fitDn, fitMat, {
               id: fit.id,
               label: fit.label || `Composant DN${fitDn}`,
               dn: fitDn,
               spoolId,
-            });
-            this.modelRoot.add(genFlange);
+            }));
           }
         }
       }
@@ -583,11 +644,20 @@ export class Pdi3dSceneManager {
     for (const node of nodes) {
       const pos = toThree(node.x, node.y, node.z);
       const dn = node.dn || 100;
-      let mat = this.materials.carbonSteel;
+      const conns = nodeConnMap.get(node.id) || [];
+      let mat: THREE.Material = this.materials.carbonSteel;
       if (this.currentOptions.selectedEntityId === node.id) {
         mat = this.materials.highlightSelected;
+      } else if (this.currentOptions.shadingMode === "wireframe") {
+        mat = this.materials.wireframeMat;
+      } else if (this.currentOptions.shadingMode === "iso_sync" && conns[0]) {
+        mat = this.materials.getColorMaterial(resolveSegHex(conns[0].seg));
+      } else if (this.currentOptions.shadingMode === "color_by_spool" && conns[0]) {
+        const sp = spools.find((s) => s.segmentIds.includes(conns[0].seg.id));
+        mat = this.materials.getSpoolMaterial(sp?.id, sp?.color, "color_by_spool");
+      } else if (this.currentOptions.shadingMode === "color_by_service" && conns[0]) {
+        mat = this.materials.getColorMaterial(resolveSegHex(conns[0].seg));
       }
-      const conns = nodeConnMap.get(node.id) || [];
       const eqType = (node.equipmentType || "").toLowerCase();
       const nodeType = (node.type || "").toLowerCase();
       const nodeName = (node.name || "").toLowerCase();
@@ -693,22 +763,47 @@ export class Pdi3dSceneManager {
           }
         }
 
-        const mainGeom = new THREE.CylinderGeometry(pipeR * 1.04, pipeR * 1.04, mainLen, 24);
-        const mainMesh = new THREE.Mesh(mainGeom, mat);
-        mainMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), runDir);
+        if (eqType === "te_barre") {
+          this.modelRoot.add(this.factory.createBarredTeeMesh(pos, runDir, branchDir, dn, mat, {
+            id: node.id,
+            entityType: "node",
+            label: node.equipmentLabel || node.name || `Té barré DN${dn}`,
+            dn,
+          }));
+        } else if (eqType === "croix") {
+          this.modelRoot.add(this.factory.createCrossMesh(pos, runDir, branchDir, dn, mat, {
+            id: node.id,
+            entityType: "node",
+            label: node.equipmentLabel || node.name || `Croix DN${dn}`,
+            dn,
+          }));
+        } else {
+          const mainGeom = new THREE.CylinderGeometry(pipeR * 1.04, pipeR * 1.04, mainLen, 24);
+          const mainMesh = new THREE.Mesh(mainGeom, mat);
+          mainMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), runDir);
 
-        const branchGeom = new THREE.CylinderGeometry(pipeR * 1.02, pipeR * 1.02, branchLen, 24);
-        const branchMesh = new THREE.Mesh(branchGeom, mat);
-        branchMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), branchDir);
-        branchMesh.position.copy(branchDir.clone().multiplyScalar(branchLen / 2));
+          const bScale = eqType === "te_reduit" ? 0.8 : 1.02;
+          const branchGeom = new THREE.CylinderGeometry(pipeR * bScale, pipeR * bScale, branchLen, 24);
+          const branchMesh = new THREE.Mesh(branchGeom, mat);
+          branchMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), branchDir);
+          branchMesh.position.copy(branchDir.clone().multiplyScalar(branchLen / 2));
 
-        teeGroup.add(mainMesh);
-        teeGroup.add(branchMesh);
-        teeGroup.position.copy(pos);
-        teeGroup.userData = { isPdiEntity: true, entityType: "node", label: node.equipmentLabel || node.name || `Té DN${dn}`, id: node.id, dn };
-        this.modelRoot.add(teeGroup);
+          teeGroup.add(mainMesh);
+          teeGroup.add(branchMesh);
+          teeGroup.position.copy(pos);
+          teeGroup.userData = { isPdiEntity: true, entityType: "node", label: node.equipmentLabel || node.name || `Té DN${dn}`, id: node.id, dn };
+          this.modelRoot.add(teeGroup);
+        }
+      } else if (eqType === "weldolet" || eqType === "sockolet" || eqType === "threadolet") {
+        const runDir = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
+        const branchDir = conns[1] ? conns[1].dir : new THREE.Vector3(0, 1, 0);
+        this.modelRoot.add(this.factory.createOletMesh(pos, runDir, branchDir, dn, eqType, mat, {
+          id: node.id,
+          entityType: "node",
+          label: node.equipmentLabel || node.name || `${eqType} DN${dn}`,
+          dn,
+        }));
       } else if (isPump) {
-        // Pompe centrifuge 3D ultra-détaillée
         const pump = this.factory.createPumpMesh(pos, rot, dn, mat, {
           id: node.id,
           label: node.equipmentLabel || node.name || `Pompe DN${dn}`,
@@ -716,7 +811,6 @@ export class Pdi3dSceneManager {
         });
         this.modelRoot.add(pump);
       } else if (isVessel) {
-        // Ballon / Réservoir 3D haute fidélité
         const isVertical = !eqType.includes("horiz") && !nodeName.includes("horiz");
         const vessel = this.factory.createVesselMesh(pos, rot, isVertical, dn, mat, {
           id: node.id,
@@ -725,7 +819,6 @@ export class Pdi3dSceneManager {
         });
         this.modelRoot.add(vessel);
       } else if (isExchanger) {
-        // Échangeur de chaleur TEMA 3D
         const hex = this.factory.createHeatExchangerMesh(pos, rot, dn, mat, {
           id: node.id,
           label: node.equipmentLabel || node.name || `Échangeur DN${dn}`,
@@ -733,7 +826,6 @@ export class Pdi3dSceneManager {
         });
         this.modelRoot.add(hex);
       } else if (isFilter) {
-        // Filtre Y / panier 3D
         const flowDir = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const filter = this.factory.createFilterMesh(pos, flowDir, dn, mat, {
           id: node.id,
@@ -742,7 +834,6 @@ export class Pdi3dSceneManager {
         });
         this.modelRoot.add(filter);
       } else if (isPigTrap) {
-        // Gare de raclage 3D
         const flowDir = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const isLauncher = nodeType === "gare_depart" || eqType.includes("depart") || nodeName.includes("depart");
         const pigTrap = this.factory.createPigTrapMesh(pos, flowDir, isLauncher, dn, mat, {
@@ -751,64 +842,105 @@ export class Pdi3dSceneManager {
           dn,
         });
         this.modelRoot.add(pigTrap);
+      } else if (eqType === "lunette_isolement") {
+        const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
+        this.modelRoot.add(this.factory.createSpectacleBlindMesh(pos, norm, dn, mat, {
+          id: node.id,
+          entityType: "node",
+          label: node.equipmentLabel || node.name || `Lunette d'isolement DN${dn}`,
+          dn,
+        }));
+      } else if (eqType === "compensateur_dilatation") {
+        const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
+        this.modelRoot.add(this.factory.createExpansionJointMesh(pos, norm, dn, mat, {
+          id: node.id,
+          entityType: "node",
+          label: node.equipmentLabel || node.name || `Compensateur EJMA DN${dn}`,
+          dn,
+        }));
+      } else if (eqType === "debitmetre") {
+        const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
+        this.modelRoot.add(this.factory.createFlowmeterMesh(pos, norm, dn, mat, {
+          id: node.id,
+          entityType: "node",
+          label: node.equipmentLabel || node.name || `Débitmètre FE DN${dn}`,
+          dn,
+        }));
       } else if (eqType.includes("clapet")) {
-        // Clapet anti-retour 3D
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const clapet = this.factory.createCheckValveMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Clapet DN${dn}`,
           dn,
         });
         this.modelRoot.add(clapet);
-      } else if (eqType.includes("soupape")) {
-        // Soupape de sécurité 3D
+      } else if (eqType === "soupape") {
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(0, 1, 0);
         const psv = this.factory.createSafetyValveMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Soupape DN${dn}`,
           dn,
         });
         this.modelRoot.add(psv);
-      } else if (eqType.includes("boisseau")) {
-        // Vanne boisseau sphérique 3D
+      } else if (eqType === "vanne_soupape") {
+        const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
+        this.modelRoot.add(this.factory.createValveMesh(pos, norm, dn, mat, {
+          id: node.id,
+          entityType: "node",
+          label: node.equipmentLabel || node.name || `Vanne soupape DN${dn}`,
+          dn,
+        }, "globe"));
+      } else if (eqType === "vanne_opercule") {
+        const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
+        this.modelRoot.add(this.factory.createValveMesh(pos, norm, dn, mat, {
+          id: node.id,
+          entityType: "node",
+          label: node.equipmentLabel || node.name || `Vanne à opercule DN${dn}`,
+          dn,
+        }, "gate"));
+      } else if (eqType.includes("boisseau") || eqType === "vanne_passage_total") {
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const bv = this.factory.createBallValveMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Vanne boisseau DN${dn}`,
           dn,
         });
         this.modelRoot.add(bv);
       } else if (eqType.includes("papillon")) {
-        // Vanne papillon 3D
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const bfv = this.factory.createButterflyValveMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Vanne papillon DN${dn}`,
           dn,
         });
         this.modelRoot.add(bfv);
       } else if (eqType.includes("pointeau")) {
-        // Robinet pointeau 3D
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const nv = this.factory.createNeedleValveMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Robinet pointeau DN${dn}`,
           dn,
         });
         this.modelRoot.add(nv);
       } else if (eqType.includes("vanne") || eqType.includes("robinet")) {
-        // Vanne / Robinetterie 3D standard
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const valve = this.factory.createValveMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Vanne DN${dn}`,
           dn,
-        });
+        }, "standard");
         this.modelRoot.add(valve);
       } else if (eqType === "bride_pleine") {
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const blind = this.factory.createBlindFlangeMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Bride pleine DN${dn}`,
           dn,
         });
@@ -817,15 +949,16 @@ export class Pdi3dSceneManager {
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const jmi = this.factory.createInsulatingJointMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Joint Isolant JMI DN${dn}`,
           dn,
         });
         this.modelRoot.add(jmi);
       } else if (eqType.includes("bride") || eqType === "joint") {
-        // Bride / Joint isolant 3D
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
         const flange = this.factory.createFlangeMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Bride DN${dn}`,
           dn,
         });
@@ -833,33 +966,39 @@ export class Pdi3dSceneManager {
       } else if (eqType.includes("manometre") || eqType.includes("pression")) {
         const pi = this.factory.createPressureGaugeMesh(pos, new THREE.Vector3(0, 1, 0), dn, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Manomètre PI DN${dn}`,
         });
         this.modelRoot.add(pi);
       } else if (eqType.includes("thermometre")) {
         const ti = this.factory.createThermometerMesh(pos, new THREE.Vector3(0, 1, 0), dn, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Thermomètre TI DN${dn}`,
         });
         this.modelRoot.add(ti);
       } else if (eqType.includes("purge") || eqType.includes("event")) {
         const vent = this.factory.createVentDrainMesh(pos, new THREE.Vector3(0, 1, 0), dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.equipmentLabel || node.name || `Purge/Évent DN${dn}`,
         });
         this.modelRoot.add(vent);
       } else if (eqType.includes("reduction")) {
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
-        const red = this.factory.createReducerMesh(pos, norm, dn, Math.max(15, Math.round(dn * 0.7)), false, mat, {
+        const isEcc = eqType === "reduction_excentrique";
+        const smallDn = node.reducedDn && node.reducedDn < dn ? node.reducedDn : Math.max(15, Math.round(dn * 0.7));
+        const red = this.factory.createReducerMesh(pos, norm, dn, smallDn, isEcc, mat, {
           id: node.id,
-          label: node.equipmentLabel || node.name || `Réducteur DN${dn}`,
+          entityType: "node",
+          label: node.equipmentLabel || node.name || `Réducteur DN${dn}→DN${smallDn}`,
         });
         this.modelRoot.add(red);
       } else if (nodeType === "entree_poste" || nodeType === "sortie_poste") {
-        // Entrée / Sortie de poste 3D avec bride et massif GC
         const norm = conns[0] ? conns[0].dir : new THREE.Vector3(0, 1, 0);
         const flange = this.factory.createFlangeMesh(pos, norm, dn, mat, {
           id: node.id,
+          entityType: "node",
           label: node.name || (nodeType === "entree_poste" ? `Entrée poste DN${dn}` : `Sortie poste DN${dn}`),
           dn,
         });
@@ -878,45 +1017,37 @@ export class Pdi3dSceneManager {
         this.modelRoot.add(pad);
       } else if (eqType === "traversee_murale_gc" || eqType.includes("traversee") || eqType.includes("murale")) {
         const wallGroup = new THREE.Group();
-        const wallGeom = new THREE.BoxGeometry(0.3, 1.2, 1.2);
-        const wallMesh = new THREE.Mesh(wallGeom, (this.materials as any).concretePad || this.materials.carbonSteel);
-        wallGroup.add(wallMesh);
-
-        const sleeveGeom = new THREE.CylinderGeometry(0.18, 0.18, 0.4, 24);
-        const sleeveMesh = new THREE.Mesh(sleeveGeom, this.materials.supportSteel);
+        const wallMesh = new THREE.Mesh(new THREE.BoxGeometry(0.3, 1.2, 1.2), this.materials.concretePad);
+        const sleeveMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.4, 24), this.materials.supportSteel);
         sleeveMesh.rotation.z = Math.PI / 2;
-        wallGroup.add(sleeveMesh);
-
+        wallGroup.add(wallMesh, sleeveMesh);
         wallGroup.position.copy(pos);
         if (rot) wallGroup.rotation.y = (rot * Math.PI) / 180;
-        wallGroup.userData = {
-          isPdiEntity: true,
-          entityType: "genie_civil",
-          label: node.name || "Traversée Murale GC",
-          id: node.id,
-        };
+        wallGroup.userData = { isPdiEntity: true, entityType: "genie_civil", label: node.name || "Traversée Murale GC", id: node.id };
         this.modelRoot.add(wallGroup);
       } else if (eqType.includes("coude") || eqType.includes("elbow") || conns.length === 2) {
-        // Détecter un coude à 90°, 45° ou changement de direction d'angle au nœud
+        const rMult = eqType === "coude_5d" ? 5.0 : eqType === "coude_3d" ? 3.0 : eqType === "coude_90_sr" ? 1.0 : 1.5;
         if (conns.length >= 2) {
           const inDir = conns[0].dir.clone().negate();
           const outDir = conns[1].dir.clone();
           const dot = inDir.dot(outDir);
           if (dot < 0.98 || eqType.includes("coude") || eqType.includes("elbow")) {
             const elbow = this.factory.createElbowMesh(pos, inDir, outDir, dn, mat, {
-              id: `elbow_${node.id}`,
+              id: node.id,
+              entityType: "node",
               label: node.equipmentLabel || node.name || `Coude DN${dn}`,
               nodeId: node.id,
-            });
+            }, { radiusMultiplier: rMult, isReturn180: eqType === "coude_180" });
             this.modelRoot.add(elbow);
           }
         } else if (eqType.includes("coude") || eqType.includes("elbow")) {
           const norm = conns[0] ? conns[0].dir : new THREE.Vector3(1, 0, 0);
           const elbow = this.factory.createElbowMesh(pos, norm.clone().negate(), norm, dn, mat, {
-            id: `elbow_${node.id}`,
+            id: node.id,
+            entityType: "node",
             label: node.equipmentLabel || node.name || `Coude DN${dn}`,
             nodeId: node.id,
-          });
+          }, { radiusMultiplier: rMult, isReturn180: eqType === "coude_180" });
           this.modelRoot.add(elbow);
         }
       } else if (node.equipmentType) {
@@ -975,13 +1106,14 @@ export class Pdi3dSceneManager {
       }
     }
 
-    // 4. Construction des supports 3D MSS SP-58
+    // 4. Construction des supports 3D MSS SP-58 (tous les 7 types + surbrillance si sélectionné)
     if (this.currentOptions.showSupports && supports) {
       for (const sup of supports) {
         const seg = segMap.get(sup.segmentId);
         const dn = seg?.dn || 100;
         const supPos = toThree(sup.worldPos.x, sup.worldPos.y, sup.worldPos.z);
-        const supMesh = this.factory.createSupportMesh(sup, supPos, dn);
+        const overrideMat = this.currentOptions.selectedEntityId === sup.id ? this.materials.highlightSelected : undefined;
+        const supMesh = this.factory.createSupportMesh(sup, supPos, dn, overrideMat);
         this.modelRoot.add(supMesh);
       }
     }
@@ -1309,13 +1441,32 @@ export class Pdi3dSceneManager {
 
       this.raycaster.setFromCamera(this.mousePos, this.activeCamera);
       const intersects = this.raycaster.intersectObjects(this.modelRoot.children, true);
-      const hit = intersects.find((i) => i.object.userData?.isPdiEntity);
+      const hit = this.findHitEntity(intersects);
       if (hit) {
-        this.focusOnPoint(hit.point, Math.max(0.8, this.spherical.radius * 0.5));
+        this.focusOnPoint(hit.intersection.point, Math.max(0.8, this.spherical.radius * 0.5));
       }
     });
 
     window.addEventListener("resize", () => this.handleResize());
+  }
+
+  /**
+   * Remonte la hiérarchie THREE.Object3D afin de trouver le groupe/mesh portant userData.isPdiEntity.
+   * Indispensable pour les composants multi-mailles (vannes, brides, supports, tés, pompes, cuves, etc.).
+   */
+  private findHitEntity(
+    intersects: THREE.Intersection[]
+  ): { intersection: THREE.Intersection; userData: Record<string, any> } | null {
+    for (const intersection of intersects) {
+      let cur: THREE.Object3D | null = intersection.object;
+      while (cur && cur !== this.scene) {
+        if (cur.userData?.isPdiEntity) {
+          return { intersection, userData: cur.userData };
+        }
+        cur = cur.parent;
+      }
+    }
+    return null;
   }
 
   private checkHover(e: MouseEvent): void {
@@ -1327,9 +1478,10 @@ export class Pdi3dSceneManager {
     this.raycaster.setFromCamera(this.mousePos, this.activeCamera);
     const intersects = this.raycaster.intersectObjects(this.modelRoot.children, true);
 
-    const hit = intersects.find((i) => i.object.userData?.isPdiEntity);
-    if (hit) {
-      const u = hit.object.userData;
+    const found = this.findHitEntity(intersects);
+    if (found) {
+      const hit = found.intersection;
+      const u = found.userData;
       this.onEntityHover({
         type: u.entityType,
         id: u.id || "elem",
@@ -1371,9 +1523,10 @@ export class Pdi3dSceneManager {
     this.raycaster.setFromCamera(this.mousePos, this.activeCamera);
     const intersects = this.raycaster.intersectObjects(this.modelRoot.children, true);
 
-    const hit = intersects.find((i) => i.object.userData?.isPdiEntity);
-    if (hit) {
-      const u = hit.object.userData;
+    const found = this.findHitEntity(intersects);
+    if (found) {
+      const hit = found.intersection;
+      const u = found.userData;
       this.onEntitySelected({
         type: u.entityType,
         id: u.id || "elem",

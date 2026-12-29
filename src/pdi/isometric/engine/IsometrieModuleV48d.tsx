@@ -10708,6 +10708,8 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
       data={{
         nodes,
         segments,
+        lines,
+        resolvedPipeColors: Object.fromEntries(segments.map((sg) => [sg.id, segmentStrokeColor(sg)])),
         welds: weldSpoolData.welds,
         spools: weldSpoolData.spools,
         supports,
@@ -10723,6 +10725,53 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
           z: envelopeZ,
           preset: envelopePreset,
         },
+      }}
+      selectedEntityId={
+        selectedFitting?.fittingId ||
+        selectedSupportId ||
+        selectedNodeId ||
+        selectedSegmentId ||
+        null
+      }
+      onEntitySelected={(entity) => {
+        if (!entity) return;
+        if (entity.type === "segment") {
+          selectSegmentV44(entity.id, false);
+          setSelectedSupportId(null);
+          setRightPanelOpen(true);
+          setRightPanelTab("properties");
+        } else if (entity.type === "node") {
+          selectNodeV44(entity.id, false);
+          setSelectedSupportId(null);
+          setRightPanelOpen(true);
+          setRightPanelTab("properties");
+        } else if (entity.type === "fitting") {
+          const ownerSeg = segments.find((sg) => sg.fittings?.some((ff) => ff.id === entity.id));
+          if (ownerSeg) {
+            selectFittingV44(ownerSeg.id, entity.id, false);
+            setSelectedSupportId(null);
+            setRightPanelOpen(true);
+            setRightPanelTab("properties");
+          } else {
+            const matchedNode = nodes.find((nd) => nd.id === entity.id);
+            if (matchedNode) {
+              selectNodeV44(matchedNode.id, false);
+              setSelectedSupportId(null);
+              setRightPanelOpen(true);
+              setRightPanelTab("properties");
+            }
+          }
+        } else if (entity.type === "support") {
+          setSelectedSupportId(entity.id);
+          setSelectedNodeIds([]);
+          setSelectedNodeId(null);
+          setSelectedSegmentIds([]);
+          setSelectedSegmentId(null);
+          setSelectedFittingIds([]);
+          setSelectedFitting(null);
+          setRightPanelOpen(true);
+          setRightPanelTab("supports");
+        }
       }}
       onSwitchToIso={() => {
         setSolid3dViewerOpen(false);
@@ -11851,16 +11900,16 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                     <line x1={projEnvelope[3].x} y1={projEnvelope[3].y} x2={projEnvelope[7].x} y2={projEnvelope[7].y} />
                   </g>
 
-                  {/* Indicateurs textuels de hauteur et dimensions sur le Skid */}
-                  <g transform={`translate(${projEnvelope[6].x + 10} ${projEnvelope[6].y - 10})`}>
-                    <rect x="-4" y="-12" width="135" height="24" rx="4" fill="#09090b" stroke="#f59e0b" strokeWidth="1" />
-                    <text x="6" y="4" fill="#fde68a" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
+                  {/* Indicateurs textuels compacts de hauteur et dimensions sur le Skid */}
+                  <g pointerEvents="none" transform={`translate(${projEnvelope[6].x + 8} ${projEnvelope[6].y - 8})`}>
+                    <rect x="-3" y="-7" width="76" height="12" rx="2.5" fill="#09090b" fillOpacity="0.65" stroke="#f59e0b" strokeWidth="0.7" />
+                    <text x="3" y="1.5" fill="#fde68a" fontSize="5" fontWeight="bold" fontFamily="monospace">
                       H={envelopeHeight.toFixed(1)}m (Extrusion)
                     </text>
                   </g>
-                  <g transform={`translate(${projEnvelope[2].x + 10} ${projEnvelope[2].y + 10})`}>
-                    <rect x="-4" y="-12" width="135" height="24" rx="4" fill="#09090b" stroke="#38bdf8" strokeWidth="1" />
-                    <text x="6" y="4" fill="#bae6fd" fontSize="8.5" fontWeight="bold" fontFamily="monospace">
+                  <g pointerEvents="none" transform={`translate(${projEnvelope[2].x + 8} ${projEnvelope[2].y + 8})`}>
+                    <rect x="-3" y="-7" width="66" height="12" rx="2.5" fill="#09090b" fillOpacity="0.65" stroke="#38bdf8" strokeWidth="0.7" />
+                    <text x="3" y="1.5" fill="#bae6fd" fontSize="5" fontWeight="bold" fontFamily="monospace">
                       {envelopeLength.toFixed(1)}m × {envelopeWidth.toFixed(1)}m
                     </text>
                   </g>
@@ -11918,7 +11967,369 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                 );
               })()}
 
-              <g>
+              {/* Fond de plan CAD 2D rendu SOUS les tuyauteries afin que chaque tube/nœud/raccord reste toujours sélectionnable */}
+              <g data-cad2d-layer="true">
+                {cad2dEntities.filter((entity) => entity.visible !== false).map((entity) => {
+                  const selected = selectedCad2dIds.includes(entity.id);
+                  const stroke = selected ? "#fbbf24" : entity.color;
+                  const strokeDash = entity.lineType === "dashed" ? "6 3" : entity.lineType === "center" ? "10 3 2 3" : entity.lineType === "hidden" ? "3 3" : undefined;
+                  const isNonBlockingDemo = Boolean(
+                    entity.metadata?.nonBlocking ||
+                    entity.metadata?.source === "demo_civil_envelope" ||
+                    entity.metadata?.source === "demo_foundation_pad"
+                  );
+                  const common = {
+                    stroke,
+                    strokeWidth: selected ? 2.5 * workspaceVisualStyle.cad2dStrokeScale : ((entity.lineWeight || 1.5) * workspaceVisualStyle.cad2dStrokeScale),
+                    strokeDasharray: strokeDash,
+                    opacity: entity.opacity ?? 1,
+                    fill: "none",
+                    vectorEffect: "non-scaling-stroke" as const,
+                    pointerEvents: (isNonBlockingDemo ? "stroke" : undefined) as React.SVGAttributes<SVGElement>["pointerEvents"],
+                    style: { cursor: isoDrawMode === "select" ? "move" : "crosshair" },
+                    onPointerDown: (event: React.PointerEvent) => {
+                      if (isoDrawMode !== "select") return;
+                      startCad2dPointer(event, entity.id, "body");
+                    },
+                    onClick: (event: React.MouseEvent) => {
+                      if (isoDrawMode !== "select") return;
+                      event.stopPropagation();
+                      setSelectedCad2dIds(event.shiftKey || event.ctrlKey || event.metaKey
+                        ? (selected ? selectedCad2dIds.filter((id) => id !== entity.id) : [...selectedCad2dIds, entity.id])
+                        : [entity.id]);
+                      setStatusMessage(`Objet 2D sélectionné · ${entity.type} · ${entity.id}`);
+                    },
+                    onDoubleClick: (event: React.MouseEvent) => {
+                      event.stopPropagation();
+                      setSelectedCad2dIds([entity.id]);
+                      if (entity.type === "text") {
+                        setInlineEditTextId(entity.id);
+                      }
+                      setCadPropsOpen(true);
+                    },
+                    onContextMenu: (event: React.MouseEvent) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setSelectedCad2dIds([entity.id]);
+                      setContextMenu({ x: event.clientX, y: event.clientY, type: "cad2d", id: entity.id });
+                    },
+                  };
+                  if (entity.type === "line" && entity.points && entity.points.length >= 2) {
+                    const a = isoProjectV4(entity.points[0].x, entity.points[0].y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
+                    const b = isoProjectV4(entity.points[1].x, entity.points[1].y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
+                    return <line key={entity.id} x1={a.x} y1={a.y} x2={b.x} y2={b.y} {...common} />;
+                  }
+                  if ((entity.type === "polyline" || entity.type === "polygon" || entity.type === "triangle" || entity.type === "rectangle") && entity.points && entity.points.length > 0) {
+                    const d = entity.points.map((p, i) => {
+                      const pp = isoProjectV4(p.x, p.y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
+                      return `${i ? "L" : "M"} ${pp.x} ${pp.y}`;
+                    }).join(" ") + (entity.closed || entity.type !== "polyline" ? " Z" : "");
+                    const hatchFill = entity.hatchPattern === "ansi31"
+                      ? "url(#cadHatchAnsi31)"
+                      : entity.hatchPattern === "ansi32"
+                      ? "url(#cadHatchAnsi32)"
+                      : entity.hatchPattern === "dots"
+                      ? "url(#cadHatchDots)"
+                      : entity.hatchPattern === "solid"
+                      ? (entity.fill || (selected ? "#fbbf2433" : "#38bdf833"))
+                      : (entity.fill || (entity.type !== "polyline" && selected ? "#fbbf2415" : "none"));
+                    return <path key={entity.id} d={d} {...common} fill={hatchFill} fillOpacity={entity.fillOpacity ?? 1} />;
+                  }
+                  if (entity.type === "circle" && entity.center && entity.radius) {
+                    const c = isoProjectV4(entity.center.x, entity.center.y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
+                    const hatchFill = entity.hatchPattern === "ansi31"
+                      ? "url(#cadHatchAnsi31)"
+                      : entity.hatchPattern === "ansi32"
+                      ? "url(#cadHatchAnsi32)"
+                      : entity.hatchPattern === "dots"
+                      ? "url(#cadHatchDots)"
+                      : entity.hatchPattern === "solid"
+                      ? (entity.fill || (selected ? "#fbbf2433" : "#38bdf833"))
+                      : (entity.fill || "none");
+                    return <circle key={entity.id} cx={c.x} cy={c.y} r={entity.radius * 18 * viewport.zoom} {...common} fill={hatchFill} fillOpacity={entity.fillOpacity ?? 1} />;
+                  }
+                  if (entity.type === "arc" && entity.center && entity.radius) {
+                    const c = isoProjectV4(entity.center.x, entity.center.y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
+                    const r = entity.radius * 18 * viewport.zoom;
+                    const sa = ((entity.startAngle || 0) * Math.PI) / 180;
+                    const ea = ((entity.endAngle || 90) * Math.PI) / 180;
+                    const x1 = c.x + r * Math.cos(sa);
+                    const y1 = c.y + r * Math.sin(sa);
+                    const x2 = c.x + r * Math.cos(ea);
+                    const y2 = c.y + r * Math.sin(ea);
+                    const largeArc = Math.abs((entity.endAngle || 90) - (entity.startAngle || 0)) > 180 ? 1 : 0;
+                    const d = `M ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2}`;
+                    return <path key={entity.id} d={d} {...common} />;
+                  }
+                  if (entity.type === "text" && entity.points && entity.points[0]) {
+                    const p = isoProjectV4(entity.points[0].x, entity.points[0].y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
+                    const rawFontSize = entity.fontSize || 11;
+                    const fSize = Math.max(4.5, Math.min(16, rawFontSize * 0.52));
+                    const fFamily = entity.fontFamily || "Arial";
+                    const fWeight = entity.fontWeight || "900";
+                    const tAnchor = entity.textAlign === "center" ? "middle" : entity.textAlign === "right" ? "end" : "start";
+                    const isInlineEditing = inlineEditTextId === entity.id;
+                    const rectW = Math.max(24, (entity.text || "Texte").length * (fSize * 0.58) + 8);
+                    return (
+                      <g key={entity.id} onPointerDown={(event) => { if (isoDrawMode !== "select") return; startCad2dPointer(event, entity.id, "body"); }} onClick={common.onClick} onDoubleClick={common.onDoubleClick} onContextMenu={common.onContextMenu} style={common.style} transform={`translate(${p.x} ${p.y}) rotate(${entity.rotation || 0})`}>
+                        <rect x="-3" y={-fSize - 1} width={rectW} height={fSize + 5} rx="2" fill={selected ? "#fbbf24" : "#020617"} fillOpacity={selected ? .2 : .38} stroke={stroke} strokeOpacity=".45" strokeWidth="0.6" />
+                        {isInlineEditing ? (
+                          <foreignObject x="-3" y={-fSize - 2} width={Math.max(100, rectW + 24)} height={fSize + 10}>
+                            <input
+                              autoFocus
+                              type="text"
+                              value={entity.text || ""}
+                              onChange={(e) => updateCad2dEntity(entity.id, { text: e.target.value })}
+                              onBlur={() => setInlineEditTextId(null)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === "Escape") {
+                                  e.stopPropagation();
+                                  setInlineEditTextId(null);
+                                }
+                              }}
+                              className="w-full h-full bg-black/90 border border-cyan-400 text-cyan-200 font-bold px-1 rounded outline-none"
+                              style={{ fontSize: `${fSize}px`, fontFamily: fFamily }}
+                            />
+                          </foreignObject>
+                        ) : (
+                          <text x="0" y="0" fill={stroke} fontSize={fSize} fontFamily={fFamily} fontWeight={fWeight} textAnchor={tAnchor} pointerEvents="none">{entity.text || "Texte"}</text>
+                        )}
+                      </g>
+                    );
+                  }
+                  return null;
+                })}
+              </g>
+
+              {/* Cotations interactives placées SOUS les tuyauteries afin que le dessin reste toujours prioritaire */}
+              <g data-iso-layer="dimensions-underlay">
+                {showDimensions && dimensionRenderItems.map((dimItem) => {
+                  const p1 = dimItem.p1;
+                  const p2 = dimItem.p2;
+                  const q1 = dimItem.q1;
+                  const q2 = dimItem.q2;
+                  const mx = dimItem.mid.x;
+                  const my = dimItem.mid.y;
+                  const label = dimItem.displayValue;
+                  const isDimSel = selectedDimensionId === dimItem.id || selectedDimensionIds.includes(dimItem.id);
+                  const pillW = Math.max(24, label.length * 4.4 + 10);
+
+                  return (
+                    <g
+                      key={dimItem.id}
+                      data-iso-object="true"
+                      data-iso-dimension="true"
+                      data-dimension-id={dimItem.id}
+                      className="cursor-pointer select-none"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        selectDimensionV44(dimItem.id, e.shiftKey || e.ctrlKey || e.metaKey);
+                        setRightPanelOpen(true);
+                        setRightPanelTab("dimensions");
+                        setStatusMessage(`Cotation sélectionnée : ${label}`);
+                      }}
+                    >
+                      <line x1={p1.x} y1={p1.y} x2={q1.x} y2={q1.y} stroke="#64748b" strokeWidth="0.65" strokeDasharray="3 3" opacity="0.65" />
+                      <line x1={p2.x} y1={p2.y} x2={q2.x} y2={q2.y} stroke="#64748b" strokeWidth="0.65" strokeDasharray="3 3" opacity="0.65" />
+                      <line x1={q1.x} y1={q1.y} x2={q2.x} y2={q2.y} stroke={isDimSel ? "#38bdf8" : "#0891b2"} strokeWidth={isDimSel ? "1.6" : "1.1"} />
+                      <circle cx={q1.x} cy={q1.y} r={isDimSel ? 2.5 : 1.8} fill="#ffffff" stroke={isDimSel ? "#38bdf8" : "#0891b2"} strokeWidth="1.1" />
+                      <circle cx={q2.x} cy={q2.y} r={isDimSel ? 2.5 : 1.8} fill="#ffffff" stroke={isDimSel ? "#38bdf8" : "#0891b2"} strokeWidth="1.1" />
+                      <g transform={`translate(${mx} ${my})`}>
+                        <rect
+                          x={-pillW / 2}
+                          y="-5.5"
+                          width={pillW}
+                          height="11"
+                          rx="2.5"
+                          fill="#020617"
+                          fillOpacity="0.72"
+                          stroke={isDimSel ? "#38bdf8" : "#0891b2"}
+                          strokeWidth={isDimSel ? "1.1" : "0.75"}
+                        />
+                        <text x="0" y="1.8" textAnchor="middle" fill={isDimSel ? "#7dd3fc" : "#22d3ee"} fontSize="5.2" fontWeight="900" fontFamily="monospace">
+                          {label}
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })}
+              </g>
+
+              {/* Calque d'annotations, labels et tags rendu SOUS la tuyauterie pour ne jamais masquer le dessin */}
+              <g data-iso-layer="annotations-underlay" pointerEvents="none">
+                {segments.map((s) => {
+                  const a = nodes.find((n) => n.id === s.fromNodeId);
+                  const b = nodes.find((n) => n.id === s.toNodeId);
+                  if (!a || !b) return null;
+                  const endpoints = segmentEndpoints(s, nodes, segments);
+                  const p1 = endpoints
+                    ? isoProjectV4(endpoints.from.x, endpoints.from.y, endpoints.from.z || 0, viewport.zoom, viewport.panX, viewport.panY, viewport.viewMode, viewport.yaw, viewport.pitch)
+                    : iso(a);
+                  const p2 = endpoints
+                    ? isoProjectV4(endpoints.to.x, endpoints.to.y, endpoints.to.z || 0, viewport.zoom, viewport.panX, viewport.panY, viewport.viewMode, viewport.yaw, viewport.pitch)
+                    : iso(b);
+                  const width = clamp((s.dn / 25) * pipeStrokeScale, 2, 24);
+                  const mx = (p1.x + p2.x) / 2;
+                  const my = (p1.y + p2.y) / 2;
+                  const dx = p2.x - p1.x;
+                  const dy = p2.y - p1.y;
+                  const dLen = Math.hypot(dx, dy) || 1;
+                  const nx = -dy / dLen;
+                  const ny = dx / dLen;
+                  const offsetDist = 8.5 + width * 0.25;
+                  const pipeLabelText = `DN${s.dn} (${Math.round(s.length * 1000)}mm)`;
+                  const pipeBadgeW = Math.max(32, pipeLabelText.length * 3.1 + 7);
+
+                  return (
+                    <g key={`lbl-${s.id}`}>
+                      {tagDisplay && s.tag && viewport.zoom > 0.45 && (
+                        <text
+                          x={mx - nx * offsetDist}
+                          y={my - ny * offsetDist}
+                          fill="#fcd34d"
+                          fontSize="5"
+                          fontWeight="bold"
+                          textAnchor="middle"
+                          paintOrder="stroke"
+                          stroke="#0f172a"
+                          strokeWidth="1.6"
+                        >
+                          {s.tag}
+                        </text>
+                      )}
+                      {showPipeLabels && s.length >= 0.25 && viewport.zoom >= 0.45 && (
+                        <g transform={`translate(${mx + nx * offsetDist} ${my + ny * offsetDist})`}>
+                          <line x1={-nx * (offsetDist * 0.65)} y1={-ny * (offsetDist * 0.65)} x2="0" y2="0" stroke="#0891b2" strokeWidth="0.5" strokeDasharray="2 2" strokeOpacity="0.5" />
+                          <rect
+                            x={-pipeBadgeW / 2}
+                            y="-4.5"
+                            width={pipeBadgeW}
+                            height="9"
+                            rx="2"
+                            fill="#020617"
+                            fillOpacity="0.65"
+                            stroke="#0891b2"
+                            strokeWidth="0.6"
+                          />
+                          <text
+                            x="0"
+                            y="1.7"
+                            fill="#38bdf8"
+                            fontSize="4.6"
+                            fontWeight="900"
+                            fontFamily="monospace"
+                            textAnchor="middle"
+                          >
+                            {pipeLabelText}
+                          </text>
+                        </g>
+                      )}
+                      {(s.fittings || []).map((f) => {
+                        const isFitSel = selectedFittingIds.includes(f.id) || selectedFitting?.fittingId === f.id;
+                        if (!showLabels || (viewport.zoom < 0.85 && !isFitSel)) return null;
+                        const alpha =
+                          typeof f.localPosition === "number" && f.localPosition >= 0 && f.localPosition <= 1
+                            ? f.localPosition
+                            : s.length > 0.01 && typeof f.cumulativePosition === "number"
+                            ? Math.max(0.08, Math.min(0.92, f.cumulativePosition / s.length))
+                            : 0.5;
+                        const x = p1.x + (p2.x - p1.x) * alpha;
+                        const y = p1.y + (p2.y - p1.y) * alpha;
+                        return (
+                          <text
+                            key={`flbl-${f.id}`}
+                            x={x}
+                            y={y + 14.5}
+                            fill={isFitSel ? "#fde047" : "#cbd5e1"}
+                            fontSize="4.4"
+                            fontWeight="bold"
+                            textAnchor="middle"
+                            paintOrder="stroke"
+                            stroke="#0f172a"
+                            strokeWidth="1.5"
+                          >
+                            {compactIsoLabel(f.label || FITTING_LABELS[f.type], 16)}
+                          </text>
+                        );
+                      })}
+                    </g>
+                  );
+                })}
+
+                {nodes.map((n) => {
+                  const p = iso(n);
+                  const isTee = n.type === "tee" && !n.equipmentType;
+                  const isEquip = !!n.equipmentType;
+                  const isSel = selectedNodeIds.includes(n.id) || n.id === selectedNodeId;
+                  if (!showLabels || (viewport.zoom < 0.55 && !isEquip && !isSel)) return null;
+                  const nodeAnnotation = editorAnnotationMap.get(`node:${n.id}`);
+                  const bend = n.equipmentType ? elbowAngle(n.equipmentType) : 0;
+                  const angleSuffix = bend ? ` (${bend}°)` : n.branchAngle !== undefined ? ` (${n.branchAngle}°)` : n.rotation ? ` (R=${n.rotation}°)` : "";
+                  const fullLabel = `${isEquip ? equipmentLabel(n) : n.name}${angleSuffix}${n.z ? ` (Z=${n.z}m)` : ""}`;
+                  const displayLabel = compactIsoLabel(fullLabel, 22);
+                  const lx = (nodeAnnotation?.x ?? p.x + 24) - p.x;
+                  const ly = (nodeAnnotation?.y ?? p.y - 12) - p.y;
+                  const lw = Math.min(115, Math.max(26, displayLabel.length * 3.1 + 10));
+                  return (
+                    <g key={`nlbl-${n.id}`} transform={`translate(${p.x} ${p.y})`}>
+                      <line x1="0" y1="0" x2={lx} y2={ly} stroke="#64748b" strokeWidth="0.55" strokeDasharray="2 2" strokeOpacity="0.5" />
+                      <g transform={`translate(${lx} ${ly})`}>
+                        <rect x={-lw / 2} y="-5.5" width={lw} height="10" rx="2.5" fill="#020617" fillOpacity="0.64" stroke={isEquip ? "#a16207" : "#334155"} strokeWidth="0.6" />
+                        <text x="0" y="1.5" textAnchor="middle" fill={isEquip ? "#fde68a" : isTee ? "#c4b5fd" : "#cbd5e1"} fontSize="4.8" fontWeight="bold">
+                          {displayLabel}
+                        </text>
+                      </g>
+                    </g>
+                  );
+                })}
+
+                {showWelds && viewport.zoom >= 0.65 && weldSpoolData.welds.map((weld) => {
+                  const wp = isoProjectV4(weld.worldPos.x, weld.worldPos.y, weld.worldPos.z, viewport.zoom, viewport.panX, viewport.panY);
+                  const isField = weld.location === "field";
+                  const isGolden = weld.location === "golden";
+                  const strokeCol = isGolden ? "#f59e0b" : isField ? "#ef4444" : "#38bdf8";
+                  const weldLabel = weld.weldNumber || weld.id;
+                  const badgeW = Math.max(14, weldLabel.length * 3.3 + 6);
+                  return (
+                    <g key={`wlbl-${weld.id}`} transform={`translate(${wp.x + 6}, ${wp.y - 6})`}>
+                      <rect
+                        x="-1"
+                        y="-5.5"
+                        width={badgeW}
+                        height="8.5"
+                        rx="2"
+                        fill="#020617"
+                        fillOpacity="0.65"
+                        stroke={strokeCol}
+                        strokeWidth="0.6"
+                      />
+                      <text
+                        x={badgeW / 2 - 1}
+                        y="0.5"
+                        textAnchor="middle"
+                        fill={strokeCol}
+                        fontSize="4.6"
+                        fontFamily="monospace"
+                        fontWeight="bold"
+                      >
+                        {weldLabel}
+                      </text>
+                    </g>
+                  );
+                })}
+
+                <IsoSupportRenderer
+                  supports={supports}
+                  selectedSupportId={selectedSupportId}
+                  onSelectSupport={() => {}}
+                  projectFn={(x, y, z) => isoProjectV4(x, y, z, viewport.zoom, viewport.panX, viewport.panY)}
+                  zoom={viewport.zoom}
+                  showLabels={showLabels}
+                  renderMode="labels"
+                />
+              </g>
+
+              <g data-iso-layer="piping-geometry">
                 {segments.map(s=>{
                   const a=nodes.find(n=>n.id===s.fromNodeId),b=nodes.find(n=>n.id===s.toNodeId);
                   if(!a||!b)return null;
@@ -11926,11 +12337,9 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                   const p1=endpoints?isoProjectV4(endpoints.from.x,endpoints.from.y,endpoints.from.z || 0,viewport.zoom,viewport.panX,viewport.panY,viewport.viewMode,viewport.yaw,viewport.pitch):iso(a);
                   const p2=endpoints?isoProjectV4(endpoints.to.x,endpoints.to.y,endpoints.to.z || 0,viewport.zoom,viewport.panX,viewport.panY,viewport.viewMode,viewport.yaw,viewport.pitch):iso(b),sel=s.id===selectedSegmentId||selectedSegmentIds.includes(s.id);
                   const width=clamp((s.dn/25)*pipeStrokeScale,2,24),mx=(p1.x+p2.x)/2,my=(p1.y+p2.y)/2;
-                  const dimensionAnnotation=editorAnnotationMap.get(`segment:${s.id}`);
                   return <g key={s.id} data-iso-object="true" data-iso-segment="true" data-segment-id={s.id} style={{isolation:"isolate"}}
                     onPointerDown={e=>{
                       if (isoDrawMode !== "select" || activeSupportTypeToPlace) {
-                        // Let the event propagate to the SVG pointerDown for insertion / dimension tools
                         return;
                       }
                       e.stopPropagation();
@@ -11951,51 +12360,58 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                       {hoveredEntity?.type==="segment"&&hoveredEntity.id===s.id&&!sel&&<path d={path} stroke="#67e8f9" strokeWidth={width+3} strokeOpacity=".12" strokeLinecap="round" strokeLinejoin="round" fill="none"/>}
                       <path d={path} stroke={segmentStrokeColor(s)} strokeWidth={width} strokeLinecap="round" strokeLinejoin="round" fill="none"/>
                     </>; })()}
-                    {/* PATCH 017C : tag industriel affiche sur le plan aéré a distance du tube */}
-                    {tagDisplay && s.tag && viewport.zoom > 0.35 && (
-                      <text x={mx} y={my - (width / 2) - 12} fill="#fcd34d" fontSize="9" fontWeight="bold"
-                        textAnchor="middle" paintOrder="stroke" stroke="#0f172a" strokeWidth="3" pointerEvents="none">
-                        {s.tag}
-                      </text>
-                    )}
-                    {showPipeLabels && s.length >= 0.25 && viewport.zoom >= 0.35 && (
-                      <g pointerEvents="none" transform={`translate(${mx} ${my})`}>
-                        <rect
-                          x="-26"
-                          y="-7.5"
-                          width="52"
-                          height="15"
-                          rx="3"
-                          fill="#020617"
-                          fillOpacity="0.9"
-                          stroke="#0891b2"
-                          strokeWidth="0.8"
-                          className="shadow-sm"
-                        />
-                        <text
-                          x="0"
-                          y="3"
-                          fill="#38bdf8"
-                          fontSize="7"
-                          fontWeight="900"
-                          fontFamily="monospace"
-                          textAnchor="middle"
-                        >
-                          DN{s.dn} ({Math.round(s.length * 1000)}mm)
-                        </text>
-                      </g>
-                    )}
                     {isoDrawMode==="coude"&&<g data-iso-object="true" transform={`translate(${mx} ${my})`} onClick={e=>{e.stopPropagation();insertGraphicFitting(s.id,fitType.startsWith("coude")?fitType:"coude_90",.5)}} style={{cursor:"crosshair"}}><circle r="14" fill="#f59e0b" fillOpacity=".18" stroke="#fbbf24" strokeDasharray="3 2"/><path d="M-7 7 Q-7 -7 7 -7" stroke="#fbbf24" strokeWidth="2.5" fill="none"/></g>}
-                    {false&&s.fittings.map(f=>{
-                      const x=p1.x+(p2.x-p1.x)*f.localPosition,y=p1.y+(p2.y-p1.y)*f.localPosition;
-                      const isFitSel=selectedFittingIds.includes(f.id)||selectedFitting?.fittingId===f.id;
-                       const angle=Math.atan2(p2.y-p1.y,p2.x-p1.x)*180/Math.PI;
-                       return <g key={f.id} data-iso-object="true" data-iso-fitting="true" data-segment-id={s.id} data-fitting-id={f.id} transform={`translate(${x} ${y})`} onPointerDown={e=>{e.stopPropagation();selectFittingV44(s.id,f.id,e.ctrlKey||e.metaKey||e.shiftKey);setDragFittingInfo({segmentId:s.id,fittingId:f.id});e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId);}} onDoubleClick={e=>{e.stopPropagation();setEdit({segmentId:s.id,fitting:{...f,cumulativePosition:cumulative.fittings.get(f.id)||0}});}}>
-                        {isFitSel&&<circle r="17" fill="#ffffff" stroke="#ffffff" strokeWidth="4" opacity=".28"/>}
-                        <circle r="13" fill="#ffffff" stroke={isFitSel?"#facc15":"#ffffff"} strokeWidth={isFitSel?2.5:1.5}/>
-                        <g transform={`rotate(${angle})`} dangerouslySetInnerHTML={{ __html: getFittingSvgGraphic(f.type, false) }} />
-                        {showLabels&&<text x="0" y="21" fill="#e2e8f0" fontSize="7" fontWeight="bold" textAnchor="middle" paintOrder="stroke" stroke="#0f172a" strokeWidth="2">{f.label}</text>}
-                      </g>
+                    {s.fittings.map(f=>{
+                      const alpha =
+                        typeof f.localPosition === "number" && f.localPosition >= 0 && f.localPosition <= 1
+                          ? f.localPosition
+                          : (s.length > 0.01 && typeof f.cumulativePosition === "number"
+                              ? Math.max(0.08, Math.min(0.92, f.cumulativePosition / s.length))
+                              : 0.5);
+                      const x = p1.x + (p2.x - p1.x) * alpha;
+                      const y = p1.y + (p2.y - p1.y) * alpha;
+                      const isFitSel = selectedFittingIds.includes(f.id) || selectedFitting?.fittingId === f.id;
+                      const isFitHov = hoveredEntity?.type === "fitting" && hoveredEntity.id === f.id;
+                      const angle = Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180 / Math.PI;
+                      const segCol = segmentStrokeColor(s);
+                      return (
+                        <g
+                          key={f.id}
+                          data-iso-object="true"
+                          data-iso-fitting="true"
+                          data-segment-id={s.id}
+                          data-fitting-id={f.id}
+                          transform={`translate(${x} ${y})`}
+                          className="cursor-pointer"
+                          onPointerEnter={() => setHoveredEntity({ type: "fitting", id: f.id })}
+                          onPointerLeave={() => setHoveredEntity(null)}
+                          onPointerDown={(e) => {
+                            if (isoDrawMode !== "select" || activeSupportTypeToPlace) return;
+                            e.stopPropagation();
+                            selectFittingV44(s.id, f.id, e.ctrlKey || e.metaKey || e.shiftKey);
+                            setRightPanelOpen(true);
+                            setRightPanelTab("properties");
+                            setDragFittingInfo({ segmentId: s.id, fittingId: f.id });
+                            try { e.currentTarget.ownerSVGElement?.setPointerCapture(e.pointerId); } catch {}
+                          }}
+                          onDoubleClick={(e) => {
+                            e.stopPropagation();
+                            setEdit({ segmentId: s.id, fitting: { ...f, cumulativePosition: cumulative.fittings.get(f.id) || f.cumulativePosition || 0 } });
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            selectFittingV44(s.id, f.id, false);
+                            setContextMenu({ x: e.clientX, y: e.clientY, type: "fitting", id: f.id, data: { segmentId: s.id } });
+                          }}
+                        >
+                          {isFitSel && <circle r="16" fill="#facc15" fillOpacity=".2" stroke="#facc15" strokeWidth="2" />}
+                          {isFitHov && !isFitSel && <circle r="14" fill="#67e8f9" fillOpacity=".15" stroke="#67e8f9" strokeWidth="1.2" />}
+                          <circle r="10.5" fill="#0f172a" fillOpacity="0.92" stroke={isFitSel ? "#facc15" : segCol} strokeWidth={isFitSel ? 2 : 1.3} pointerEvents="all" />
+                          <g transform={`rotate(${angle})`} pointerEvents="none" dangerouslySetInnerHTML={{ __html: getFittingSvgGraphic(f.type, false) }} />
+                          <title>{`${f.label || FITTING_LABELS[f.type]} · DN${f.dn || s.dn}`}</title>
+                        </g>
+                      );
                     })}
                   </g>
                 })}
@@ -12175,22 +12591,6 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                     ) : (
                       <circle r={pdiNodeRadius017P3(viewport.zoom,isSel,isHov)} fill={fill} stroke={isSel?"#facc15":"#e0f2fe"} strokeWidth={isSel?2:1.5}/>
                     )}
-                    {showLabels&&(viewport.zoom>=0.5||isEquip||isSel)&&(()=>{
-                          const bend = n.equipmentType ? elbowAngle(n.equipmentType) : 0;
-                          const angleSuffix = bend ? ` (${bend}°)` : n.branchAngle !== undefined ? ` (${n.branchAngle}°)` : n.rotation ? ` (R=${n.rotation}°)` : "";
-                          const fullLabel=`${isEquip?equipmentLabel(n):n.name}${angleSuffix}${n.z?` (Z=${n.z}m)`:""}`;
-                          const displayLabel=compactIsoLabel(fullLabel,30);
-                          const lx=(nodeAnnotation?.x??p.x+42)-p.x,ly=(nodeAnnotation?.y??p.y-18)-p.y;
-                          const lw=Math.min(172,Math.max(38,displayLabel.length*5.3+14));
-                          return <>
-                            <line x1="0" y1="0" x2={lx} y2={ly} stroke="#64748b" strokeWidth=".7" strokeDasharray="3 3" pointerEvents="none"/>
-                            <g transform={`translate(${lx} ${ly})`} pointerEvents="none">
-                              <rect x={-lw/2} y="-10" width={lw} height="17" rx="4" fill="#020617" fillOpacity=".9" stroke={isEquip?"#a16207":"#334155"} strokeWidth=".7"/>
-                              <title>{fullLabel}</title>
-                              <text x="0" y="2" textAnchor="middle" fill={isEquip?"#fde68a":isTee?"#c4b5fd":"#cbd5e1"} fontSize="8" fontWeight="bold">{displayLabel}</text>
-                            </g>
-                          </>;
-                        })()}
                   </g>
                 })}
 
@@ -12245,34 +12645,6 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                             </g>
                           )}
 
-                          {/* Étiquette Wxxx */}
-                          {viewport.zoom >= 0.4 && (
-                            <g transform="translate(8, -8)" pointerEvents="none">
-                              <rect
-                                x="-1"
-                                y="-8"
-                                width={badgeW}
-                                height="12"
-                                rx="3"
-                                fill="#020617"
-                                fillOpacity="0.88"
-                                stroke={strokeCol}
-                                strokeWidth="0.8"
-                              />
-                              <text
-                                x={badgeW / 2 - 1}
-                                y="1"
-                                textAnchor="middle"
-                                fill={strokeCol}
-                                fontSize="7.5"
-                                fontFamily="monospace"
-                                fontWeight="bold"
-                              >
-                                {weldLabel}
-                              </text>
-                            </g>
-                          )}
-
                           <title>{`${weld.id} · Soudure ${weld.location.toUpperCase()} · DN${weld.dn} · Spool: ${weld.spoolId || "Chantier"} · WPS: ${weld.wpsNumber} · CND: ${weld.ndtRequired}`}</title>
                         </g>
                       );
@@ -12319,127 +12691,6 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                   );
                 })()}
 
-                {/* PATCH 007d — real 2D geometry with drag, grips & lineTypes */}
-                <g data-cad2d-layer="true">
-                  {cad2dEntities.filter((entity) => entity.visible !== false).map((entity) => {
-                    const selected = selectedCad2dIds.includes(entity.id);
-                    const stroke = selected ? "#fbbf24" : entity.color;
-                    const strokeDash = entity.lineType === "dashed" ? "6 3" : entity.lineType === "center" ? "10 3 2 3" : entity.lineType === "hidden" ? "3 3" : undefined;
-                    const common = {
-                      stroke,
-                      strokeWidth: selected ? 2.5 * workspaceVisualStyle.cad2dStrokeScale : ((entity.lineWeight || 1.5) * workspaceVisualStyle.cad2dStrokeScale),
-                      strokeDasharray: strokeDash,
-                      opacity: entity.opacity ?? 1,
-                      fill: "none",
-                      vectorEffect: "non-scaling-stroke" as const,
-                      style: { cursor: "move" },
-                      onPointerDown: (event: React.PointerEvent) => startCad2dPointer(event, entity.id, "body"),
-                      onClick: (event: React.MouseEvent) => {
-                        event.stopPropagation();
-                        setSelectedCad2dIds(event.shiftKey || event.ctrlKey || event.metaKey
-                          ? (selected ? selectedCad2dIds.filter((id) => id !== entity.id) : [...selectedCad2dIds, entity.id])
-                          : [entity.id]);
-                        setStatusMessage(`Objet 2D sélectionné · ${entity.type} · ${entity.id}`);
-                      },
-                      onDoubleClick: (event: React.MouseEvent) => {
-                        event.stopPropagation();
-                        setSelectedCad2dIds([entity.id]);
-                        if (entity.type === "text") {
-                          setInlineEditTextId(entity.id);
-                        }
-                        setCadPropsOpen(true);
-                      },
-                      onContextMenu: (event: React.MouseEvent) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                        setSelectedCad2dIds([entity.id]);
-                        setContextMenu({ x: event.clientX, y: event.clientY, type: "cad2d", id: entity.id });
-                      },
-                    };
-                    if (entity.type === "line" && entity.points && entity.points.length >= 2) {
-                      const a = isoProjectV4(entity.points[0].x, entity.points[0].y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
-                      const b = isoProjectV4(entity.points[1].x, entity.points[1].y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
-                      return <line key={entity.id} x1={a.x} y1={a.y} x2={b.x} y2={b.y} {...common} />;
-                    }
-                    if ((entity.type === "polyline" || entity.type === "polygon" || entity.type === "triangle" || entity.type === "rectangle") && entity.points && entity.points.length > 0) {
-                      const d = entity.points.map((p, i) => {
-                        const pp = isoProjectV4(p.x, p.y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
-                        return `${i ? "L" : "M"} ${pp.x} ${pp.y}`;
-                      }).join(" ") + (entity.closed || entity.type !== "polyline" ? " Z" : "");
-                      const hatchFill = entity.hatchPattern === "ansi31"
-                        ? "url(#cadHatchAnsi31)"
-                        : entity.hatchPattern === "ansi32"
-                        ? "url(#cadHatchAnsi32)"
-                        : entity.hatchPattern === "dots"
-                        ? "url(#cadHatchDots)"
-                        : entity.hatchPattern === "solid"
-                        ? (entity.fill || (selected ? "#fbbf2433" : "#38bdf833"))
-                        : (entity.fill || (entity.type !== "polyline" && selected ? "#fbbf2415" : "none"));
-                      return <path key={entity.id} d={d} {...common} fill={hatchFill} />;
-                    }
-                    if (entity.type === "circle" && entity.center && entity.radius) {
-                      const c = isoProjectV4(entity.center.x, entity.center.y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
-                      const hatchFill = entity.hatchPattern === "ansi31"
-                        ? "url(#cadHatchAnsi31)"
-                        : entity.hatchPattern === "ansi32"
-                        ? "url(#cadHatchAnsi32)"
-                        : entity.hatchPattern === "dots"
-                        ? "url(#cadHatchDots)"
-                        : entity.hatchPattern === "solid"
-                        ? (entity.fill || (selected ? "#fbbf2433" : "#38bdf833"))
-                        : (entity.fill || "none");
-                      return <circle key={entity.id} cx={c.x} cy={c.y} r={entity.radius * 18 * viewport.zoom} {...common} fill={hatchFill} />;
-                    }
-                    if (entity.type === "arc" && entity.center && entity.radius) {
-                      const c = isoProjectV4(entity.center.x, entity.center.y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
-                      const r = entity.radius * 18 * viewport.zoom;
-                      const sa = ((entity.startAngle || 0) * Math.PI) / 180;
-                      const ea = ((entity.endAngle || 90) * Math.PI) / 180;
-                      const x1 = c.x + r * Math.cos(sa);
-                      const y1 = c.y + r * Math.sin(sa);
-                      const x2 = c.x + r * Math.cos(ea);
-                      const y2 = c.y + r * Math.sin(ea);
-                      const largeArc = Math.abs((entity.endAngle || 90) - (entity.startAngle || 0)) > 180 ? 1 : 0;
-                      const d = `M ${x1} ${y1} A ${r} ${r} 0 ${largeArc} 1 ${x2} ${y2}`;
-                      return <path key={entity.id} d={d} {...common} />;
-                    }
-                    if (entity.type === "text" && entity.points && entity.points[0]) {
-                      const p = isoProjectV4(entity.points[0].x, entity.points[0].y, entity.metadata?.elevationZ || 0, viewport.zoom, viewport.panX, viewport.panY);
-                      const fSize = entity.fontSize || 14;
-                      const fFamily = entity.fontFamily || "Arial";
-                      const fWeight = entity.fontWeight || "900";
-                      const tAnchor = entity.textAlign === "center" ? "middle" : entity.textAlign === "right" ? "end" : "start";
-                      const isInlineEditing = inlineEditTextId === entity.id;
-                      return (
-                        <g key={entity.id} onPointerDown={(event) => startCad2dPointer(event, entity.id, "body")} onClick={common.onClick} onDoubleClick={common.onDoubleClick} onContextMenu={common.onContextMenu} style={common.style} transform={`translate(${p.x} ${p.y}) rotate(${entity.rotation || 0})`}>
-                          <rect x="-4" y={-fSize - 2} width={Math.max(48, (entity.text || "Texte").length * (fSize * 0.58))} height={fSize + 8} rx="3" fill={selected ? "#fbbf24" : "#020617"} fillOpacity={selected ? .18 : .55} stroke={stroke} strokeOpacity=".55" />
-                          {isInlineEditing ? (
-                            <foreignObject x="-4" y={-fSize - 4} width={Math.max(120, (entity.text || "Texte").length * (fSize * 0.7) + 30)} height={fSize + 14}>
-                              <input
-                                autoFocus
-                                type="text"
-                                value={entity.text || ""}
-                                onChange={(e) => updateCad2dEntity(entity.id, { text: e.target.value })}
-                                onBlur={() => setInlineEditTextId(null)}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" || e.key === "Escape") {
-                                    e.stopPropagation();
-                                    setInlineEditTextId(null);
-                                  }
-                                }}
-                                className="w-full h-full bg-black/90 border border-cyan-400 text-cyan-200 font-bold px-1 rounded outline-none"
-                                style={{ fontSize: `${fSize}px`, fontFamily: fFamily }}
-                              />
-                            </foreignObject>
-                          ) : (
-                            <text x="0" y="0" fill={stroke} fontSize={fSize} fontFamily={fFamily} fontWeight={fWeight} textAnchor={tAnchor} pointerEvents="none">{entity.text || "Texte"}</text>
-                          )}
-                        </g>
-                      );
-                    }
-                    return null;
-                  })}
-                </g>
                 <g data-cad2d-grips="true">
                   {cad2dEntities.filter((entity) => (selectedCad2dIds.includes(entity.id) || isoDrawMode === "dimension") && !entity.locked).flatMap((entity) => {
                     const mkGrip = (p: Cad2dPoint, grip: string, i: number) => {
@@ -12491,62 +12742,7 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                   })}
                 </g>
 
-                {/* User Dimensions (Interactive CAD Cotations) */}
-                {showDimensions && dimensionRenderItems.map((dimItem) => {
-                  const p1 = dimItem.p1;
-                  const p2 = dimItem.p2;
-                  const q1 = dimItem.q1;
-                  const q2 = dimItem.q2;
-                  const mx = dimItem.mid.x;
-                  const my = dimItem.mid.y;
-                  const label = dimItem.displayValue;
-                  const isDimSel = selectedDimensionId === dimItem.id || selectedDimensionIds.includes(dimItem.id);
-
-                  return (
-                    <g
-                      key={dimItem.id}
-                      data-iso-object="true"
-                      data-iso-dimension="true"
-                      data-dimension-id={dimItem.id}
-                      className="cursor-pointer select-none"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        selectDimensionV44(dimItem.id, e.shiftKey || e.ctrlKey || e.metaKey);
-                        setRightPanelOpen(true);
-                        setRightPanelTab("dimensions");
-                        setStatusMessage(`Cotation sélectionnée : ${label}`);
-                      }}
-                    >
-                      {/* Extension lines from points */}
-                      <line x1={p1.x} y1={p1.y} x2={q1.x} y2={q1.y} stroke="#64748b" strokeWidth="0.8" strokeDasharray="3 3" opacity="0.75" />
-                      <line x1={p2.x} y1={p2.y} x2={q2.x} y2={q2.y} stroke="#64748b" strokeWidth="0.8" strokeDasharray="3 3" opacity="0.75" />
-                      {/* Main dimension line */}
-                      <line x1={q1.x} y1={q1.y} x2={q2.x} y2={q2.y} stroke={isDimSel ? "#38bdf8" : "#0891b2"} strokeWidth={isDimSel ? "2.2" : "1.5"} />
-                      {/* End ticks / arrows */}
-                      <circle cx={q1.x} cy={q1.y} r={isDimSel ? 3.5 : 2.5} fill="#ffffff" stroke={isDimSel ? "#38bdf8" : "#0891b2"} strokeWidth="1.5" />
-                      <circle cx={q2.x} cy={q2.y} r={isDimSel ? 3.5 : 2.5} fill="#ffffff" stroke={isDimSel ? "#38bdf8" : "#0891b2"} strokeWidth="1.5" />
-                      {/* Dimension label pill */}
-                      <g transform={`translate(${mx} ${my})`}>
-                        <rect
-                          x={-(label.length * 4.2 + 8)}
-                          y="-9"
-                          width={label.length * 8.4 + 16}
-                          height="18"
-                          rx="4"
-                          fill="#020617"
-                          stroke={isDimSel ? "#38bdf8" : "#0891b2"}
-                          strokeWidth={isDimSel ? "1.5" : "1"}
-                          className="shadow-md"
-                        />
-                        <text x="0" y="3.5" textAnchor="middle" fill={isDimSel ? "#7dd3fc" : "#22d3ee"} fontSize="8.5" fontWeight="900" fontFamily="monospace">
-                          {label}
-                        </text>
-                      </g>
-                    </g>
-                  );
-                })}
-
-                {/* PALIER 2C : Rendu des supports industriels MSS SP-58 / SP-69 */}
+                {/* PALIER 2C : Rendu des symboles supports MSS SP-58 / SP-69 au-dessus du fond d'annotations */}
                 <IsoSupportRenderer
                   supports={supports}
                   selectedSupportId={selectedSupportId}
@@ -12560,6 +12756,8 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                   }}
                   projectFn={(x, y, z) => isoProjectV4(x, y, z, viewport.zoom, viewport.panX, viewport.panY)}
                   zoom={viewport.zoom}
+                  showLabels={showLabels}
+                  renderMode="symbols"
                 />
 
                 {/* Active Snap Reticle Indicator */}
@@ -12846,26 +13044,26 @@ setLastSavedAt(restoredTime);setSaveState("autosaved");setRecoveryCandidate(null
                       <path d={`M${box.x} ${box.y + box.h - bracketLen} L${box.x} ${box.y + box.h} L${box.x + bracketLen} ${box.y + box.h}`} fill="none" stroke="#fca5a5" strokeWidth="3" />
                       <path d={`M${box.x + box.w - bracketLen} ${box.y + box.h} L${box.x + box.w} ${box.y + box.h} L${box.x + box.w} ${box.y + box.h - bracketLen}`} fill="none" stroke="#fca5a5" strokeWidth="3" />
 
-                      {/* Badge / Pill flottant au-dessus du rectangle */}
-                      <g transform={`translate(${box.x + box.w / 2} ${Math.max(16, box.y - 14)})`}>
-                        <path d="M-5 0 L5 0 L0 5 Z" fill="#b91c1c" />
+                      {/* Badge flottant compact au-dessus du rectangle */}
+                      <g pointerEvents="none" transform={`translate(${box.x + box.w / 2} ${Math.max(14, box.y - 10)})`}>
+                        <path d="M-3.5 0 L3.5 0 L0 3.5 Z" fill="#b91c1c" />
                         <rect
-                          x={-Math.min(160, Math.max(60, label.length * 3.8 + 20))}
-                          y="-20"
-                          width={Math.min(320, Math.max(120, label.length * 7.6 + 40))}
-                          height="20"
-                          rx="5"
+                          x={-Math.min(110, Math.max(45, label.length * 2.3 + 12))}
+                          y="-14"
+                          width={Math.min(220, Math.max(90, label.length * 4.6 + 24))}
+                          height="14"
+                          rx="3.5"
                           fill="#7f1d1d"
+                          fillOpacity="0.88"
                           stroke="#ef4444"
-                          strokeWidth="1.2"
-                          filter="drop-shadow(0 2px 4px rgba(0,0,0,0.5))"
+                          strokeWidth="0.9"
                         />
                         <text
                           x="0"
-                          y="-6.5"
+                          y="-4.5"
                           textAnchor="middle"
                           fill="#fef2f2"
-                          fontSize="9.5"
+                          fontSize="6.2"
                           fontWeight="bold"
                           fontFamily="sans-serif"
                         >

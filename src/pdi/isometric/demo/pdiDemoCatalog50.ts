@@ -311,12 +311,12 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
     return n;
   };
 
-  const makeFittingAt = (type: IsoFittingType, pos: number, dn: number): IsoFitting => ({
+  const makeFittingAt = (type: IsoFittingType, localRatio: number, cumulativeM: number, dn: number): IsoFitting => ({
     id: `${spec.id}_f${String(fitIdx++).padStart(2, "0")}`,
     type,
     label: `${FITTING_LABELS[type]} DN${dn}`,
-    localPosition: Number(pos.toFixed(2)),
-    cumulativePosition: Number(pos.toFixed(2)),
+    localPosition: Number(Math.max(0.08, Math.min(0.92, localRatio)).toFixed(3)),
+    cumulativePosition: Number(cumulativeM.toFixed(2)),
     dn,
     pn: spec.pressureClass,
     material: spec.material,
@@ -334,9 +334,10 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
     const a: Vec3 = [from.x, from.y, from.z];
     const b: Vec3 = [to.x, to.y, to.z];
     const len = dist3(a, b);
-    const fittings: IsoFitting[] = fittingTypes.map((ft, i) =>
-      makeFittingAt(ft, (len * (i + 1)) / (fittingTypes.length + 1), dn)
-    );
+    const fittings: IsoFitting[] = fittingTypes.map((ft, i) => {
+      const ratio = (i + 1) / (fittingTypes.length + 1);
+      return makeFittingAt(ft, ratio, len * ratio, dn);
+    });
     const seg: IsoSegment = {
       id: `${spec.id}_s${String(segIdx++).padStart(2, "0")}`,
       fromNodeId: from.id,
@@ -411,7 +412,13 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
         { name: "Sortie tête / condenseur", pos: [4.2 * s, 1.8 * s, 2.6 * s], type: "sortie_poste" },
       ];
       const mainNodes = addChain(colPts, dn1, mainLineId, spec.fittingsMain, spec.color);
+      mainNodes[3].equipmentType = dn2 < dn1 ? "te_reduit" : "te_egal";
+      mainNodes[3].equipmentLabel = FITTING_LABELS[mainNodes[3].equipmentType];
+      mainNodes[3].runDn = dn1;
+      mainNodes[3].branchDn = dn2;
       const b1 = addNode("Dérivation plateau DN" + dn2, [1.8 * s, 2.2 * s, 4.4 * s], "piquage", l2, dn2);
+      b1.equipmentType = "weldolet";
+      b1.equipmentLabel = FITTING_LABELS.weldolet;
       const b2 = addNode("Descente plateau", [1.8 * s, 2.2 * s, 1.6 * s], "normal", l2, dn2);
       const b3 = addNode("Sortie plateau", [3.8 * s, 2.2 * s, 1.6 * s], "sortie_poste", l2, dn2);
       connect(mainNodes[3], b1, dn2, l2, [altFittings[0], "vanne_opercule"], { isBranch: true, color: altColor });
@@ -432,9 +439,13 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
         { name: "Sortie boucle", pos: [3.0 * s, 1.6 * s, 1.2 * s], type: "sortie_poste" },
       ];
       const loopNodes = addChain(pts, dn1, mainLineId, spec.fittingsMain, spec.color);
+      loopNodes[4].equipmentType = dnB < dn1 ? "te_reduit" : "te_egal";
+      loopNodes[4].equipmentLabel = FITTING_LABELS[loopNodes[4].equipmentType];
+      loopNodes[4].runDn = dn1;
+      loopNodes[4].branchDn = dnB;
       const l2 = makeLine(2, dnB, "B1", altColor);
       const br = addNode("Purge / Départ dérivé", [2.8 * s, 5.2 * s, 0.8 * s], "sortie_poste", l2, dnB);
-      connect(loopNodes[4], br, dnB, l2, ["te_reduit", "purge"], { isBranch: true, color: altColor });
+      connect(loopNodes[4], br, dnB, l2, ["purge"], { isBranch: true, color: altColor });
       break;
     }
 
@@ -479,6 +490,15 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
         const lineDn = i === 0 ? dn1 : dn2;
         const hIn = addNode(`Té entrée file ${i + 1}`, [0, y, 1.2 * s], "tee", mainLineId, dn1);
         const hOut = addNode(`Té sortie file ${i + 1}`, [6.2 * s, y, 1.2 * s], "tee", mainLineId, dn1);
+        const teeKind: IsoFittingType = lineDn < dn1 ? "te_reduit" : "te_egal";
+        hIn.equipmentType = teeKind;
+        hIn.equipmentLabel = FITTING_LABELS[teeKind];
+        hIn.runDn = dn1;
+        hIn.branchDn = lineDn;
+        hOut.equipmentType = teeKind;
+        hOut.equipmentLabel = FITTING_LABELS[teeKind];
+        hOut.runDn = dn1;
+        hOut.branchDn = lineDn;
         const m1 = addNode(`File ${i + 1} amont`, [1.4 * s, y, z], "normal", lid, lineDn);
         const m2 = addNode(`File ${i + 1} équipement`, [4.8 * s, y, z], "normal", lid, lineDn);
 
@@ -486,7 +506,7 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
         connect(prevOut[prevOut.length - 1], hOut, dn1, mainLineId, ["te_egal"], { color: spec.color });
         connect(hIn, m1, lineDn, lid, ["vanne_passage_total", "bride_wn"], { isBranch: true, color: palette[i % palette.length] });
         connect(m1, m2, lineDn, lid, [spec.fittingsMain[i % spec.fittingsMain.length], altFittings[i % altFittings.length]], { color: palette[i % palette.length] });
-        connect(m2, hOut, lineDn, lid, ["clapet", "vanne_opercule"], { color: palette[i % palette.length] });
+        connect(m2, hOut, lineDn, lid, ["clapet", "vanne_opercule"], { isBranch: true, color: palette[i % palette.length] });
         prevIn.push(hIn);
         prevOut.push(hOut);
       }
@@ -496,8 +516,16 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
     case "bypass_station": {
       const a = addNode("Entrée station", [0, 0, 1.4 * s], "entree_poste", mainLineId, dn1);
       const b = addNode("Té amont bypass", [1.8 * s, 0, 1.4 * s], "tee", mainLineId, dn1);
+      b.equipmentType = dnB < dn1 ? "te_reduit" : "te_egal";
+      b.equipmentLabel = FITTING_LABELS[b.equipmentType];
+      b.runDn = dn1;
+      b.branchDn = dnB;
       const c = addNode("Équipement / Régulateur", [4.0 * s, 0, 1.4 * s], "normal", mainLineId, dn2);
       const d = addNode("Té aval bypass", [6.2 * s, 0, 1.4 * s], "tee", mainLineId, dn1);
+      d.equipmentType = dnB < dn1 ? "te_reduit" : "te_egal";
+      d.equipmentLabel = FITTING_LABELS[d.equipmentType];
+      d.runDn = dn1;
+      d.branchDn = dnB;
       const e = addNode("Sortie station", [8.0 * s, 0, 1.4 * s], "sortie_poste", mainLineId, dn1);
       connect(a, b, dn1, mainLineId, ["jmi", "bride_wn"], { color: spec.color });
       connect(b, c, dn2, mainLineId, ["reduction_concentrique", "vanne_soupape"], { color: spec.color, reducedDn: dn2 });
@@ -507,9 +535,9 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
       const bpLineId = makeLine(2, dnB, "BYP", altColor);
       const bp1 = addNode("Montée bypass amont", [1.8 * s, 1.8 * s, 2.4 * s], "normal", bpLineId, dnB);
       const bp2 = addNode("Vanne réglage bypass", [6.2 * s, 1.8 * s, 2.4 * s], "normal", bpLineId, dnB);
-      connect(b, bp1, dnB, bpLineId, ["te_reduit", "coude_90"], { isBranch: true, color: altColor });
+      connect(b, bp1, dnB, bpLineId, ["coude_90"], { isBranch: true, color: altColor });
       connect(bp1, bp2, dnB, bpLineId, ["vanne_opercule", "diaphragme"], { color: altColor });
-      connect(bp2, d, dnB, bpLineId, ["coude_90", "event"], { color: altColor });
+      connect(bp2, d, dnB, bpLineId, ["coude_90", "event"], { isBranch: true, color: altColor });
       break;
     }
 
@@ -572,9 +600,16 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
       ];
       brDefs.forEach((bd, k) => {
         const lid = makeLine(k + 2, bd.dn, `D${k + 1}`, bd.col);
-        const pMid = addNode(`${bd.label} - coude`, [mNodes[bd.idx].x, bd.y, mNodes[bd.idx].z], "piquage", lid, bd.dn);
-        const pEnd = addNode(`${bd.label} - sortie`, [mNodes[bd.idx].x + 1.2 * s, bd.y, bd.z], "sortie_poste", lid, bd.dn);
-        connect(mNodes[bd.idx], pMid, bd.dn, lid, ["weldolet", "vanne_boisseau"], { isBranch: true, color: bd.col });
+        const teeNode = mNodes[bd.idx];
+        teeNode.equipmentType = bd.dn < dn1 ? "te_reduit" : "te_egal";
+        teeNode.equipmentLabel = FITTING_LABELS[teeNode.equipmentType];
+        teeNode.runDn = dn1;
+        teeNode.branchDn = bd.dn;
+        const pMid = addNode(`${bd.label} - coude`, [teeNode.x, bd.y, teeNode.z], "piquage", lid, bd.dn);
+        pMid.equipmentType = "weldolet";
+        pMid.equipmentLabel = FITTING_LABELS.weldolet;
+        const pEnd = addNode(`${bd.label} - sortie`, [teeNode.x + 1.2 * s, bd.y, bd.z], "sortie_poste", lid, bd.dn);
+        connect(teeNode, pMid, bd.dn, lid, ["vanne_boisseau"], { isBranch: true, color: bd.col });
         connect(pMid, pEnd, bd.dn, lid, [altFittings[k % altFittings.length], "bride_wn"], { color: bd.col });
       });
       break;
@@ -585,8 +620,14 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
       const l3 = makeLine(3, dnB, "RED2", "#34D399");
       const n1 = addNode(`Entrée DN${dn1}`, [0, 0, 1.4 * s], "entree_poste", mainLineId, dn1);
       const n2 = addNode(`Réduction DN${dn1}→DN${dn2}`, [2.6 * s, 0, 1.4 * s], "normal", mainLineId, dn1);
+      n2.equipmentType = "reduction_concentrique";
+      n2.equipmentLabel = FITTING_LABELS.reduction_concentrique;
+      n2.reducedDn = dn2;
       const n3 = addNode(`Palier intermédiaire DN${dn2}`, [4.8 * s, 1.2 * s, 1.4 * s], "normal", l2, dn2);
       const n4 = addNode(`Réduction DN${dn2}→DN${dnB}`, [4.8 * s, 1.2 * s, 2.8 * s], "normal", l2, dn2);
+      n4.equipmentType = "reduction_excentrique";
+      n4.equipmentLabel = FITTING_LABELS.reduction_excentrique;
+      n4.reducedDn = dnB;
       const n5 = addNode(`Sortie instrumentation DN${dnB}`, [7.6 * s, 1.2 * s, 2.8 * s], "sortie_poste", l3, dnB);
       connect(n1, n2, dn1, mainLineId, spec.fittingsMain.slice(0, 2), { color: spec.color, reducedDn: dn2 });
       connect(n2, n3, dn2, l2, ["reduction_concentrique", "vanne_opercule"], { color: altColor, reducedDn: dnB });
@@ -698,7 +739,7 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
         { x: env.x + env.length, y: env.y + env.width },
         { x: env.x, y: env.y + env.width },
       ],
-      metadata: { intent: "draft", source: "demo_civil_envelope" },
+      metadata: { intent: "draft", source: "demo_civil_envelope", nonBlocking: true },
     },
     {
       id: `${spec.id}_cad_axis`,
@@ -720,9 +761,9 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
       layerId: "annotations",
       color: "#E2E8F0",
       text: `${spec.code} · ${env.label} (${spec.norm} · ${spec.pressureClass})`,
-      fontSize: 12,
+      fontSize: 9,
       visible: true,
-      points: [{ x: env.x + 0.2, y: env.y + 0.25 }],
+      points: [{ x: env.x, y: env.y - 0.5 }],
       metadata: { intent: "annotation" },
     },
   ];
@@ -749,7 +790,7 @@ function buildPlanFromSpec(spec: DemoSpec): NewDemoData {
         { x: sup.worldPos.x + fl / 2, y: sup.worldPos.y + fw / 2 },
         { x: sup.worldPos.x - fl / 2, y: sup.worldPos.y + fw / 2 },
       ],
-      metadata: { intent: "draft", source: "demo_foundation_pad" },
+      metadata: { intent: "draft", source: "demo_foundation_pad", nonBlocking: true },
     });
   });
 
@@ -866,7 +907,7 @@ const DEMO_SPECS_50: DemoSpec[] = [
     color: "#D97706",
     secondaryColor: "#38BDF8",
     pattern: "branch_tree",
-    fittingsMain: ["vanne_passage_total", "soupape", "diaphragme", "fond_bombe"],
+    fittingsMain: ["vanne_passage_total", "soupape", "debitmetre", "lunette_isolement", "fond_bombe"],
     fittingsAlt: ["clapet", "purge", "bride_wn"],
     supports: ["mss_type_39", "mss_type_35", "mss_type_8"],
     foundationType: "dalle_existante",
@@ -1285,7 +1326,7 @@ const DEMO_SPECS_50: DemoSpec[] = [
     secondaryColor: "#FCA5A5",
     pattern: "expansion_lyre",
     extraLines: 2,
-    fittingsMain: ["coude_3d", "bride_wn", "vanne_soupape", "purge"],
+    fittingsMain: ["coude_3d", "bride_wn", "vanne_soupape", "compensateur_dilatation", "thermometre", "purge"],
     fittingsAlt: ["coude_90", "clapet"],
     supports: ["mss_type_51", "mss_type_26", "mss_type_57", "mss_type_35"],
     foundationType: "structure_metallique",
@@ -1460,7 +1501,7 @@ const DEMO_SPECS_50: DemoSpec[] = [
     color: "#6366F1",
     secondaryColor: "#38BDF8",
     pattern: "branch_tree",
-    fittingsMain: ["reduction_excentrique", "clapet", "vanne_opercule", "manometre"],
+    fittingsMain: ["reduction_excentrique", "filtre_y", "clapet", "vanne_opercule", "manometre"],
     fittingsAlt: ["coude_90", "bride_wn"],
     supports: ["mss_type_39", "mss_type_57", "mss_type_35"],
     foundationType: "massif_isole",
@@ -2145,7 +2186,7 @@ const DEMO_SPECS_50: DemoSpec[] = [
     color: "#DB2777",
     secondaryColor: "#F9A8D4",
     pattern: "horizontal_loop",
-    fittingsMain: ["diaphragme", "manometre", "prise_pression", "purge", "event", "robinet_pointeau"],
+    fittingsMain: ["diaphragme", "debitmetre", "thermometre", "manometre", "prise_pression", "purge", "event", "robinet_pointeau"],
     supports: ["mss_type_39", "mss_type_35"],
     foundationType: "dalle_existante",
     steelGrade: "AISI 316",
@@ -2239,7 +2280,7 @@ const DEMO_SPECS_50: DemoSpec[] = [
     color: "#E11D48",
     secondaryColor: "#FB7185",
     pattern: "step_reduction_line",
-    fittingsMain: ["bride_pleine", "vanne_boisseau", "manometre", "robinet_pointeau"],
+    fittingsMain: ["bride_pleine", "lunette_isolement", "vanne_boisseau", "manometre", "robinet_pointeau"],
     supports: ["mss_type_57", "mss_type_39"],
     foundationType: "dalle_existante",
     envelope: { length: 9.0, width: 3.0, height: 4.0, x: -0.8, y: -1.0, z: 0, label: "Fosse Test Hydro" },

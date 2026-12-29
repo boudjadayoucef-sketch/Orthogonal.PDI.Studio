@@ -860,6 +860,103 @@ export const PDI_INTERNATIONAL_PIPING_CATALOG: Record<IsoFittingType, TcComponen
       { dn: 300, nps: "12\"/16\"", odMm: 406.4, lengthMm: 4200, weightKg: 2600 },
     ],
   },
+  filtre_y: {
+    id: "filtre_y",
+    code: "TC-STR-Y",
+    labelFr: "Filtre en Y (Y-Strainer) à tamis inox démontable",
+    labelEn: "Flanged Y-Strainer ASME/DIN",
+    shortName: "Filtre en Y",
+    category: "Robinetterie Industrielle",
+    standard: "ASME B16.34 / DIN EN 12266",
+    materialDefault: "ASTM A216 WCB / Tamis AISI 316L",
+    connectionDefault: "flanged",
+    pressureClasses: ["Class 150", "Class 300", "Class 600", "PN16", "PN40"],
+    dimensions: [
+      { dn: 50, nps: "2\"", odMm: 60.3, faceToFaceMm: 229, weightKg: 9.2 },
+      { dn: 80, nps: "3\"", odMm: 88.9, faceToFaceMm: 267, weightKg: 16.5 },
+      { dn: 100, nps: "4\"", odMm: 114.3, faceToFaceMm: 318, weightKg: 26.8 },
+      { dn: 150, nps: "6\"", odMm: 168.3, faceToFaceMm: 419, weightKg: 54.0 },
+      { dn: 200, nps: "8\"", odMm: 219.1, faceToFaceMm: 508, weightKg: 96.0 },
+      { dn: 300, nps: "12\"", odMm: 323.9, faceToFaceMm: 699, weightKg: 215.0 },
+    ],
+  },
+  lunette_isolement: {
+    id: "lunette_isolement",
+    code: "TC-SPB-1648",
+    labelFr: "Lunette d'isolement / Figure-8 (Spectacle Blind) ASME B16.48",
+    labelEn: "Spectacle Blind Figure-8 Flange",
+    shortName: "Lunette isolement",
+    category: "Brides & Raccordements",
+    standard: "ASME B16.48 / API 590",
+    materialDefault: "ASTM A516 Gr 70 / AISI 316L",
+    connectionDefault: "flanged",
+    pressureClasses: ["Class 150", "Class 300", "Class 600", "Class 900", "Class 1500"],
+    dimensions: [
+      { dn: 50, nps: "2\"", odMm: 105, thicknessMm: 6.4, weightKg: 1.8 },
+      { dn: 80, nps: "3\"", odMm: 137, thicknessMm: 9.5, weightKg: 3.4 },
+      { dn: 100, nps: "4\"", odMm: 175, thicknessMm: 12.7, weightKg: 6.2 },
+      { dn: 150, nps: "6\"", odMm: 222, thicknessMm: 15.9, weightKg: 12.1 },
+      { dn: 200, nps: "8\"", odMm: 279, thicknessMm: 19.1, weightKg: 22.4 },
+      { dn: 300, nps: "12\"", odMm: 410, thicknessMm: 28.6, weightKg: 58.0 },
+    ],
+  },
+  compensateur_dilatation: {
+    id: "compensateur_dilatation",
+    code: "TC-EXP-EJMA",
+    labelFr: "Compensateur de dilatation à soufflet inox EJMA avec tirants",
+    labelEn: "Metallic Bellows Expansion Joint EJMA",
+    shortName: "Compensateur",
+    category: "Instrumentation & Ligne",
+    standard: "EJMA / ASME B31.3 App. X",
+    materialDefault: "Soufflet AISI 321 / Brides A105",
+    connectionDefault: "flanged",
+    pressureClasses: ["PN10", "PN16", "PN25", "Class 150", "Class 300"],
+    dimensions: [
+      { dn: 80, nps: "3\"", odMm: 88.9, faceToFaceMm: 220, weightKg: 11.4 },
+      { dn: 100, nps: "4\"", odMm: 114.3, faceToFaceMm: 240, weightKg: 16.0 },
+      { dn: 150, nps: "6\"", odMm: 168.3, faceToFaceMm: 280, weightKg: 29.5 },
+      { dn: 200, nps: "8\"", odMm: 219.1, faceToFaceMm: 320, weightKg: 44.0 },
+      { dn: 300, nps: "12\"", odMm: 323.9, faceToFaceMm: 380, weightKg: 82.0 },
+      { dn: 400, nps: "16\"", odMm: 406.4, faceToFaceMm: 420, weightKg: 132.0 },
+    ],
+  },
+  thermometre: {
+    id: "thermometre",
+    code: "TC-INST-TI",
+    labelFr: "Thermomètre bimétallique avec doigt de gant TI ASME PTC 19.3",
+    labelEn: "Temperature Gauge & Thermowell (TI)",
+    shortName: "Thermomètre TI",
+    category: "Instrumentation & Ligne",
+    standard: "ASME PTC 19.3 TW / EN 13190",
+    materialDefault: "AISI 316L",
+    connectionDefault: "threaded",
+    pressureClasses: ["Class 300", "Class 600", "Class 1500"],
+    dimensions: [
+      { dn: 25, nps: "1\"", odMm: 33.7, heightMm: 240, weightKg: 1.4 },
+      { dn: 50, nps: "2\"", odMm: 60.3, heightMm: 270, weightKg: 1.9 },
+      { dn: 100, nps: "4\"", odMm: 114.3, heightMm: 310, weightKg: 2.3 },
+    ],
+  },
+  debitmetre: {
+    id: "debitmetre",
+    code: "TC-INST-FE",
+    labelFr: "Débitmètre industriel en ligne (Coriolis / Électromagnétique) ISO 5167",
+    labelEn: "Inline Industrial Flowmeter",
+    shortName: "Débitmètre FE",
+    category: "Instrumentation & Ligne",
+    standard: "ISO 5167 / ASME MFC-3M",
+    materialDefault: "AISI 316L / Boîtier IP67",
+    connectionDefault: "flanged",
+    pressureClasses: ["PN16", "PN40", "Class 150", "Class 300", "Class 600"],
+    dimensions: [
+      { dn: 50, nps: "2\"", odMm: 60.3, faceToFaceMm: 260, weightKg: 14.5 },
+      { dn: 80, nps: "3\"", odMm: 88.9, faceToFaceMm: 300, weightKg: 22.0 },
+      { dn: 100, nps: "4\"", odMm: 114.3, faceToFaceMm: 350, weightKg: 31.5 },
+      { dn: 150, nps: "6\"", odMm: 168.3, faceToFaceMm: 450, weightKg: 58.0 },
+      { dn: 200, nps: "8\"", odMm: 219.1, faceToFaceMm: 520, weightKg: 89.0 },
+      { dn: 300, nps: "12\"", odMm: 323.9, faceToFaceMm: 650, weightKg: 164.0 },
+    ],
+  },
 };
 
 /** Alias de compatibilité ascendante */
@@ -1048,6 +1145,32 @@ export function getComponentVignetteSvg(
       return `<rect x="-8" y="-4.5" width="16" height="9" rx="1.5" fill="${isPrint ? "#fdf4ff" : "#2e1065"}" stroke="${cStation}" stroke-width="${sw}"/>` +
              `<line x1="4" y1="-4.5" x2="4" y2="4.5" stroke="${cStation}" stroke-width="${sw * 1.5}"/>` +
              `<line x1="-8" y1="0" x2="-4" y2="0" stroke="${cStation}" stroke-width="${sw * 1.2}"/>`;
+    case "filtre_y":
+      return `<line x1="-7" y1="0" x2="7" y2="0" stroke="${cValve}" stroke-width="${sw * 1.3}"/>` +
+             `<path d="M -2 0 L 4 6 L 6 4 L 0.5 -0.5" fill="${fillDark}" stroke="${cValve}" stroke-width="${sw * 1.1}"/>` +
+             `<line x1="-4" y1="-3" x2="-4" y2="3" stroke="${cFlange}" stroke-width="${sw * 1.1}"/>` +
+             `<line x1="4" y1="-3" x2="4" y2="3" stroke="${cFlange}" stroke-width="${sw * 1.1}"/>`;
+    case "lunette_isolement":
+      return `<line x1="-5" y1="0" x2="5" y2="0" stroke="${cFlange}" stroke-width="${sw * 1.2}"/>` +
+             `<circle cx="0" cy="-4.8" r="2.8" fill="none" stroke="${cFlange}" stroke-width="${sw * 1.2}"/>` +
+             `<line x1="0" y1="-2" x2="0" y2="2" stroke="${cFlange}" stroke-width="${sw * 1.4}"/>` +
+             `<circle cx="0" cy="4.8" r="2.8" fill="${cFlange}" fill-opacity="0.85" stroke="${cFlange}" stroke-width="${sw}"/>`;
+    case "compensateur_dilatation":
+      return `<line x1="-6" y1="-4" x2="-6" y2="4" stroke="${cFlange}" stroke-width="${sw * 1.4}"/>` +
+             `<line x1="6" y1="-4" x2="6" y2="4" stroke="${cFlange}" stroke-width="${sw * 1.4}"/>` +
+             `<path d="M -5 0 L -3.5 -4 L -1.5 4 L 0 -4 L 1.5 4 L 3.5 -4 L 5 0" fill="none" stroke="${cBend}" stroke-width="${sw * 1.15}"/>` +
+             `<line x1="-6" y1="-5.5" x2="6" y2="-5.5" stroke="${cReducer}" stroke-width="${sw * 0.7}"/>` +
+             `<line x1="-6" y1="5.5" x2="6" y2="5.5" stroke="${cReducer}" stroke-width="${sw * 0.7}"/>`;
+    case "thermometre":
+      return `<line x1="0" y1="0" x2="0" y2="-5" stroke="${cInst}" stroke-width="${sw * 1.2}"/>` +
+             `<circle cx="0" cy="-9" r="4" fill="${fillDark}" stroke="${cInst}" stroke-width="${sw * 1.2}"/>` +
+             `<text x="0" y="-7.5" font-size="4.4" font-weight="bold" fill="${cInst}" text-anchor="middle">T</text>`;
+    case "debitmetre":
+      return `<line x1="-7" y1="0" x2="7" y2="0" stroke="${cFlange}" stroke-width="${sw * 1.2}"/>` +
+             `<rect x="-4.5" y="-3.5" width="9" height="7" rx="1" fill="${fillDark}" stroke="${cInst}" stroke-width="${sw * 1.2}"/>` +
+             `<line x1="0" y1="-3.5" x2="0" y2="-7.5" stroke="${cInst}" stroke-width="${sw}"/>` +
+             `<circle cx="0" cy="-9" r="2.6" fill="${fillDark}" stroke="${cInst}" stroke-width="${sw}"/>` +
+             `<text x="0" y="-7.7" font-size="3.6" font-weight="bold" fill="${cInst}" text-anchor="middle">F</text>`;
 
     // ---- GÉNIE CIVIL & INFRASTRUCTURES ----
     case "massif_beton_gc":

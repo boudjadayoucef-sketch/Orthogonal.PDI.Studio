@@ -141,6 +141,7 @@ export function defaultEquipmentPorts(type: IsoFittingType): IsoPort[] {
   }
   if (
     type === "manometre" ||
+    type === "thermometre" ||
     type === "prise_pression" ||
     type === "purge" ||
     type === "event" ||
@@ -609,20 +610,46 @@ export function validateProjectGraph(
         message: `Tronçon ${seg.id}: longueur nulle`,
         entityId: seg.id,
       });
-    if (from?.dn && from.dn !== seg.dn)
+    const nodeAcceptsDn = (node: IsoNode | undefined, segDn: number, segReducedDn?: number): boolean => {
+      if (!node || !node.dn) return true;
+      if (node.dn === segDn) return true;
+      if (segReducedDn && node.dn === segReducedDn) return true;
+      if (node.reducedDn && node.reducedDn === segDn) return true;
+      if (node.runDn && node.runDn === segDn) return true;
+      if (node.branchDn && node.branchDn === segDn) return true;
+      const isBranchOrReducerNode =
+        node.type === "tee" ||
+        node.type === "piquage" ||
+        node.equipmentType === "te_reduit" ||
+        node.equipmentType === "te_barre" ||
+        node.equipmentType === "weldolet" ||
+        node.equipmentType === "sockolet" ||
+        node.equipmentType === "threadolet" ||
+        node.equipmentType === "reduction_concentrique" ||
+        node.equipmentType === "reduction_excentrique";
+      // Pour un té réduit ou piquage raccordé à une dérivation plus petite, tolérer le DN branche <= DN collecteur
+      if (isBranchOrReducerNode && segDn <= node.dn) {
+        if (seg.type === "branch" || node.branchDn === segDn || node.reducedDn === segDn) return true;
+      }
+      return false;
+    };
+    const segHasReducerFitting = (seg.fittings || []).some(
+      (f) => f.type === "reduction_concentrique" || f.type === "reduction_excentrique"
+    );
+    if (!nodeAcceptsDn(from, seg.dn, seg.reducedDn) && !segHasReducerFitting)
       issues.push({
         id: `dn_from_${seg.id}`,
         severity: "warning",
         code: "DN_MISMATCH",
-        message: `DN différent entre ${from.name} et le tronçon`,
+        message: `DN différent entre ${from!.name} et le tronçon`,
         entityId: seg.id,
       });
-    if (to?.dn && to.dn !== seg.dn)
+    if (!nodeAcceptsDn(to, seg.dn, seg.reducedDn) && !segHasReducerFitting)
       issues.push({
         id: `dn_to_${seg.id}`,
         severity: "warning",
         code: "DN_MISMATCH",
-        message: `DN différent entre ${to.name} et le tronçon`,
+        message: `DN différent entre ${to!.name} et le tronçon`,
         entityId: seg.id,
       });
   }

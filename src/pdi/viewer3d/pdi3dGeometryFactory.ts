@@ -103,7 +103,7 @@ export class Pdi3dGeometryFactory {
   }
 
   /**
-   * Crée un coude torique haute résolution (Standard 1.5D Long Radius ASME B16.9)
+   * Crée un coude torique haute résolution (1.0D SR, 1.5D LR, 3D, 5D ou retour 180° ASME B16.9)
    */
   public createElbowMesh(
     center: THREE.Vector3,
@@ -111,12 +111,29 @@ export class Pdi3dGeometryFactory {
     outVec: THREE.Vector3,
     dn: number,
     material: THREE.Material,
-    userData: Record<string, any> = {}
+    userData: Record<string, any> = {},
+    options?: { radiusMultiplier?: number; isReturn180?: boolean }
   ): THREE.Object3D {
     const group = new THREE.Group();
     const dims = getPipeStandardDimensions(dn);
     const radius = dims.odM / 2;
-    const bendRadius = Math.max(0.04, radius * 3.0); // Standard 1.5D Long Radius ASME B16.9
+    const rMult = options?.radiusMultiplier ?? 1.5;
+    // Facteur visuel proportionnel à 1.0D / 1.5D / 3D / 5D
+    const bendRadius = Math.max(0.04, dims.odM * Math.max(0.9, Math.min(rMult, 5.0)));
+
+    if (options?.isReturn180) {
+      const uR = Math.max(0.08, radius * 2.6);
+      const uGeom = new THREE.TorusGeometry(uR, radius, 24, 36, Math.PI);
+      const uMesh = new THREE.Mesh(uGeom, material);
+      uMesh.castShadow = true;
+      uMesh.receiveShadow = true;
+      uMesh.userData = { ...userData, isPdiEntity: true, entityType: "fitting", fittingType: "coude_180", dn };
+      group.add(uMesh);
+      group.position.copy(center);
+      const dir = inVec && inVec.lengthSq() > 0.0001 ? inVec.clone().normalize() : new THREE.Vector3(1, 0, 0);
+      group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+      return group;
+    }
 
     if (inVec && outVec && inVec.lengthSq() > 0.0001 && outVec.lengthSq() > 0.0001) {
       const dirIn = inVec.clone().normalize();
@@ -125,7 +142,6 @@ export class Pdi3dGeometryFactory {
       const pEnd = center.clone().addScaledVector(dirOut, bendRadius);
 
       const curve = new THREE.QuadraticBezierCurve3(pStart, center, pEnd);
-      // Tessellation augmentée : 32 segments longitudinaux, 32 radiaux
       const tubeGeom = new THREE.TubeGeometry(curve, 32, radius, 32, false);
       const tubeMesh = new THREE.Mesh(tubeGeom, material);
       tubeMesh.castShadow = true;
@@ -232,95 +248,118 @@ export class Pdi3dGeometryFactory {
   }
 
   /**
-   * Crée une vanne industrielle 3D haute fidélité (Chapeau boulonné, tige montante, volant à rayons & brides)
+   * Crée une vanne industrielle 3D haute fidélité (Opercule/Gate API 600, Soupape/Globe ou standard)
    */
   public createValveMesh(
     position: THREE.Vector3,
     flowDir: THREE.Vector3,
     dn: number,
     material: THREE.Material,
-    userData: Record<string, any> = {}
+    userData: Record<string, any> = {},
+    valveKind: "gate" | "globe" | "standard" = "standard"
   ): THREE.Object3D {
     const group = new THREE.Group();
     const dims = getPipeStandardDimensions(dn);
     const pipeR = dims.odM / 2;
     const bodyLength = Math.max(0.14, dims.odM * 2.8);
+    const isSelected = material === this.materials.highlightSelected;
+    const bodyMat = isSelected ? material : this.materials.valveBody;
 
     const valveAssembly = new THREE.Group();
 
-    // 1. Corps de vanne forgé / moulé à double cône et renflement central
-    const bodyGeom = new THREE.CylinderGeometry(pipeR * 1.5, pipeR * 1.5, bodyLength * 0.75, 32);
-    const bodyMesh = new THREE.Mesh(bodyGeom, this.materials.valveBody);
-    bodyMesh.rotation.z = Math.PI / 2;
-    bodyMesh.castShadow = true;
-    valveAssembly.add(bodyMesh);
+    // 1. Corps de vanne selon type (Globe bulbeux vs Gate à chambre d'opercule)
+    if (valveKind === "globe") {
+      const globeBulb = new THREE.Mesh(new THREE.SphereGeometry(pipeR * 1.55, 28, 22), bodyMat);
+      globeBulb.scale.set(1.15, 0.98, 1.05);
+      globeBulb.castShadow = true;
+      valveAssembly.add(globeBulb);
+      const neckCyl = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.08, pipeR * 1.08, bodyLength * 0.78, 24), bodyMat);
+      neckCyl.rotation.z = Math.PI / 2;
+      valveAssembly.add(neckCyl);
+    } else if (valveKind === "gate") {
+      const gateBody = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.35, pipeR * 1.35, bodyLength * 0.78, 28), bodyMat);
+      gateBody.rotation.z = Math.PI / 2;
+      gateBody.castShadow = true;
+      valveAssembly.add(gateBody);
+      // Chambre verticale d'opercule (wedge pocket)
+      const wedgeChest = new THREE.Mesh(new THREE.BoxGeometry(bodyLength * 0.34, pipeR * 2.7, pipeR * 2.2), bodyMat);
+      wedgeChest.position.y = pipeR * 0.45;
+      wedgeChest.castShadow = true;
+      valveAssembly.add(wedgeChest);
+      // Colonnes d'arcade OS&Y
+      for (const side of [-1, 1]) {
+        const yoke = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 0.14, pipeR * 0.18, bodyLength * 0.95, 10), bodyMat);
+        yoke.position.set(0, pipeR * 1.9 + bodyLength * 0.45, side * pipeR * 0.62);
+        valveAssembly.add(yoke);
+      }
+    } else {
+      const bodyGeom = new THREE.CylinderGeometry(pipeR * 1.5, pipeR * 1.5, bodyLength * 0.75, 32);
+      const bodyMesh = new THREE.Mesh(bodyGeom, bodyMat);
+      bodyMesh.rotation.z = Math.PI / 2;
+      bodyMesh.castShadow = true;
+      valveAssembly.add(bodyMesh);
+    }
 
-    // Brides d'extrémité de vanne
+    // Brides d'extrémité de vanne (synchronisées avec la couleur de la ligne)
     const fR = pipeR * 1.8;
-    const flg1 = new THREE.Mesh(new THREE.CylinderGeometry(fR, fR, 0.02, 32), material);
+    const flg1 = new THREE.Mesh(new THREE.CylinderGeometry(fR, fR, 0.022, 32), material);
     flg1.rotation.z = Math.PI / 2;
-    flg1.position.x = -bodyLength * 0.38;
+    flg1.position.x = -bodyLength * 0.39;
     valveAssembly.add(flg1);
 
-    const flg2 = new THREE.Mesh(new THREE.CylinderGeometry(fR, fR, 0.02, 32), material);
+    const flg2 = new THREE.Mesh(new THREE.CylinderGeometry(fR, fR, 0.022, 32), material);
     flg2.rotation.z = Math.PI / 2;
-    flg2.position.x = bodyLength * 0.38;
+    flg2.position.x = bodyLength * 0.39;
     valveAssembly.add(flg2);
 
-    // 2. Chapeau de vanne (Bonnet) avec bride de chapeau boulonnée
-    const bonnetFlangeGeom = new THREE.CylinderGeometry(pipeR * 1.4, pipeR * 1.4, 0.025, 24);
-    const bonnetFlange = new THREE.Mesh(bonnetFlangeGeom, this.materials.valveBody);
+    // 2. Chapeau de vanne (Bonnet) avec bride boulonnée
+    const bonnetFlange = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.4, pipeR * 1.4, 0.025, 24), bodyMat);
     bonnetFlange.position.y = pipeR * 1.3;
     valveAssembly.add(bonnetFlange);
 
-    const bonnetGeom = new THREE.CylinderGeometry(pipeR * 0.7, pipeR * 1.2, bodyLength * 0.6, 24);
-    const bonnetMesh = new THREE.Mesh(bonnetGeom, this.materials.valveBody);
+    const bonnetMesh = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 0.68, pipeR * 1.18, bodyLength * 0.6, 24), bodyMat);
     bonnetMesh.position.y = pipeR * 1.3 + bodyLength * 0.3;
     bonnetMesh.castShadow = true;
     valveAssembly.add(bonnetMesh);
 
-    // 3. Presse-étoupe et tige montante en acier inoxydable
-    const stemHeight = bodyLength * 1.4;
-    const stemGeom = new THREE.CylinderGeometry(pipeR * 0.22, pipeR * 0.22, stemHeight, 18);
-    const stemMesh = new THREE.Mesh(stemGeom, this.materials.stainlessSteel);
+    // 3. Tige montante en acier inoxydable
+    const stemHeight = valveKind === "gate" ? bodyLength * 1.7 : bodyLength * 1.35;
+    const stemMesh = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 0.22, pipeR * 0.22, stemHeight, 18), this.materials.stainlessSteel);
     stemMesh.position.y = stemHeight / 2 + pipeR * 0.8;
     stemMesh.castShadow = true;
     valveAssembly.add(stemMesh);
 
-    // 4. Volant de manœuvre ergonomique rouge sécurité
+    // 4. Volant de manœuvre (rouge pour gate/standard, bleu pour réglage globe)
+    const wheelMat = isSelected ? material : (valveKind === "globe" ? this.materials.equipmentBlueLever : this.materials.valveHandwheel);
     const wheelR = bodyLength * 0.6;
-    const wheelGeom = new THREE.TorusGeometry(wheelR, pipeR * 0.16, 16, 32);
-    const wheelMesh = new THREE.Mesh(wheelGeom, this.materials.valveHandwheel);
+    const wheelMesh = new THREE.Mesh(new THREE.TorusGeometry(wheelR, pipeR * 0.16, 16, 32), wheelMat);
     wheelMesh.rotation.x = Math.PI / 2;
     wheelMesh.position.y = stemHeight + pipeR * 0.8;
     wheelMesh.castShadow = true;
     valveAssembly.add(wheelMesh);
 
-    // Moyeu et rayons métalliques
-    const hub = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 0.35, pipeR * 0.35, 0.03, 16), this.materials.valveHandwheel);
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 0.35, pipeR * 0.35, 0.03, 16), wheelMat);
     hub.position.y = stemHeight + pipeR * 0.8;
     valveAssembly.add(hub);
 
     const spokeGeom = new THREE.CylinderGeometry(pipeR * 0.07, pipeR * 0.07, wheelR * 2, 10);
-    const spoke1 = new THREE.Mesh(spokeGeom, this.materials.valveHandwheel);
+    const spoke1 = new THREE.Mesh(spokeGeom, wheelMat);
     spoke1.rotation.z = Math.PI / 2;
     spoke1.position.y = stemHeight + pipeR * 0.8;
-    const spoke2 = new THREE.Mesh(spokeGeom, this.materials.valveHandwheel);
+    const spoke2 = new THREE.Mesh(spokeGeom, wheelMat);
     spoke2.rotation.x = Math.PI / 2;
     spoke2.position.y = stemHeight + pipeR * 0.8;
     valveAssembly.add(spoke1);
     valveAssembly.add(spoke2);
 
-    // Aligner avec la direction d'écoulement
     const norm = flowDir.clone().normalize();
     if (norm.lengthSq() > 0.0001) {
-      const xAxis = new THREE.Vector3(1, 0, 0);
-      valveAssembly.quaternion.setFromUnitVectors(xAxis, norm);
+      valveAssembly.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), norm);
     }
     valveAssembly.position.copy(position);
 
     group.add(valveAssembly);
-    group.userData = { ...userData, isPdiEntity: true, entityType: "fitting", fittingType: "vanne" };
+    group.userData = { ...userData, isPdiEntity: true, entityType: "fitting", fittingType: valveKind === "globe" ? "vanne_soupape" : valveKind === "gate" ? "vanne_opercule" : "vanne" };
     return group;
   }
 
@@ -369,59 +408,164 @@ export class Pdi3dGeometryFactory {
   }
 
   /**
-   * Crée un support de tuyauterie 3D MSS SP-58 (Patin acier, étrier U-bolt, massif béton et platine)
+   * Crée un support de tuyauterie 3D MSS SP-58 fidèle pour les 7 types normalisés (1, 8, 26, 35, 39, 51, 57)
    */
   public createSupportMesh(
     support: IsoPipingSupport,
     pipePos: THREE.Vector3,
-    dn: number
+    dn: number,
+    overrideMaterial?: THREE.Material
   ): THREE.Object3D {
     const group = new THREE.Group();
     const dims = getPipeStandardDimensions(dn);
     const pipeR = dims.odM / 2;
-    const shoeHeight = Math.max(0.08, pipeR * 1.3);
+    const steelMat = overrideMaterial || this.materials.supportSteel;
+    const boltMat = overrideMaterial || this.materials.flangeBolts;
+    const code = support.type;
+    const shoeHeight = Math.max(0.08, pipeR * 1.25);
     const shoeLength = Math.max(0.22, dims.odM * 1.9);
 
-    // 1. Patin de glissement en acier (Pipe Shoe MSS SP-58 Type 39)
-    const shoeGeom = new THREE.BoxGeometry(dims.odM * 1.25, shoeHeight, shoeLength);
-    const shoeMesh = new THREE.Mesh(shoeGeom, this.materials.supportSteel);
-    shoeMesh.position.set(pipePos.x, pipePos.y - (pipeR + shoeHeight / 2), pipePos.z);
-    shoeMesh.castShadow = true;
-    group.add(shoeMesh);
-
-    // 2. Collier ou étrier U-Bolt (MSS SP-58 Type 24)
-    const uboltGeom = new THREE.TorusGeometry(pipeR * 1.06, 0.008, 14, 28, Math.PI);
-    const uboltMesh = new THREE.Mesh(uboltGeom, this.materials.flangeBolts);
-    uboltMesh.position.set(pipePos.x, pipePos.y, pipePos.z);
-    group.add(uboltMesh);
-
-    // 3. Massif de fondation béton et montant métallique
-    if (pipePos.y > 0.25) {
+    const addColumnAndPad = (bottomY: number, padWidth = 0.48) => {
+      if (bottomY <= 0.12) return;
       const padHeight = 0.16;
-      const padWidth = 0.5;
       const padMesh = this.createCivilPadMesh(new THREE.Vector3(pipePos.x, 0, pipePos.z), padWidth, padWidth, padHeight);
       group.add(padMesh);
-
-      const columnHeight = pipePos.y - (pipeR + shoeHeight) - padHeight;
-      if (columnHeight > 0.04) {
-        // Profilé en I ou poteau tubulaire
-        const colGeom = new THREE.BoxGeometry(0.09, columnHeight, 0.09);
-        const colMesh = new THREE.Mesh(colGeom, this.materials.supportSteel);
-        colMesh.position.set(pipePos.x, padHeight + columnHeight / 2, pipePos.z);
+      const colH = bottomY - padHeight;
+      if (colH > 0.04) {
+        const colMesh = new THREE.Mesh(new THREE.BoxGeometry(0.09, colH, 0.09), steelMat);
+        colMesh.position.set(pipePos.x, padHeight + colH / 2, pipePos.z);
         colMesh.castShadow = true;
         group.add(colMesh);
-
-        // Platine d'ancrage avec boulons
-        const basePlate = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.015, 0.18), this.materials.supportSteel);
-        basePlate.position.set(pipePos.x, padHeight + 0.008, pipePos.z);
+        const basePlate = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.018, 0.2), steelMat);
+        basePlate.position.set(pipePos.x, padHeight + 0.009, pipePos.z);
         group.add(basePlate);
       }
+    };
+
+    if (code === "mss_type_1") {
+      // Pendard réglable à étrier U (Clevis Hanger + tige filetée verticale)
+      const clevis = new THREE.Mesh(new THREE.TorusGeometry(pipeR * 1.15, 0.012, 12, 24, Math.PI), steelMat);
+      clevis.position.set(pipePos.x, pipePos.y, pipePos.z);
+      clevis.rotation.z = Math.PI;
+      group.add(clevis);
+      const yoke = new THREE.Mesh(new THREE.BoxGeometry(pipeR * 2.35, 0.028, 0.04), steelMat);
+      yoke.position.set(pipePos.x, pipePos.y + pipeR * 1.35, pipePos.z);
+      group.add(yoke);
+      const rodH = Math.max(0.55, pipeR * 4.2);
+      const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, rodH, 10), boltMat);
+      rod.position.set(pipePos.x, pipePos.y + pipeR * 1.35 + rodH / 2, pipePos.z);
+      group.add(rod);
+      const beamClip = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.06, 0.14), steelMat);
+      beamClip.position.set(pipePos.x, pipePos.y + pipeR * 1.35 + rodH, pipePos.z);
+      group.add(beamClip);
+    } else if (code === "mss_type_8") {
+      // Collier de colonne verticale à 2 oreilles boulonnées (Riser Clamp)
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(pipeR * 1.09, Math.max(0.016, pipeR * 0.14), 12, 28), steelMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.set(pipePos.x, pipePos.y, pipePos.z);
+      group.add(ring);
+      const earLen = Math.max(0.28, pipeR * 3.4);
+      const ears = new THREE.Mesh(new THREE.BoxGeometry(earLen * 2, 0.055, 0.075), steelMat);
+      ears.position.set(pipePos.x, pipePos.y, pipePos.z);
+      ears.castShadow = true;
+      group.add(ears);
+      for (const side of [-1, 1]) {
+        const bolt = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.11, 8), boltMat);
+        bolt.rotation.x = Math.PI / 2;
+        bolt.position.set(pipePos.x + side * (pipeR * 1.35), pipePos.y, pipePos.z);
+        group.add(bolt);
+      }
+    } else if (code === "mss_type_26") {
+      // Bride / étrier de maintien serré 3 boulons (Hold-Down Strap / Pipe Clamp)
+      const strap = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.14, pipeR * 1.14, Math.max(0.07, pipeR * 0.65), 24), steelMat);
+      strap.rotation.z = Math.PI / 2;
+      strap.position.set(pipePos.x, pipePos.y, pipePos.z);
+      group.add(strap);
+      for (const side of [-1, 1]) {
+        const ear = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.025, pipeR * 1.3), steelMat);
+        ear.position.set(pipePos.x, pipePos.y - pipeR * 0.25, pipePos.z + side * (pipeR * 1.25));
+        group.add(ear);
+        const bolt = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.09, 8), boltMat);
+        bolt.position.set(pipePos.x, pipePos.y - pipeR * 0.25, pipePos.z + side * (pipeR * 1.48));
+        group.add(bolt);
+      }
+      addColumnAndPad(pipePos.y - pipeR * 1.05, 0.44);
+    } else if (code === "mss_type_35") {
+      // Guide latéral coulissant avec butées + corbeau triangulaire
+      const slidePad = new THREE.Mesh(new THREE.BoxGeometry(dims.odM * 1.3, 0.032, shoeLength), steelMat);
+      slidePad.position.set(pipePos.x, pipePos.y - pipeR - 0.016, pipePos.z);
+      group.add(slidePad);
+      const railH = Math.max(0.09, pipeR * 1.1);
+      for (const side of [-1, 1]) {
+        const stop = new THREE.Mesh(new THREE.BoxGeometry(0.032, railH, shoeLength * 0.65), overrideMaterial || this.materials.equipmentYellowLever);
+        stop.position.set(pipePos.x, pipePos.y - pipeR + railH * 0.35, pipePos.z + side * (pipeR * 1.18));
+        group.add(stop);
+      }
+      const plate = new THREE.Mesh(new THREE.BoxGeometry(dims.odM * 1.6, 0.025, shoeLength * 1.35), steelMat);
+      plate.position.set(pipePos.x, pipePos.y - pipeR - 0.044, pipePos.z);
+      group.add(plate);
+      addColumnAndPad(pipePos.y - pipeR - 0.056, 0.5);
+    } else if (code === "mss_type_51") {
+      // Support à ressort variable (Spring Hanger Canister)
+      const canR = Math.max(0.065, pipeR * 0.85);
+      const canH = Math.max(0.28, pipeR * 2.8);
+      const canister = new THREE.Mesh(new THREE.CylinderGeometry(canR, canR, canH, 24), overrideMaterial || this.materials.equipmentMotor);
+      canister.position.set(pipePos.x, pipePos.y + pipeR + canH * 0.75, pipePos.z);
+      canister.castShadow = true;
+      group.add(canister);
+      // Ressort hélicoïdal visible autour de la fenêtre de course
+      for (let k = 0; k < 4; k++) {
+        const coil = new THREE.Mesh(new THREE.TorusGeometry(canR * 1.04, 0.009, 8, 20), boltMat);
+        coil.rotation.x = Math.PI / 2;
+        coil.position.set(pipePos.x, pipePos.y + pipeR + canH * (0.45 + k * 0.19), pipePos.z);
+        group.add(coil);
+      }
+      const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, pipeR * 1.4, 10), boltMat);
+      rod.position.set(pipePos.x, pipePos.y + pipeR * 0.9, pipePos.z);
+      group.add(rod);
+      const clamp = new THREE.Mesh(new THREE.TorusGeometry(pipeR * 1.1, 0.012, 10, 24), steelMat);
+      clamp.rotation.y = Math.PI / 2;
+      clamp.position.set(pipePos.x, pipePos.y, pipePos.z);
+      group.add(clamp);
+    } else if (code === "mss_type_57") {
+      // Point fixe / Ancrage rigide soudé avec goussets de renfort
+      const collar = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.18, pipeR * 1.18, shoeLength * 0.75, 24), overrideMaterial || this.materials.weldGolden);
+      collar.rotation.z = Math.PI / 2;
+      collar.position.set(pipePos.x, pipePos.y, pipePos.z);
+      group.add(collar);
+      const anchorBox = new THREE.Mesh(new THREE.BoxGeometry(shoeLength * 1.05, shoeHeight * 1.25, dims.odM * 1.65), steelMat);
+      anchorBox.position.set(pipePos.x, pipePos.y - (pipeR + shoeHeight * 0.52), pipePos.z);
+      anchorBox.castShadow = true;
+      group.add(anchorBox);
+      for (const side of [-1, 1]) {
+        const gusset = new THREE.Mesh(new THREE.BoxGeometry(0.03, shoeHeight * 1.4, 0.05), steelMat);
+        gusset.position.set(pipePos.x + side * (shoeLength * 0.42), pipePos.y - pipeR * 0.65, pipePos.z);
+        group.add(gusset);
+      }
+      addColumnAndPad(pipePos.y - (pipeR + shoeHeight * 1.15), 0.62);
+    } else {
+      // Type 39 : Selle de protection courbée + patin isolant (Pipe Saddle & Shoe)
+      const saddle = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.08, pipeR * 1.08, shoeLength, 24, 1, false, Math.PI * 0.6, Math.PI * 0.8), steelMat);
+      saddle.rotation.z = Math.PI / 2;
+      saddle.position.set(pipePos.x, pipePos.y, pipePos.z);
+      group.add(saddle);
+      const shoeMesh = new THREE.Mesh(new THREE.BoxGeometry(dims.odM * 1.25, shoeHeight, shoeLength), steelMat);
+      shoeMesh.position.set(pipePos.x, pipePos.y - (pipeR + shoeHeight / 2), pipePos.z);
+      shoeMesh.castShadow = true;
+      group.add(shoeMesh);
+      const uboltMesh = new THREE.Mesh(new THREE.TorusGeometry(pipeR * 1.07, 0.009, 12, 26, Math.PI), boltMat);
+      uboltMesh.position.set(pipePos.x, pipePos.y, pipePos.z);
+      group.add(uboltMesh);
+      addColumnAndPad(pipePos.y - (pipeR + shoeHeight), 0.52);
     }
 
     group.userData = {
       isPdiEntity: true,
       entityType: "support",
+      id: support.id,
+      segmentId: support.segmentId,
       tag: support.tag,
+      label: `${support.tag} (${support.type.toUpperCase()})`,
       typeCode: support.type,
       typeLabelFr: support.comments || `Support MSS ${support.type}`,
       standard: "MSS SP-58",
@@ -2020,41 +2164,49 @@ export class Pdi3dGeometryFactory {
   public createBillboardTextSprite(
     text: string,
     subText?: string,
-    bgColor: string = "rgba(10, 15, 24, 0.88)",
+    bgColor: string = "rgba(10, 15, 24, 0.68)",
     textColor: string = "#38bdf8",
     borderColor: string = "#0284c7"
   ): THREE.Sprite {
     const canvas = document.createElement("canvas");
-    canvas.width = 384;
-    canvas.height = 96;
+    canvas.width = 360;
+    canvas.height = 84;
     const ctx = canvas.getContext("2d");
     if (ctx) {
       ctx.fillStyle = bgColor;
-      if (ctx.roundRect) ctx.roundRect(4, 4, 376, 88, 12);
-      else ctx.fillRect(4, 4, 376, 88);
+      if (ctx.roundRect) ctx.roundRect(4, 4, 352, 76, 10);
+      else ctx.fillRect(4, 4, 352, 76);
       ctx.fill();
 
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 2;
       ctx.strokeStyle = borderColor;
       ctx.stroke();
 
       ctx.fillStyle = textColor;
-      ctx.font = "bold 22px 'Space Grotesk', system-ui, sans-serif";
+      ctx.font = "bold 19px 'Space Grotesk', system-ui, sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.fillText(text, 192, subText ? 34 : 48);
+      ctx.fillText(text, 180, subText ? 30 : 42);
 
       if (subText) {
-        ctx.fillStyle = "#94a3b8";
-        ctx.font = "bold 15px 'Space Grotesk', system-ui, sans-serif";
-        ctx.fillText(subText, 192, 64);
+        ctx.fillStyle = "#cbd5e1";
+        ctx.font = "bold 13px 'Space Grotesk', system-ui, sans-serif";
+        ctx.fillText(subText, 180, 56);
       }
     }
     const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
     tex.minFilter = THREE.LinearFilter;
-    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      opacity: 0.86,
+      depthTest: true,
+      depthWrite: false,
+    });
     const sprite = new THREE.Sprite(mat);
-    sprite.scale.set(2.4, 0.6, 1);
+    sprite.renderOrder = -1;
+    sprite.scale.set(1.1, 0.26, 1);
     return sprite;
   }
 
@@ -2222,19 +2374,21 @@ export class Pdi3dGeometryFactory {
       root.add(roofSlab);
     }
 
-    // 4. Cartouche flottant 3D d'identification au coin supérieur
+    // 4. Cartouche flottant 3D compact d'identification au coin supérieur
     const title = isRoom
       ? `CHAMBRE TECHNIQUE (${len.toFixed(1)}m × ${wid.toFixed(1)}m)`
-      : `SKID INDUSTRIEL ASME (${len.toFixed(1)}m × ${wid.toFixed(1)}m)`;
-    const subtitle = `Volume Extrudé H=${hgt.toFixed(1)}m · Origine (X0=${env.x.toFixed(1)}, Y0=${env.y.toFixed(1)})`;
+      : `SKID ASME (${len.toFixed(1)}m × ${wid.toFixed(1)}m)`;
+    const subtitle = `H=${hgt.toFixed(1)}m · (${env.x.toFixed(1)}, ${env.y.toFixed(1)})`;
     const labelSprite = this.createBillboardTextSprite(
       title,
       subtitle,
-      "rgba(10, 15, 24, 0.92)",
+      "rgba(10, 15, 24, 0.68)",
       isRoom ? "#38bdf8" : "#f59e0b",
       isRoom ? "#0284c7" : "#d97706"
     );
-    labelSprite.position.set(env.x + len + 0.2, env.z + hgt + 0.45, env.y + wid + 0.2);
+    const sScale = Math.max(0.55, Math.min(1.25, Math.max(len, wid) * 0.16));
+    labelSprite.scale.set(1.25 * sScale, 0.3 * sScale, 1);
+    labelSprite.position.set(env.x + len + 0.25, env.z + hgt + 0.55, env.y + wid + 0.25);
     root.add(labelSprite);
 
     return root;
@@ -2300,20 +2454,20 @@ export class Pdi3dGeometryFactory {
     sleeveAssembly.position.set(crossing.x, crossing.y, crossing.z);
     group.add(sleeveAssembly);
 
-    // 4. Cartouche indicateur flottant au-dessus de la traversée
+    // 4. Cartouche indicateur compact au-dessus de la traversée
     const planeName = crossing.plane || "Traversée Paroi";
     const dirTag = crossing.isExit ? "OUTLET" : "INLET";
     const tagText = `${planeName} [${dirTag}] · DN${crossing.dn}`;
-    const coordText = `Pos: (${crossing.x.toFixed(2)}, ${crossing.z.toFixed(2)}, EL.+${crossing.y.toFixed(2)}m)`;
+    const coordText = `(${crossing.x.toFixed(2)}, ${crossing.z.toFixed(2)}, EL.+${crossing.y.toFixed(2)}m)`;
     const sprite = this.createBillboardTextSprite(
       tagText,
       coordText,
-      "rgba(15, 23, 42, 0.90)",
+      "rgba(15, 23, 42, 0.68)",
       "#38bdf8",
       "#0284c7"
     );
-    sprite.scale.set(1.8, 0.45, 1);
-    sprite.position.set(crossing.x + norm.x * 0.15, crossing.y + 0.35, crossing.z + norm.z * 0.15);
+    sprite.scale.set(0.85, 0.21, 1);
+    sprite.position.set(crossing.x + norm.x * 0.28, crossing.y + 0.28, crossing.z + norm.z * 0.28);
     group.add(sprite);
 
     group.userData = {
@@ -2330,6 +2484,282 @@ export class Pdi3dGeometryFactory {
 
     return group;
   }
+
+  /**
+   * Crée un Té barré raclable API 6D avec barres guides internes anti-blocage de racleur
+   */
+  public createBarredTeeMesh(
+    position: THREE.Vector3,
+    runDir: THREE.Vector3,
+    branchDir: THREE.Vector3,
+    dn: number,
+    material: THREE.Material,
+    userData: Record<string, any> = {}
+  ): THREE.Object3D {
+    const group = new THREE.Group();
+    const dims = getPipeStandardDimensions(dn);
+    const pipeR = dims.odM / 2;
+    const mainLen = Math.max(0.28, pipeR * 5.2);
+    const branchLen = Math.max(0.16, pipeR * 3.1);
+
+    const rNorm = runDir.lengthSq() > 0.0001 ? runDir.clone().normalize() : new THREE.Vector3(1, 0, 0);
+    const bNorm = branchDir.lengthSq() > 0.0001 ? branchDir.clone().normalize() : new THREE.Vector3(0, 1, 0);
+
+    const mainMesh = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.05, pipeR * 1.05, mainLen, 28), material);
+    mainMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), rNorm);
+    mainMesh.castShadow = true;
+    group.add(mainMesh);
+
+    const branchMesh = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.02, pipeR * 1.02, branchLen, 28), material);
+    branchMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), bNorm);
+    branchMesh.position.copy(bNorm.clone().multiplyScalar(branchLen / 2));
+    branchMesh.castShadow = true;
+    group.add(branchMesh);
+
+    // Barres de guidage parallèles externes/affleurement symbolisant le té barré API 6D
+    const perp = new THREE.Vector3().crossVectors(rNorm, bNorm).normalize();
+    if (perp.lengthSq() > 0.01) {
+      for (const offset of [-0.45, 0, 0.45]) {
+        const bar = new THREE.Mesh(
+          new THREE.BoxGeometry(pipeR * 1.9, Math.max(0.01, pipeR * 0.14), Math.max(0.012, pipeR * 0.16)),
+          this.materials.equipmentYellowLever
+        );
+        bar.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), rNorm);
+        bar.position.copy(bNorm.clone().multiplyScalar(pipeR * 1.15)).addScaledVector(perp, offset * pipeR);
+        group.add(bar);
+      }
+    }
+
+    group.position.copy(position);
+    group.userData = { ...userData, isPdiEntity: true, entityType: "fitting", fittingType: "te_barre", dn };
+    return group;
+  }
+
+  /**
+   * Crée une croix 4 voies ASME B16.9
+   */
+  public createCrossMesh(
+    position: THREE.Vector3,
+    runDir: THREE.Vector3,
+    branchDir: THREE.Vector3,
+    dn: number,
+    material: THREE.Material,
+    userData: Record<string, any> = {}
+  ): THREE.Object3D {
+    const group = new THREE.Group();
+    const dims = getPipeStandardDimensions(dn);
+    const pipeR = dims.odM / 2;
+    const len = Math.max(0.28, pipeR * 5.2);
+    const rNorm = runDir.lengthSq() > 0.0001 ? runDir.clone().normalize() : new THREE.Vector3(1, 0, 0);
+    const bNorm = branchDir.lengthSq() > 0.0001 ? branchDir.clone().normalize() : new THREE.Vector3(0, 1, 0);
+
+    const runMesh = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.04, pipeR * 1.04, len, 28), material);
+    runMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), rNorm);
+    const crossMesh = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.04, pipeR * 1.04, len, 28), material);
+    crossMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), bNorm);
+    group.add(runMesh, crossMesh);
+    group.position.copy(position);
+    group.userData = { ...userData, isPdiEntity: true, entityType: "fitting", fittingType: "croix", dn };
+    return group;
+  }
+
+  /**
+   * Crée un piquage forgé MSS SP-97 (Weldolet / Sockolet / Threadolet) avec selle de renfort profilée
+   */
+  public createOletMesh(
+    position: THREE.Vector3,
+    runDir: THREE.Vector3,
+    branchDir: THREE.Vector3,
+    dn: number,
+    oletType: "weldolet" | "sockolet" | "threadolet",
+    material: THREE.Material,
+    userData: Record<string, any> = {}
+  ): THREE.Object3D {
+    const group = new THREE.Group();
+    const dims = getPipeStandardDimensions(dn);
+    const pipeR = dims.odM / 2;
+    const bNorm = branchDir.lengthSq() > 0.0001 ? branchDir.clone().normalize() : new THREE.Vector3(0, 1, 0);
+    const assembly = new THREE.Group();
+
+    // Base profilée (selle renforcée forgée MSS SP-97)
+    const saddleH = Math.max(0.055, pipeR * 0.9);
+    const baseCone = new THREE.Mesh(
+      new THREE.CylinderGeometry(pipeR * 0.65, pipeR * 1.28, saddleH, 24),
+      material
+    );
+    baseCone.position.y = pipeR * 0.72;
+    assembly.add(baseCone);
+
+    // Collerette supérieure spécifique (BW bevel vs SW/Thd hex collar)
+    if (oletType === "weldolet") {
+      const bevel = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 0.56, pipeR * 0.66, saddleH * 0.65, 24), this.materials.stainlessSteel);
+      bevel.position.y = pipeR * 0.72 + saddleH * 0.75;
+      assembly.add(bevel);
+    } else {
+      const collar = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 0.78, pipeR * 0.78, saddleH * 0.65, oletType === "threadolet" ? 6 : 20), this.materials.flangeBolts);
+      collar.position.y = pipeR * 0.72 + saddleH * 0.75;
+      assembly.add(collar);
+    }
+
+    assembly.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), bNorm);
+    group.add(assembly);
+    group.position.copy(position);
+    group.userData = { ...userData, isPdiEntity: true, entityType: "fitting", fittingType: oletType, dn };
+    return group;
+  }
+
+  /**
+   * Crée une lunette d'isolement Figure-8 (Spectacle Blind ASME B16.48)
+   */
+  public createSpectacleBlindMesh(
+    position: THREE.Vector3,
+    flowDir: THREE.Vector3,
+    dn: number,
+    material: THREE.Material,
+    userData: Record<string, any> = {}
+  ): THREE.Object3D {
+    const group = new THREE.Group();
+    const dims = getPipeStandardDimensions(dn);
+    const pipeR = dims.odM / 2;
+    const plateR = pipeR * 1.48;
+    const thick = Math.max(0.018, dims.odM * 0.14);
+    const assembly = new THREE.Group();
+
+    // Brides d'encadrement
+    const flg1 = new THREE.Mesh(new THREE.CylinderGeometry(plateR * 1.18, plateR * 1.18, 0.022, 28), material);
+    flg1.rotation.z = Math.PI / 2;
+    flg1.position.x = -thick * 1.25;
+    const flg2 = flg1.clone();
+    flg2.position.x = thick * 1.25;
+    assembly.add(flg1, flg2);
+
+    // Anneau ouvert (en ligne = passant)
+    const openRing = new THREE.Mesh(new THREE.TorusGeometry(pipeR * 1.15, thick * 0.45, 14, 28), this.materials.equipmentYellowLever);
+    openRing.rotation.y = Math.PI / 2;
+    assembly.add(openRing);
+
+    // Pont de liaison (tie bar)
+    const web = new THREE.Mesh(new THREE.BoxGeometry(thick, plateR * 1.4, plateR * 0.45), this.materials.equipmentYellowLever);
+    web.position.y = plateR * 1.3;
+    assembly.add(web);
+
+    // Disque plein supérieur (en attente)
+    const blindDisc = new THREE.Mesh(new THREE.CylinderGeometry(plateR, plateR, thick, 28), this.materials.equipmentYellowLever);
+    blindDisc.rotation.z = Math.PI / 2;
+    blindDisc.position.y = plateR * 2.25;
+    assembly.add(blindDisc);
+
+    const norm = flowDir.lengthSq() > 0.0001 ? flowDir.clone().normalize() : new THREE.Vector3(1, 0, 0);
+    assembly.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), norm);
+    assembly.position.copy(position);
+    group.add(assembly);
+    group.userData = { ...userData, isPdiEntity: true, entityType: "fitting", fittingType: "lunette_isolement", dn };
+    return group;
+  }
+
+  /**
+   * Crée un compensateur de dilatation à soufflet métallique inox EJMA avec tirants
+   */
+  public createExpansionJointMesh(
+    position: THREE.Vector3,
+    flowDir: THREE.Vector3,
+    dn: number,
+    material: THREE.Material,
+    userData: Record<string, any> = {}
+  ): THREE.Object3D {
+    const group = new THREE.Group();
+    const dims = getPipeStandardDimensions(dn);
+    const pipeR = dims.odM / 2;
+    const totalLen = Math.max(0.24, dims.odM * 2.4);
+    const assembly = new THREE.Group();
+
+    const flgR = pipeR * 1.75;
+    const flg1 = new THREE.Mesh(new THREE.CylinderGeometry(flgR, flgR, 0.024, 28), material);
+    flg1.rotation.z = Math.PI / 2;
+    flg1.position.x = -totalLen / 2;
+    const flg2 = flg1.clone();
+    flg2.position.x = totalLen / 2;
+    assembly.add(flg1, flg2);
+
+    // Convolutions du soufflet inox
+    const waves = 6;
+    for (let i = 0; i < waves; i++) {
+      const wx = -totalLen * 0.36 + (i / (waves - 1)) * totalLen * 0.72;
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(pipeR * 1.28, Math.max(0.014, pipeR * 0.16), 12, 28),
+        this.materials.stainlessSteel
+      );
+      ring.rotation.y = Math.PI / 2;
+      ring.position.x = wx;
+      assembly.add(ring);
+    }
+
+    // 4 tirants de contrôle longitudinaux
+    for (let k = 0; k < 4; k++) {
+      const ang = (k * Math.PI) / 2 + Math.PI / 4;
+      const tie = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, totalLen * 1.12, 8), this.materials.flangeBolts);
+      tie.rotation.z = Math.PI / 2;
+      tie.position.set(0, Math.sin(ang) * flgR * 0.85, Math.cos(ang) * flgR * 0.85);
+      assembly.add(tie);
+    }
+
+    const norm = flowDir.lengthSq() > 0.0001 ? flowDir.clone().normalize() : new THREE.Vector3(1, 0, 0);
+    assembly.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), norm);
+    assembly.position.copy(position);
+    group.add(assembly);
+    group.userData = { ...userData, isPdiEntity: true, entityType: "fitting", fittingType: "compensateur_dilatation", dn };
+    return group;
+  }
+
+  /**
+   * Crée un débitmètre industriel en ligne (Coriolis / Électromagnétique ISO 5167) avec afficheur
+   */
+  public createFlowmeterMesh(
+    position: THREE.Vector3,
+    flowDir: THREE.Vector3,
+    dn: number,
+    material: THREE.Material,
+    userData: Record<string, any> = {}
+  ): THREE.Object3D {
+    const group = new THREE.Group();
+    const dims = getPipeStandardDimensions(dn);
+    const pipeR = dims.odM / 2;
+    const bodyLen = Math.max(0.24, dims.odM * 2.4);
+    const assembly = new THREE.Group();
+
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 1.38, pipeR * 1.38, bodyLen * 0.82, 28), this.materials.equipmentMotor);
+    body.rotation.z = Math.PI / 2;
+    body.castShadow = true;
+    assembly.add(body);
+
+    const flgR = pipeR * 1.78;
+    const f1 = new THREE.Mesh(new THREE.CylinderGeometry(flgR, flgR, 0.024, 28), material);
+    f1.rotation.z = Math.PI / 2;
+    f1.position.x = -bodyLen * 0.45;
+    const f2 = f1.clone();
+    f2.position.x = bodyLen * 0.45;
+    assembly.add(f1, f2);
+
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(pipeR * 0.25, pipeR * 0.25, pipeR * 1.5, 16), this.materials.stainlessSteel);
+    neck.position.y = pipeR * 1.75;
+    assembly.add(neck);
+
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.11, 0.09), this.materials.equipmentMotor);
+    head.position.y = pipeR * 2.75;
+    assembly.add(head);
+
+    const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.08, 0.055), this.materials.gaugeDial);
+    screen.position.set(0, pipeR * 2.75, 0.047);
+    assembly.add(screen);
+
+    const norm = flowDir.lengthSq() > 0.0001 ? flowDir.clone().normalize() : new THREE.Vector3(1, 0, 0);
+    assembly.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), norm);
+    assembly.position.copy(position);
+    group.add(assembly);
+    group.userData = { ...userData, isPdiEntity: true, entityType: "fitting", fittingType: "debitmetre", dn };
+    return group;
+  }
 }
+
 
 
