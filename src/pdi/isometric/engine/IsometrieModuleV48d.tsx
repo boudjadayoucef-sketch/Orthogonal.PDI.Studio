@@ -1422,6 +1422,106 @@ export function extractEditorStateFromSnapshot(snapshot: IsoProjectFileV474) {
   };
 }
 
+/**
+ * LOT P0-1 R2.2 FIX-02 R2 (FIX-VAL-01) — Conversion pure partagée entre
+ * l'état restauré par applyProjectSnapshot() et buildProjectFileV474FromState().
+ */
+export function buildPersistableEditorStateFromRestored(params: {
+  restored: ReturnType<typeof extractEditorStateFromSnapshot>;
+  ownerUid: string;
+  currentSpools?: IsoProjectFileV474["model"]["spools"];
+  currentWelds?: IsoProjectFileV474["model"]["welds"];
+  overrides?: Partial<IsoPersistableEditorState>;
+}): IsoPersistableEditorState {
+  const { restored, ownerUid, currentSpools, currentWelds, overrides } = params;
+  return {
+    projectId: restored.projectId,
+    ownerUid: ownerUid || "",
+    projectName: restored.projectName,
+    wilaya: restored.wilaya,
+    pressDesign: restored.pressDesign,
+    createdAt: restored.createdAt,
+    unitSystem: restored.unitSystem,
+    projectSetup: restored.projectSetup
+      ? cloneProjectSetup(restored.projectSetup)
+      : cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP),
+    ...(restored.demoOrigin ? { demoOrigin: { ...restored.demoOrigin } } : {}),
+    lines: restored.lines,
+    nodes: restored.nodes,
+    segments: restored.segments,
+    dimensions: restored.dimensions,
+    supports: restored.supports,
+    spools: Array.isArray(currentSpools) ? currentSpools : [],
+    welds: Array.isArray(currentWelds) ? currentWelds : [],
+    weldOverrides: restored.weldOverrides,
+    cad2dLayers: restored.cad2dLayers,
+    cad2dEntities: restored.cad2dEntities,
+    envelope: restored.envelope
+      ? { ...DEFAULT_ENVELOPE_3D, ...restored.envelope }
+      : { ...DEFAULT_ENVELOPE_3D },
+    showGrid: restored.showGrid,
+    showDimensions: restored.showDimensions,
+    showPipeLabels: restored.showPipeLabels,
+    showLabels: restored.showLabels,
+    showWelds: restored.showWelds,
+    isoSnapStep: restored.isoSnapStep,
+    viewport: { ...restored.viewport },
+    workspaceVisualStyle: restored.workspaceVisualStyle
+      ? { ...restored.workspaceVisualStyle }
+      : { ...DEFAULT_WORKSPACE_VISUAL_STYLE },
+    tagDisplay: restored.tagDisplay !== null ? restored.tagDisplay : false,
+    ...overrides,
+  };
+}
+
+/**
+ * LOT P0-1 R2.2 FIX-02 R2 (FIX-VAL-01) — Chemin commun de restauration depuis le stockage
+ * local utilisé directement par le useEffect de récupération d'IsometrieModule.
+ */
+export function recoverAndAlignSnapshotFromRaw(params: {
+  raw: string;
+  userUid: string;
+  activeProjectKey: string;
+}): IsoProjectFileV474 | null {
+  const { raw, userUid, activeProjectKey } = params;
+  const migrated = migrateProjectFileV474(JSON.parse(raw), userUid);
+  if (migrated.project.ownerUid !== userUid) {
+    throw new Error("Archive appartenant à un autre profil");
+  }
+  if (!hasPersistableProjectContent(migrated)) {
+    return null;
+  }
+  return alignLegacyRecoveredSnapshotToProjectSlot(migrated, activeProjectKey, userUid);
+}
+
+/**
+ * LOT P0-1 R2.2 FIX-02 R2 (FIX-VAL-01) — Hydratation partagée avec applyProjectSnapshot() :
+ * valide/extrait l'état via extractEditorStateFromSnapshot, invoque le callback d'application
+ * (setters React côté composant) puis construit l'état persistable canonique.
+ */
+export function hydrateEditorStateFromSnapshot(
+  snapshot: IsoProjectFileV474,
+  options?: {
+    ownerUid?: string;
+    onApplyRestored?: (restored: ReturnType<typeof extractEditorStateFromSnapshot>) => void;
+  }
+): {
+  restored: ReturnType<typeof extractEditorStateFromSnapshot>;
+  editorState: IsoPersistableEditorState;
+} {
+  const restored = extractEditorStateFromSnapshot(snapshot);
+  if (options?.onApplyRestored) {
+    options.onApplyRestored(restored);
+  }
+  const editorState = buildPersistableEditorStateFromRestored({
+    restored,
+    ownerUid: options?.ownerUid ?? snapshot.project.ownerUid,
+    currentSpools: snapshot.model.spools,
+    currentWelds: snapshot.model.welds,
+  });
+  return { restored, editorState };
+}
+
 export type ImportedProjectIdStatus = "valid" | "missing" | "invalid";
 
 export interface ValidatedJsonProjectImportPayload {
@@ -9234,59 +9334,63 @@ function IsometrieModule(props: IsometrieModuleProps) {
     });
 
   const applyProjectSnapshot = (snapshot: IsoProjectFileV474, label: string) => {
-    const restored = extractEditorStateFromSnapshot(snapshot);
     historyBusyRef.current = true;
-    setNodesRaw(restored.nodes);
-    setSegmentsRaw(restored.segments);
-    setLinesRaw(restored.lines);
-    setDimensionsRaw(restored.dimensions);
-    setSupportsRaw(restored.supports);
-    setWeldOverrides(restored.weldOverrides);
-    setSelectedSupportId(null);
-    setCad2dLayersRaw(restored.cad2dLayers);
-    setCad2dEntitiesRaw(restored.cad2dEntities);
-    setSelectedCad2dIds([]);
-    projectIdRef.current = restored.projectId;
-    projectCreatedAtRef.current = restored.createdAt;
-    demoOriginRef.current = restored.demoOrigin || null;
-    setProjectName(restored.projectName);
-    setWilaya(restored.wilaya);
-    setPressDesign(restored.pressDesign);
-    setUnitSystem(restored.unitSystem);
-    if (restored.projectSetup) {
-      setProjectSetup(restored.projectSetup);
-      if (userUid && restored.projectId === activeProjectKey) {
-        writeGuardedScopedProjectSetup({
-          userUid,
-          activeProjectKey,
-          engineProjectIdRef: restored.projectId,
-          snapshotProjectId: restored.projectId,
-          setup: restored.projectSetup,
-        });
-      }
-    }
-    if (restored.envelope) {
-      skipNextEnvelopePresetEffectRef.current = true;
-      setEnvelopeActive(restored.envelope.active);
-      setEnvelopeLength(restored.envelope.length);
-      setEnvelopeWidth(restored.envelope.width);
-      setEnvelopeHeight(restored.envelope.height);
-      setEnvelopeX(restored.envelope.x);
-      setEnvelopeY(restored.envelope.y);
-      setEnvelopeZ(restored.envelope.z);
-      if (typeof restored.envelope.wireframe === "boolean") setEnvelopeWireframe(restored.envelope.wireframe);
-      if (typeof restored.envelope.opacity === "number") setEnvelopeOpacity(restored.envelope.opacity);
-      if (typeof restored.envelope.preset === "string") setEnvelopePreset(restored.envelope.preset);
-    }
-    setShowGrid(restored.showGrid);
-    setShowDimensions(restored.showDimensions);
-    setShowPipeLabels(restored.showPipeLabels);
-    setShowLabels(restored.showLabels);
-    setShowWelds(restored.showWelds);
-    setIsoSnapStep(restored.isoSnapStep);
-    setViewport(restored.viewport);
-    if (restored.workspaceVisualStyle) setWorkspaceVisualStyle(restored.workspaceVisualStyle);
-    if (restored.tagDisplay !== null) setTagDisplay(restored.tagDisplay);
+    hydrateEditorStateFromSnapshot(snapshot, {
+      ownerUid: userUid || "",
+      onApplyRestored: (restored) => {
+        setNodesRaw(restored.nodes);
+        setSegmentsRaw(restored.segments);
+        setLinesRaw(restored.lines);
+        setDimensionsRaw(restored.dimensions);
+        setSupportsRaw(restored.supports);
+        setWeldOverrides(restored.weldOverrides);
+        setSelectedSupportId(null);
+        setCad2dLayersRaw(restored.cad2dLayers);
+        setCad2dEntitiesRaw(restored.cad2dEntities);
+        setSelectedCad2dIds([]);
+        projectIdRef.current = restored.projectId;
+        projectCreatedAtRef.current = restored.createdAt;
+        demoOriginRef.current = restored.demoOrigin || null;
+        setProjectName(restored.projectName);
+        setWilaya(restored.wilaya);
+        setPressDesign(restored.pressDesign);
+        setUnitSystem(restored.unitSystem);
+        if (restored.projectSetup) {
+          setProjectSetup(restored.projectSetup);
+          if (userUid && restored.projectId === activeProjectKey) {
+            writeGuardedScopedProjectSetup({
+              userUid,
+              activeProjectKey,
+              engineProjectIdRef: restored.projectId,
+              snapshotProjectId: restored.projectId,
+              setup: restored.projectSetup,
+            });
+          }
+        }
+        if (restored.envelope) {
+          skipNextEnvelopePresetEffectRef.current = true;
+          setEnvelopeActive(restored.envelope.active);
+          setEnvelopeLength(restored.envelope.length);
+          setEnvelopeWidth(restored.envelope.width);
+          setEnvelopeHeight(restored.envelope.height);
+          setEnvelopeX(restored.envelope.x);
+          setEnvelopeY(restored.envelope.y);
+          setEnvelopeZ(restored.envelope.z);
+          if (typeof restored.envelope.wireframe === "boolean") setEnvelopeWireframe(restored.envelope.wireframe);
+          if (typeof restored.envelope.opacity === "number") setEnvelopeOpacity(restored.envelope.opacity);
+          if (typeof restored.envelope.preset === "string") setEnvelopePreset(restored.envelope.preset);
+        }
+        setShowGrid(restored.showGrid);
+        setShowDimensions(restored.showDimensions);
+        setShowPipeLabels(restored.showPipeLabels);
+        setShowLabels(restored.showLabels);
+        setShowWelds(restored.showWelds);
+        setIsoSnapStep(restored.isoSnapStep);
+        setViewport(restored.viewport);
+        if (restored.workspaceVisualStyle) setWorkspaceVisualStyle(restored.workspaceVisualStyle);
+        if (restored.tagDisplay !== null) setTagDisplay(restored.tagDisplay);
+      },
+    });
     clearSelection();
     setTimeout(() => { historyBusyRef.current = false; }, 0);
     setStatusMessage(label);
@@ -9542,15 +9646,15 @@ function IsometrieModule(props: IsometrieModuleProps) {
     const tryLoad=(raw:string|null,source:"current"|"previous"|"legacy",storageKey:string)=>{
       if(!raw)return null;
       try{
-        const migrated=migrateProjectFileV474(JSON.parse(raw),userUid);
-        if(migrated.project.ownerUid!==userUid)throw new Error("Archive appartenant à un autre profil");
-        // FIX P0-1.2 & P0-1.3 : un projet 2D-only (rectangle, entités 2D, supports, etc.) est valide et récupérable.
-        if(!hasPersistableProjectContent(migrated)){
+        const snapshot = recoverAndAlignSnapshotFromRaw({
+          raw,
+          userUid,
+          activeProjectKey,
+        });
+        if (!snapshot) {
           localStorage.removeItem(storageKey);
           return null;
         }
-        // LOT P0-1 R2.1.1 : alignement explicite d'une archive historique récupérée depuis SON propre slot scopé.
-        const snapshot = alignLegacyRecoveredSnapshotToProjectSlot(migrated, activeProjectKey, userUid);
         return {snapshot,source};
       }catch{
         invalidFound=true;

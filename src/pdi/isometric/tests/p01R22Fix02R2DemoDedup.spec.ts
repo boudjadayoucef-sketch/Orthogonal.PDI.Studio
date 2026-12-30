@@ -22,7 +22,9 @@ import {
   computeProjectPersistenceFingerprint,
   extractEditorStateFromSnapshot,
   flushProjectSnapshotToStorage,
+  hydrateEditorStateFromSnapshot,
   migrateProjectFileV474,
+  recoverAndAlignSnapshotFromRaw,
   validateAndPrepareJsonProjectImport,
   writeGuardedScopedProjectSetup,
   type DemoPresetKey,
@@ -242,9 +244,10 @@ function readStoredSnapshot(storage: Storage, uid: string, projectId: string): I
 }
 
 /**
- * Reproduit fidèlement le cycle complet du moteur :
- * extractEditorStateFromSnapshot -> applyProjectSnapshot (incluant viewport 6 clés)
- * -> buildProjectFileV474FromState -> flushProjectSnapshotToStorage.
+ * Exécute le véritable chemin commun de restauration/hydratation utilisé par le composant React
+ * IsometrieModule :
+ * recoverAndAlignSnapshotFromRaw (tryLoad) -> hydrateEditorStateFromSnapshot (applyProjectSnapshot)
+ * -> buildProjectFileV474FromState (buildProjectFileV474) -> flushProjectSnapshotToStorage (autosave).
  */
 function simulateEngineHydrateAndFlush(
   storage: Storage,
@@ -252,43 +255,29 @@ function simulateEngineHydrateAndFlush(
   projectId: string,
   overrides?: Partial<IsoPersistableEditorState>
 ): IsoProjectFileV474 {
-  const currentSnap = readStoredSnapshot(storage, uid, projectId);
-  const restored = extractEditorStateFromSnapshot(currentSnap);
-  const rebuilt = buildProjectFileV474FromState({
-    projectId: restored.projectId,
+  const keys = buildIsometricAutosaveKeys(uid, projectId, PROD_ENV);
+  const raw = storage.getItem(keys.current);
+  expect(raw).not.toBeNull();
+  const recovered = recoverAndAlignSnapshotFromRaw({
+    raw: raw!,
+    userUid: uid,
+    activeProjectKey: projectId,
+  });
+  expect(recovered).not.toBeNull();
+  let appliedRestored: ReturnType<typeof extractEditorStateFromSnapshot> | null = null;
+  const { editorState } = hydrateEditorStateFromSnapshot(recovered!, {
     ownerUid: uid,
-    projectName: restored.projectName,
-    wilaya: restored.wilaya,
-    pressDesign: restored.pressDesign,
-    createdAt: restored.createdAt,
+    onApplyRestored: (restored) => {
+      appliedRestored = restored;
+    },
+  });
+  expect(appliedRestored).not.toBeNull();
+  const rebuilt = buildProjectFileV474FromState({
+    ...editorState,
     updatedAt: "2026-02-15T12:34:56.000Z",
-    unitSystem: restored.unitSystem,
-    projectSetup: restored.projectSetup || cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP),
-    demoOrigin: restored.demoOrigin || undefined,
-    lines: restored.lines,
-    nodes: restored.nodes,
-    segments: restored.segments,
-    dimensions: restored.dimensions,
-    supports: restored.supports,
-    spools: currentSnap.model.spools || [],
-    welds: currentSnap.model.welds || [],
-    weldOverrides: restored.weldOverrides,
-    cad2dLayers: restored.cad2dLayers,
-    cad2dEntities: restored.cad2dEntities,
-    envelope: restored.envelope || { ...DEFAULT_ENVELOPE_3D },
-    showGrid: restored.showGrid,
-    showDimensions: restored.showDimensions,
-    showPipeLabels: restored.showPipeLabels,
-    showLabels: restored.showLabels,
-    showWelds: restored.showWelds,
-    isoSnapStep: restored.isoSnapStep,
-    viewport: restored.viewport,
-    workspaceVisualStyle: restored.workspaceVisualStyle || { ...DEFAULT_WORKSPACE_VISUAL_STYLE },
-    tagDisplay: restored.tagDisplay ?? false,
     ...overrides,
   });
 
-  const keys = buildIsometricAutosaveKeys(uid, projectId, PROD_ENV);
   const flushRes = flushProjectSnapshotToStorage({
     snapshot: rebuilt,
     currentKey: keys.current,
@@ -968,5 +957,483 @@ describe("P0-1 R2.2 FIX-02 R2 — Identité métier et déduplication des Démos
     expect(rFailReact.rollbackOk).toBe(true);
     expect(memoryStorage.getItem(tabsKey)).toBe(tabsBeforeFailReact);
     expect(memoryStorage.getItem(activeTabKey)).toBe(activeBeforeFailReact);
+  });
+});
+
+describe("P0-1 R2.2 FIX-02 R2 — Validation ciblée et sécurisation (VAL-01..10)", () => {
+  let memoryStorage: MemoryStorage;
+
+  beforeEach(() => {
+    memoryStorage = new MemoryStorage();
+    vi.stubGlobal("localStorage", memoryStorage);
+    vi.stubGlobal("window", { localStorage: memoryStorage });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("VAL-01 — Hydratation réelle partagée : recoverAndAlignSnapshotFromRaw -> hydrateEditorStateFromSnapshot -> buildProjectFileV474FromState -> autosave -> réouverture", () => {
+    const engineSrc = fs.readFileSync(
+      path.resolve("src/pdi/isometric/engine/IsometrieModuleV48d.tsx"),
+      "utf8"
+    );
+    expect(engineSrc).toContain("hydrateEditorStateFromSnapshot(snapshot,");
+    expect(engineSrc).toContain("recoverAndAlignSnapshotFromRaw({");
+
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const open1 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const r1 = orchestrateMultiProjectPreparedProject({
+      payload: { ...open1.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(r1.ok).toBe(true);
+    const demoId = r1.targetProjectId!;
+
+    // Passe par le véritable chemin partagé de récupération + hydratation + sérialisation + autosave
+    const flushed = simulateEngineHydrateAndFlush(memoryStorage, UID_A, demoId);
+    expect(flushed.project.demoOrigin?.sourceDemoId).toBe(H2_01_DEMO_ID);
+    expect(flushed.workspace.viewport).toEqual(DEFAULT_ISO_VIEWPORT);
+
+    const open2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const r2 = orchestrateMultiProjectPreparedProject({
+      payload: { ...open2.prepared, flushActiveProject: () => ({ ok: true, skipped: true, fingerprint: "" }) },
+      ownerUid: UID_A,
+      workspaceTabs: r1.nextTabs,
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(r2.ok).toBe(true);
+    expect(r2.action).toBe("reactivated_existing_tab");
+    expect(r2.alreadyModified).toBe(false);
+    expect(r2.nextTabs).toHaveLength(2);
+    expect(r2.targetProjectId).toBe(demoId);
+  });
+
+  it("VAL-02 — Modification viewport (zoom, panX, panY, yaw, pitch) via le chemin commun de restauration puis réouverture sans doublon", () => {
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const open1 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const r1 = orchestrateMultiProjectPreparedProject({
+      payload: { ...open1.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    const movedViewport = {
+      zoom: 1.92,
+      panX: -64,
+      panY: 118,
+      viewMode: "orbit3d",
+      yaw: 1.15,
+      pitch: 0.33,
+    };
+    simulateEngineHydrateAndFlush(memoryStorage, UID_A, r1.targetProjectId!, {
+      viewport: movedViewport,
+    });
+
+    const open2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const r2 = orchestrateMultiProjectPreparedProject({
+      payload: { ...open2.prepared, flushActiveProject: () => ({ ok: true, skipped: true, fingerprint: "" }) },
+      ownerUid: UID_A,
+      workspaceTabs: r1.nextTabs,
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(r2.ok).toBe(true);
+    expect(r2.action).toBe("reactivated_existing_tab");
+    expect(r2.nextTabs).toHaveLength(2);
+    expect(readStoredSnapshot(memoryStorage, UID_A, r1.targetProjectId!).workspace.viewport).toEqual(
+      movedViewport
+    );
+  });
+
+  it("VAL-03 — Conservation des modifications métier utilisateur sur un Demo authentique avec demoOrigin", () => {
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const open1 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const r1 = orchestrateMultiProjectPreparedProject({
+      payload: { ...open1.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    const snapBefore = readStoredSnapshot(memoryStorage, UID_A, r1.targetProjectId!);
+    const modifiedSegments = snapBefore.model.segments.map((s, idx) =>
+      idx === 0 ? { ...s, dn: 250 } : s
+    );
+    simulateEngineHydrateAndFlush(memoryStorage, UID_A, r1.targetProjectId!, {
+      projectName: "[H2-01] Révision ingénieur",
+      pressDesign: 410,
+      segments: modifiedSegments,
+    });
+
+    const open2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const r2 = orchestrateMultiProjectPreparedProject({
+      payload: { ...open2.prepared, flushActiveProject: () => ({ ok: true, skipped: true, fingerprint: "" }) },
+      ownerUid: UID_A,
+      workspaceTabs: r1.nextTabs,
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(r2.ok).toBe(true);
+    expect(r2.action).toBe("reactivated_existing_tab");
+    expect(r2.alreadyModified).toBe(true);
+    expect(r2.nextTabs).toHaveLength(2);
+    const preserved = readStoredSnapshot(memoryStorage, UID_A, r1.targetProjectId!);
+    expect(preserved.project.name).toBe("[H2-01] Révision ingénieur");
+    expect(preserved.project.pressDesign).toBe(410);
+    expect(preserved.model.segments[0].dn).toBe(250);
+    expect(preserved.project.demoOrigin?.sourceDemoId).toBe(H2_01_DEMO_ID);
+  });
+
+  it("VAL-04 — Ancien onglet portant le même canonicalProjectId sans demoOrigin et empreinte strictement identique : reconnu sans écraser ni attribuer demoOrigin", () => {
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const openH2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const canonicalId = openH2.prepared.snapshot.project.id;
+    const { demoOrigin: _strip, ...projectWithoutOrigin } = openH2.prepared.snapshot.project;
+    const historicalSameIdSnap: IsoProjectFileV474 = {
+      ...openH2.prepared.snapshot,
+      project: {
+        ...projectWithoutOrigin,
+        id: canonicalId,
+        ownerUid: UID_A,
+        updatedAt: "2025-12-01T08:00:00.000Z",
+      },
+      workspace: {
+        ...openH2.prepared.snapshot.workspace,
+        viewport: { zoom: 1.4, panX: 25, panY: -10 },
+      },
+    };
+    const keys = buildIsometricAutosaveKeys(UID_A, canonicalId, PROD_ENV);
+    const rawBefore = JSON.stringify(historicalSameIdSnap);
+    memoryStorage.setItem(keys.current, rawBefore);
+    const historicalTab: PdiWorkspaceTab = {
+      id: "tab_hist_canonical",
+      title: "Ancien titre quelconque",
+      module: "isometric",
+      projectId: canonicalId,
+      dirty: false,
+      createdAt: "2025-12-01T08:00:00.000Z",
+    };
+
+    const r = orchestrateMultiProjectPreparedProject({
+      payload: { ...openH2.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab, historicalTab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(r.ok).toBe(true);
+    expect(r.action).toBe("reactivated_existing_tab");
+    expect(r.alreadyModified).toBe(false);
+    expect(r.targetProjectId).toBe(canonicalId);
+    expect(r.targetTabId).toBe(historicalTab.id);
+    expect(r.nextTabs).toHaveLength(2);
+    // Zéro réécriture, zéro attribution arbitraire de demoOrigin dans le snapshot ou l'onglet
+    expect(memoryStorage.getItem(keys.current)).toBe(rawBefore);
+    expect(JSON.parse(memoryStorage.getItem(keys.current)!).project.demoOrigin).toBeUndefined();
+    expect(r.nextTabs.find((t) => t.id === historicalTab.id)?.demoOrigin).toBeUndefined();
+  });
+
+  it("VAL-05 — Ancien onglet portant le même canonicalProjectId sans demoOrigin et empreinte différente (même nom) : jamais reconnu comme Demo, zéro attribution d'origine", () => {
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const openH2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const canonicalId = openH2.prepared.snapshot.project.id;
+    const { demoOrigin: _strip, ...projectWithoutOrigin } = openH2.prepared.snapshot.project;
+    const divergedHistoricalSnap: IsoProjectFileV474 = {
+      ...openH2.prepared.snapshot,
+      project: {
+        ...projectWithoutOrigin,
+        id: canonicalId,
+        ownerUid: UID_A,
+        name: H2_01_TITLE, // Même nom exact, ne doit jamais suffire
+        pressDesign: 999,
+      },
+    };
+    const keys = buildIsometricAutosaveKeys(UID_A, canonicalId, PROD_ENV);
+    const rawBefore = JSON.stringify(divergedHistoricalSnap);
+    memoryStorage.setItem(keys.current, rawBefore);
+    const divergedTab: PdiWorkspaceTab = {
+      id: "tab_hist_diverged",
+      title: H2_01_TITLE,
+      module: "isometric",
+      projectId: canonicalId,
+      dirty: false,
+      createdAt: "2025-12-01T08:00:00.000Z",
+    };
+
+    const r = orchestrateMultiProjectPreparedProject({
+      payload: { ...openH2.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab, divergedTab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(r.ok).toBe(true);
+    expect(r.action).toBe("opened_copy_new_id");
+    expect(r.targetProjectId).not.toBe(canonicalId);
+    expect(r.nextTabs).toHaveLength(3);
+    expect(r.reason).toMatch(/sans origine démo et empreinte métier différente/i);
+    // Projet historique existant 100% intact et sans demoOrigin attribué
+    expect(memoryStorage.getItem(keys.current)).toBe(rawBefore);
+    expect(JSON.parse(memoryStorage.getItem(keys.current)!).project.demoOrigin).toBeUndefined();
+    expect(r.nextTabs.find((t) => t.id === divergedTab.id)?.demoOrigin).toBeUndefined();
+  });
+
+  it("VAL-06 — Collision d'identifiant entre Demo et projet utilisateur (ouvert ou fermé) : projet utilisateur intact, copie isolée pour la Demo", () => {
+    const openH2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const canonicalId = openH2.prepared.snapshot.project.id;
+
+    // 1. Projet utilisateur ouvert portant exactement canonicalId + même nom
+    const seededUserCollision = seedActiveUserProject(memoryStorage, UID_A, canonicalId, H2_01_TITLE);
+    const keys = buildIsometricAutosaveKeys(UID_A, canonicalId, PROD_ENV);
+    const rawUserBefore = memoryStorage.getItem(keys.current);
+
+    const rOpen = orchestrateMultiProjectPreparedProject({
+      payload: { ...openH2.prepared, flushActiveProject: seededUserCollision.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededUserCollision.tab],
+      activeTabId: seededUserCollision.tab.id,
+      activeProjectId: canonicalId,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(rOpen.ok).toBe(true);
+    expect(rOpen.action).toBe("opened_copy_new_id");
+    expect(rOpen.targetProjectId).not.toBe(canonicalId);
+    expect(memoryStorage.getItem(keys.current)).toBe(rawUserBefore);
+    expect(JSON.parse(memoryStorage.getItem(keys.current)!).project.demoOrigin).toBeUndefined();
+
+    // 2. Projet utilisateur fermé portant canonicalId -> copie isolée sans écrasement
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const rClosed = orchestrateMultiProjectPreparedProject({
+      payload: { ...openH2.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(rClosed.ok).toBe(true);
+    expect(rClosed.action).toBe("opened_copy_new_id");
+    expect(rClosed.targetProjectId).not.toBe(canonicalId);
+    expect(memoryStorage.getItem(keys.current)).toBe(rawUserBefore);
+  });
+
+  it("VAL-07 — Erreur de lecture ou JSON corrompu sur un snapshot historique sans demoOrigin : ni écrasement ni attribution d'origine", () => {
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const openH2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const canonicalId = openH2.prepared.snapshot.project.id;
+    const keys = buildIsometricAutosaveKeys(UID_A, canonicalId, PROD_ENV);
+    const histTab: PdiWorkspaceTab = {
+      id: "tab_hist_err",
+      title: H2_01_TITLE,
+      module: "isometric",
+      projectId: canonicalId,
+      dirty: false,
+      createdAt: "2025-12-01T08:00:00.000Z",
+    };
+
+    // JSON illisible
+    memoryStorage.setItem(keys.current, "{broken-historical-json");
+    const rInvalid = orchestrateMultiProjectPreparedProject({
+      payload: { ...openH2.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab, histTab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(rInvalid.ok).toBe(false);
+    expect(rInvalid.action).toBe("rejected");
+    expect(memoryStorage.getItem(keys.current)).toBe("{broken-historical-json");
+
+    // Erreur de lecture stockage
+    memoryStorage.failGetForKey = (k) => k === keys.current;
+    const rReadErr = orchestrateMultiProjectPreparedProject({
+      payload: { ...openH2.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab, histTab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    memoryStorage.failGetForKey = null;
+    expect(rReadErr.ok).toBe(false);
+    expect(rReadErr.action).toBe("rejected");
+    expect(memoryStorage.getItem(keys.current)).toBe("{broken-historical-json");
+  });
+
+  it("VAL-08 — Non-régression atomicité FIX-01 : rollback complet sur échec d'écriture index projets, onglets ou onglet actif", () => {
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(UID_A, PROD_ENV);
+    const indexKey = `pdi.projects.index.v1.user.${UID_A}`;
+    const openH2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+
+    for (const failKey of [indexKey, tabsKey, activeTabKey]) {
+      const before = memoryStorage.snapshot();
+      memoryStorage.failSetForKey = (k) => k === failKey;
+      const res = orchestrateMultiProjectPreparedProject({
+        payload: { ...openH2.prepared, flushActiveProject: seededA.flushActiveProject },
+        ownerUid: UID_A,
+        workspaceTabs: [seededA.tab],
+        activeTabId: seededA.tab.id,
+        activeProjectId: PROJECT_USER_A,
+        storage: memoryStorage,
+        env: PROD_ENV,
+      });
+      memoryStorage.failSetForKey = null;
+      expect(res.ok).toBe(false);
+      expect(res.rollbackOk).toBe(true);
+      expect(memoryStorage.snapshot()).toEqual(before);
+    }
+  });
+
+  it("VAL-09 — Non-régression import JSON R2.2 : un JSON sans demoOrigin conserve l'isolation et ne déduplique jamais contre une Demo", () => {
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const openH2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const rDemo = orchestrateMultiProjectPreparedProject({
+      payload: { ...openH2.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(rDemo.ok).toBe(true);
+
+    const { demoOrigin: _omit, ...projNoOrigin } = openH2.prepared.snapshot.project;
+    const jsonSnap: IsoProjectFileV474 = {
+      ...openH2.prepared.snapshot,
+      project: { ...projNoOrigin, id: "proj_json_val09" },
+    };
+    const jsonPrepared = validateAndPrepareJsonProjectImport({
+      rawContent: JSON.stringify(jsonSnap),
+      fileName: "json_val09.json",
+      effectiveUid: UID_A,
+    });
+    const rJson = orchestrateMultiProjectJsonImport({
+      payload: { ...jsonPrepared, flushActiveProject: () => ({ ok: true, skipped: true, fingerprint: "" }) },
+      ownerUid: UID_A,
+      workspaceTabs: rDemo.nextTabs,
+      activeTabId: rDemo.nextActiveTabId,
+      activeProjectId: rDemo.targetProjectId!,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+    expect(rJson.ok).toBe(true);
+    expect(rJson.action).toBe("opened_new_tab");
+    expect(rJson.targetProjectId).toBe("proj_json_val09");
+    expect(rJson.nextTabs).toHaveLength(3);
+  });
+
+  it("VAL-10 — Non-régression Demo distincts : H2-01, PR-02 et préset poste ouvrent chacun leur propre onglet isolé", () => {
+    const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
+    const h2 = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: H2_01_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const r1 = orchestrateMultiProjectPreparedProject({
+      payload: { ...h2.prepared, flushActiveProject: seededA.flushActiveProject },
+      ownerUid: UID_A,
+      workspaceTabs: [seededA.tab],
+      activeTabId: seededA.tab.id,
+      activeProjectId: PROJECT_USER_A,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+
+    const pr = buildValidatedDemoProjectImport({
+      request: { kind: "catalog", demoId: PR_02_DEMO_ID },
+      effectiveUid: UID_A,
+    });
+    const r2 = orchestrateMultiProjectPreparedProject({
+      payload: { ...pr.prepared, flushActiveProject: () => ({ ok: true, skipped: true, fingerprint: "" }) },
+      ownerUid: UID_A,
+      workspaceTabs: r1.nextTabs,
+      activeTabId: r1.nextActiveTabId,
+      activeProjectId: r1.targetProjectId!,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+
+    const poste = buildValidatedDemoProjectImport({
+      request: { kind: "preset", presetKey: "poste" },
+      effectiveUid: UID_A,
+    });
+    const r3 = orchestrateMultiProjectPreparedProject({
+      payload: { ...poste.prepared, flushActiveProject: () => ({ ok: true, skipped: true, fingerprint: "" }) },
+      ownerUid: UID_A,
+      workspaceTabs: r2.nextTabs,
+      activeTabId: r2.nextActiveTabId,
+      activeProjectId: r2.targetProjectId!,
+      storage: memoryStorage,
+      env: PROD_ENV,
+    });
+
+    expect(r1.ok && r2.ok && r3.ok).toBe(true);
+    expect(r3.nextTabs).toHaveLength(4);
+    const ids = new Set([PROJECT_USER_A, r1.targetProjectId, r2.targetProjectId, r3.targetProjectId]);
+    expect(ids.size).toBe(4);
   });
 });

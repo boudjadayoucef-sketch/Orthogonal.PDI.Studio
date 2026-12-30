@@ -993,11 +993,53 @@ export function orchestrateMultiProjectJsonImport(params: {
           reassignedProjectId = true;
           reason =
             "Conflit d'origine démo sur cet identifiant : copie créée avec un nouvel ID unique sans écrasement.";
+        } else if (!existingOrigin) {
+          // FIX-VAL-02 : onglet historique ou projet utilisateur sans demoOrigin portant le même canonicalProjectId.
+          // Reconnaissance autorisée UNIQUEMENT si l'empreinte métier canonique correspond strictement au Demo original,
+          // sans jamais écrire ni attribuer demoOrigin ni écraser les données existantes.
+          const existingModelFingerprint = computeCanonicalModelFingerprint(matchedDemoSlot.snapshot);
+          if (
+            hasPersistableProjectContent(payload.snapshot) &&
+            existingModelFingerprint === incomingModelFingerprint
+          ) {
+            return reactivateExistingTabAtomically({
+              targetTab: matchedDemoTab,
+              alreadyModified: false,
+              reactivationReason:
+                "Onglet historique sans origine démo reconnu par empreinte métier strictement identique — réactivé sans écrasement ni attribution d'origine.",
+            });
+          }
+
+          // Contenu divergent ou ambigu : ne jamais traiter ce projet comme une démo modifiée,
+          // ne jamais attribuer demoOrigin, ne jamais écraser -> copie isolée avec nouvel ID unique.
+          const allocation = allocateUnusedProjectId(
+            normalizedUid,
+            normalizedActiveProjectId,
+            baseTabs,
+            storage,
+            generateProjectId,
+            env,
+            params.maxIdAllocationAttempts,
+          );
+          if (!allocation.ok) {
+            return {
+              ok: false,
+              action: "rejected",
+              reason: allocation.reason,
+              nextTabs: workspaceTabs,
+              nextActiveTabId: activeTabId,
+            };
+          }
+          targetProjectId = allocation.projectId;
+          action = "opened_copy_new_id";
+          reassignedProjectId = true;
+          reason =
+            "Collision d'identifiant avec un projet existant sans origine démo et empreinte métier différente : copie créée avec un nouvel ID unique sans écrasement ni attribution d'origine.";
         } else {
           const existingModelFingerprint = computeCanonicalModelFingerprint(matchedDemoSlot.snapshot);
           const isDivergedFromBase =
-            Boolean(existingOrigin?.baseModelFingerprint) &&
-            existingModelFingerprint !== existingOrigin!.baseModelFingerprint;
+            Boolean(existingOrigin.baseModelFingerprint) &&
+            existingModelFingerprint !== existingOrigin.baseModelFingerprint;
           const isModified =
             existingModelFingerprint !== incomingModelFingerprint || isDivergedFromBase;
 
