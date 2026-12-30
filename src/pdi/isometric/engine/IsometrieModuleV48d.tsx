@@ -198,6 +198,7 @@ import {
   type IsoEnvelope3D,
   type IsoWorkspaceVisualStyle,
   type IsoProjectFileV474,
+  type PdiDemoOrigin,
   type IsoEquipmentType,
   type IsoPortRole,
   type IsoPort,
@@ -416,6 +417,38 @@ export const DEFAULT_WORKSPACE_VISUAL_STYLE: IsoWorkspaceVisualStyle = {
   defaultCadColor: "#E5E7EB",
   colorByService: false,
 };
+
+export const DEFAULT_ISO_VIEWPORT: IsoProjectFileV474["workspace"]["viewport"] = {
+  zoom: 1,
+  panX: 0,
+  panY: 0,
+  viewMode: "iso",
+  yaw: -Math.PI / 4,
+  pitch: Math.PI / 6,
+};
+
+export const PDI_DEMO_SOURCE_VERSION = "1.0.0";
+
+export function cloneDemoOrigin(raw: unknown): PdiDemoOrigin | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const candidate = raw as Record<string, unknown>;
+  const sourceType = candidate.sourceType;
+  if (sourceType !== "demo_catalog" && sourceType !== "demo_preset") return undefined;
+  const sourceDemoId = typeof candidate.sourceDemoId === "string" ? candidate.sourceDemoId.trim() : "";
+  const sourceVersion = typeof candidate.sourceVersion === "string" ? candidate.sourceVersion.trim() : "";
+  const canonicalProjectId = typeof candidate.canonicalProjectId === "string" ? candidate.canonicalProjectId.trim() : "";
+  const baseModelFingerprint = typeof candidate.baseModelFingerprint === "string" ? candidate.baseModelFingerprint : "";
+  if (!sourceDemoId || !sourceVersion || !canonicalProjectId || !baseModelFingerprint) {
+    return undefined;
+  }
+  return {
+    sourceType,
+    sourceDemoId,
+    sourceVersion,
+    canonicalProjectId,
+    baseModelFingerprint,
+  };
+}
 
 export function cloneProjectSetup(setup?: Partial<PdiProjectSetup> | null): PdiProjectSetup {
   const base = PDI_DEFAULT_PROJECT_SETUP;
@@ -730,6 +763,7 @@ export function migrateProjectFileV474(value: unknown, fallbackOwnerUid = ""): I
     updatedAt: _pua,
     unitSystem: _pus,
     projectSetup: _pps,
+    demoOrigin: _pdo,
     ...extraProjectFields
   } = sourceProject;
 
@@ -769,6 +803,7 @@ export function migrateProjectFileV474(value: unknown, fallbackOwnerUid = ""): I
       : undefined;
 
   const migratedVisualStyle = cloneWorkspaceVisualStyle(sourceWorkspace.workspaceVisualStyle);
+  const migratedDemoOrigin = cloneDemoOrigin(sourceProject.demoOrigin);
 
   return {
     schemaVersion: "4.7.4",
@@ -784,6 +819,7 @@ export function migrateProjectFileV474(value: unknown, fallbackOwnerUid = ""): I
       updatedAt: typeof sourceProject.updatedAt === "string" && sourceProject.updatedAt ? sourceProject.updatedAt : now,
       unitSystem: sourceProject.unitSystem === "imperial" ? "imperial" : "metric",
       ...(migratedProjectSetup ? { projectSetup: migratedProjectSetup } : {}),
+      ...(migratedDemoOrigin ? { demoOrigin: migratedDemoOrigin } : {}),
     },
     model: {
       ...extraModelFields,
@@ -823,6 +859,7 @@ export interface IsoPersistableEditorState {
   updatedAt?: string;
   unitSystem: UnitSystem;
   projectSetup: PdiProjectSetup;
+  demoOrigin?: PdiDemoOrigin;
   lines: PipingLine[];
   nodes: IsoNode[];
   segments: IsoSegment[];
@@ -847,6 +884,7 @@ export interface IsoPersistableEditorState {
 
 export function buildProjectFileV474FromState(state: IsoPersistableEditorState): IsoProjectFileV474 {
   const now = state.updatedAt || new Date().toISOString();
+  const validDemoOrigin = cloneDemoOrigin(state.demoOrigin);
   return {
     schemaVersion: "4.7.4",
     exportedAt: now,
@@ -860,6 +898,7 @@ export function buildProjectFileV474FromState(state: IsoPersistableEditorState):
       updatedAt: now,
       unitSystem: state.unitSystem === "imperial" ? "imperial" : "metric",
       projectSetup: cloneProjectSetup(state.projectSetup),
+      ...(validDemoOrigin ? { demoOrigin: validDemoOrigin } : {}),
     },
     model: {
       lines: state.lines.map((l) => ({ ...l })),
@@ -1337,6 +1376,7 @@ export function extractEditorStateFromSnapshot(snapshot: IsoProjectFileV474) {
     pressDesign: typeof snapshot.project.pressDesign === "number" && Number.isFinite(snapshot.project.pressDesign) ? snapshot.project.pressDesign : 40,
     unitSystem: (snapshot.project.unitSystem === "imperial" ? "imperial" : "metric") as UnitSystem,
     projectSetup: snapshot.project.projectSetup ? cloneProjectSetup(snapshot.project.projectSetup) : null,
+    demoOrigin: cloneDemoOrigin(snapshot.project.demoOrigin) || null,
     lines: snapshot.model.lines.map((l) => ({ ...l })),
     nodes: snapshot.model.nodes.map((n) => ({ ...n })),
     segments: snapshot.model.segments.map((s) => ({ ...s, fittings: Array.isArray(s.fittings) ? s.fittings.map((f) => ({ ...f })) : [] })),
@@ -1415,6 +1455,7 @@ export interface MultiProjectImportOutcome {
   targetProjectId?: string;
   targetTabId?: string;
   reassignedProjectId?: boolean;
+  alreadyModified?: boolean;
   reason?: string;
 }
 
@@ -1501,6 +1542,83 @@ export function computeCanonicalImportContentFingerprint(snapshot: IsoProjectFil
     model: normalizedModel,
     workspace: snapshot.workspace,
   });
+}
+
+function stableCanonicalSortValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stableCanonicalSortValue(item));
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      if (record[key] !== undefined) {
+        sorted[key] = stableCanonicalSortValue(record[key]);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/**
+ * LOT P0-1 R2.2 FIX-02 R2.3 — Empreinte canonique pure du MODÈLE MÉTIER d'un projet.
+ * Exclut strictement : id, ownerUid, createdAt, updatedAt, demoOrigin (provenance stockée à part)
+ * ainsi que l'intégralité de workspace (viewport: zoom, panX, panY, viewMode, yaw, pitch ;
+ * showGrid, showDimensions, showPipeLabels, showLabels, showWelds, isoSnapStep,
+ * workspaceVisualStyle, tagDisplay et toute préférence visuelle/caméra).
+ * Conserve : champs métier du projet (name, wilaya, pressDesign, unitSystem, projectSetup, etc.)
+ * et le modèle normalisé (lines, nodes, segments, dimensions, supports, spools, welds,
+ * weldOverrides, cad2d.layers, cad2d.entities, envelope et éventuels champs métier additionnels).
+ * NOTE : NE REMPLACE PAS computeProjectPersistenceFingerprint / persistenceFingerprint (autosave).
+ */
+export function computeCanonicalModelFingerprint(snapshot: IsoProjectFileV474): string {
+  const {
+    id: _id,
+    ownerUid: _owner,
+    createdAt: _created,
+    updatedAt: _updated,
+    demoOrigin: _demoOrigin,
+    projectSetup: rawSetup,
+    ...stableProjectFields
+  } = snapshot.project;
+
+  const normalizedModel = {
+    ...snapshot.model,
+    dimensions: Array.isArray(snapshot.model.dimensions)
+      ? snapshot.model.dimensions.map((d) => ({
+          ...d,
+          locked: typeof d.locked === "boolean" ? d.locked : false,
+        }))
+      : [],
+    supports: Array.isArray(snapshot.model.supports) ? snapshot.model.supports : [],
+    spools: Array.isArray(snapshot.model.spools) ? snapshot.model.spools : [],
+    welds: Array.isArray(snapshot.model.welds) ? snapshot.model.welds : [],
+    weldOverrides:
+      snapshot.model.weldOverrides && typeof snapshot.model.weldOverrides === "object"
+        ? snapshot.model.weldOverrides
+        : {},
+    cad2d: {
+      layers:
+        snapshot.model.cad2d?.layers && snapshot.model.cad2d.layers.length
+          ? snapshot.model.cad2d.layers
+          : DEFAULT_CAD2D_LAYERS,
+      entities: Array.isArray(snapshot.model.cad2d?.entities) ? snapshot.model.cad2d.entities : [],
+    },
+    envelope: snapshot.model.envelope
+      ? { ...DEFAULT_ENVELOPE_3D, ...snapshot.model.envelope }
+      : { ...DEFAULT_ENVELOPE_3D },
+  };
+
+  return JSON.stringify(
+    stableCanonicalSortValue({
+      project: {
+        ...stableProjectFields,
+        projectSetup: cloneProjectSetup(rawSetup),
+      },
+      model: normalizedModel,
+    })
+  );
 }
 
 /**
@@ -2172,7 +2290,7 @@ export function buildValidatedDemoProjectImport(params: {
     cad2dEntities: rawCad2dEntities,
   });
 
-  const snapshot = buildProjectFileV474FromState({
+  const baseSnapshot = buildProjectFileV474FromState({
     projectId: canonicalProjectId,
     ownerUid: normalizedUid,
     projectName,
@@ -2199,16 +2317,35 @@ export function buildValidatedDemoProjectImport(params: {
     showLabels: true,
     showWelds: true,
     isoSnapStep: 0.25,
-    viewport: { zoom: 1, panX: 0, panY: 0 },
+    viewport: { ...DEFAULT_ISO_VIEWPORT },
     workspaceVisualStyle: { ...DEFAULT_WORKSPACE_VISUAL_STYLE },
     tagDisplay: false,
   });
 
-  const prepared = validateAndPrepareJsonProjectImport({
-    rawContent: JSON.stringify(snapshot),
+  const preparedBase = validateAndPrepareJsonProjectImport({
+    rawContent: JSON.stringify(baseSnapshot),
     fileName,
     effectiveUid: normalizedUid,
   });
+
+  const baseModelFingerprint = computeCanonicalModelFingerprint(preparedBase.snapshot);
+  const demoOrigin: PdiDemoOrigin = {
+    sourceType: request.kind === "preset" ? "demo_preset" : "demo_catalog",
+    sourceDemoId: request.kind === "preset" ? request.presetKey : request.demoId,
+    sourceVersion: PDI_DEMO_SOURCE_VERSION,
+    canonicalProjectId,
+    baseModelFingerprint,
+  };
+  const prepared: Omit<ValidatedJsonProjectImportPayload, "flushActiveProject"> = {
+    ...preparedBase,
+    snapshot: {
+      ...preparedBase.snapshot,
+      project: {
+        ...preparedBase.snapshot.project,
+        demoOrigin,
+      },
+    },
+  };
 
   return { prepared, statusMessage, autocadPrompt };
 }
@@ -2276,6 +2413,7 @@ function IsometrieModule(props: IsometrieModuleProps) {
   activeProjectKeyRef.current = activeProjectKey;
   const mountedProjectKeyRef = useRef<string>(activeProjectKey);
   const projectCreatedAtRef = useRef(new Date().toISOString());
+  const demoOriginRef = useRef<PdiDemoOrigin | null>(null);
 
   // IMPORTANT: aucun P01/P02/P03 par défaut.
   const [nodes,setNodesRaw]=useState<IsoNode[]>([]);
@@ -2429,10 +2567,21 @@ function IsometrieModule(props: IsometrieModuleProps) {
   });
   const pipeStrokeScale = workspaceVisualStyle.pipeStrokeScale;
   const colorByService = workspaceVisualStyle.colorByService;
+  const persistGlobalWorkspaceVisualStyle = (next: IsoWorkspaceVisualStyle) => {
+    try { window.localStorage.setItem("pdi.workspaceVisualStyle.v1", JSON.stringify(next)); } catch {}
+    try { window.localStorage.setItem("pdi.pipeStrokeScale.v1", String(next.pipeStrokeScale)); } catch {}
+  };
+  const updateUserWorkspaceVisualStyle = (updater: (prev: IsoWorkspaceVisualStyle) => IsoWorkspaceVisualStyle) => {
+    setWorkspaceVisualStyle((prev) => {
+      const next = updater(prev);
+      persistGlobalWorkspaceVisualStyle(next);
+      return next;
+    });
+  };
   const setColorByService = (val: boolean | ((prev: boolean) => boolean)) => {
-    setWorkspaceVisualStyle(prev => ({
+    updateUserWorkspaceVisualStyle((prev) => ({
       ...prev,
-      colorByService: typeof val === "function" ? val(prev.colorByService) : val
+      colorByService: typeof val === "function" ? val(prev.colorByService) : val,
     }));
   };
   const [triangleMenuOpen, setTriangleMenuOpen] = useState(false);
@@ -2440,17 +2589,11 @@ function IsometrieModule(props: IsometrieModuleProps) {
   const [polygonSidesCount, setPolygonSidesCount] = useState(6);
   const [polygonSidesModalOpen, setPolygonSidesModalOpen] = useState(false);
   useEffect(() => {
-    try { window.localStorage.setItem("pdi.pipeStrokeScale.v1", String(pipeStrokeScale)); } catch {}
-  }, [pipeStrokeScale]);
-  useEffect(() => {
     try { window.localStorage.setItem("pdi.commandPromptHidden.v1", commandPromptHidden ? "1" : "0"); } catch {}
   }, [commandPromptHidden]);
   useEffect(() => {
     try { window.localStorage.setItem("pdi.keyboardShortcutsEnabled.v1", keyboardShortcutsEnabled ? "1" : "0"); } catch {}
   }, [keyboardShortcutsEnabled]);
-  useEffect(() => {
-    try { window.localStorage.setItem("pdi.workspaceVisualStyle.v1", JSON.stringify(workspaceVisualStyle)); } catch {}
-  }, [workspaceVisualStyle]);
 
   // FIX P0-1.5 : Project Setup PD&I strictement scopé par (userUid, activeProjectKey),
   // jamais partagé dans une clé globale `pdi.projectSetup.v1`.
@@ -2463,9 +2606,10 @@ function IsometrieModule(props: IsometrieModuleProps) {
     try { return window.localStorage.getItem("pdi.tagDisplay.v1") === "1"; } catch { return false; }
   });
   const [dataManagerOpen, setDataManagerOpen] = useState(false);
-  useEffect(() => {
-    try { window.localStorage.setItem("pdi.tagDisplay.v1", tagDisplay ? "1" : "0"); } catch {}
-  }, [tagDisplay]);
+  const updateUserTagDisplay = (next: boolean) => {
+    setTagDisplay(next);
+    try { window.localStorage.setItem("pdi.tagDisplay.v1", next ? "1" : "0"); } catch {}
+  };
   const projectSetupLoadedContextRef = useRef<string>(userUid ? `${userUid}::${activeProjectKey}` : "");
   useEffect(() => {
     setProjectSetup(readScopedProjectSetup(userUid, activeProjectKey));
@@ -2483,10 +2627,10 @@ function IsometrieModule(props: IsometrieModuleProps) {
   }, [userUid, activeProjectKey, projectSetup]);
 
   // PATCH 017Q4-A: Saisie native intégrée au Dispatcher Clavier Central Unifié (voir onGlobalKeyDown)
-  const setPipeStrokeScale = (value: number) => setWorkspaceVisualStyle((prev) => ({ ...prev, pipeStrokeScale: Math.min(3, Math.max(0.35, Number(value) || 1)) }));
-  const setCad2dStrokeScale = (value: number) => setWorkspaceVisualStyle((prev) => ({ ...prev, cad2dStrokeScale: Math.min(3, Math.max(0.35, Number(value) || 1)) }));
-  const setDefaultPipeColor = (value: string) => setWorkspaceVisualStyle((prev) => ({ ...prev, defaultPipeColor: value || prev.defaultPipeColor }));
-  const setDefaultCadColor = (value: string) => setWorkspaceVisualStyle((prev) => ({ ...prev, defaultCadColor: value || prev.defaultCadColor }));
+  const setPipeStrokeScale = (value: number) => updateUserWorkspaceVisualStyle((prev) => ({ ...prev, pipeStrokeScale: Math.min(3, Math.max(0.35, Number(value) || 1)) }));
+  const setCad2dStrokeScale = (value: number) => updateUserWorkspaceVisualStyle((prev) => ({ ...prev, cad2dStrokeScale: Math.min(3, Math.max(0.35, Number(value) || 1)) }));
+  const setDefaultPipeColor = (value: string) => updateUserWorkspaceVisualStyle((prev) => ({ ...prev, defaultPipeColor: value || prev.defaultPipeColor }));
+  const setDefaultCadColor = (value: string) => updateUserWorkspaceVisualStyle((prev) => ({ ...prev, defaultCadColor: value || prev.defaultCadColor }));
 
   const autocadCmdInputRef = useRef<HTMLInputElement>(null);
   const longPressTimeoutRef = useRef<any>(null);
@@ -5690,7 +5834,7 @@ function IsometrieModule(props: IsometrieModuleProps) {
       const on = ["on", "1", "oui", "true"].includes(arg);
       const off = ["off", "0", "non", "false"].includes(arg);
       const next = off ? false : on ? true : !tagDisplay;
-      setTagDisplay(next);
+      updateUserTagDisplay(next);
       setAutocadPrompt("AFFICHAGE DES TAGS : " + (next ? "ON" : "OFF") + ".");
       setStatusMessage("Tags sur le plan " + (next ? "affiches" : "masques"));
       return;
@@ -8703,7 +8847,11 @@ function IsometrieModule(props: IsometrieModuleProps) {
         return;
       }
       if (outcome.action === "reactivated_existing_tab") {
-        setStatusMessage("Onglet démo déjà ouvert — réactivé sans créer de doublon.");
+        setStatusMessage(
+          outcome.alreadyModified
+            ? outcome.reason || "Cette démo est déjà ouverte et contient des modifications utilisateur — onglet réactivé sans écrasement."
+            : "Onglet démo déjà ouvert — réactivé sans créer de doublon."
+        );
         setAutocadPrompt(okPrompt);
         return;
       }
@@ -9051,6 +9199,7 @@ function IsometrieModule(props: IsometrieModuleProps) {
       createdAt: projectCreatedAtRef.current,
       unitSystem,
       projectSetup,
+      demoOrigin: demoOriginRef.current || undefined,
       lines,
       nodes,
       segments,
@@ -9099,6 +9248,7 @@ function IsometrieModule(props: IsometrieModuleProps) {
     setSelectedCad2dIds([]);
     projectIdRef.current = restored.projectId;
     projectCreatedAtRef.current = restored.createdAt;
+    demoOriginRef.current = restored.demoOrigin || null;
     setProjectName(restored.projectName);
     setWilaya(restored.wilaya);
     setPressDesign(restored.pressDesign);
@@ -9174,6 +9324,7 @@ function IsometrieModule(props: IsometrieModuleProps) {
     setEnvelopePreset(DEFAULT_ENVELOPE_3D.preset || "skid_filtration");
     projectIdRef.current = activeProjectKey;
     projectCreatedAtRef.current = new Date().toISOString();
+    demoOriginRef.current = null;
     autosaveBaselineRef.current = null;
     clearSelection();
     setTimeout(() => { historyBusyRef.current = false; }, 0);

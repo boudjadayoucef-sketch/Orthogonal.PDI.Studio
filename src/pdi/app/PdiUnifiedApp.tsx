@@ -65,16 +65,19 @@ import { Folder, FolderOpen, Plus, X, Layers, FileText, Pin, Trash2, LayoutGrid,
 import PdiIsometricEditor from "../isometric/PdiIsometricEditor";
 import {
   buildScopedProjectSetupKey,
+  cloneDemoOrigin,
   cloneProjectSetup,
   computeCanonicalImportContentFingerprint,
+  computeCanonicalModelFingerprint,
   flushProjectSnapshotToStorage,
+  hasPersistableProjectContent,
   migrateProjectFileV474,
   writeGuardedScopedProjectSetup,
   type MultiProjectImportOutcome,
   type ValidatedJsonProjectImportPayload,
 } from "../isometric/engine/IsometrieModuleV48d";
 import { buildIsometricAutosaveKeys } from "../isometric/state/isometricIdentityMigration";
-import type { IsoProjectFileV474 } from "../isometric/types/isoGraphTypes";
+import type { IsoProjectFileV474, PdiDemoOrigin } from "../isometric/types/isoGraphTypes";
 const SketchToIsoModule = React.lazy(() =>
   import("../sketch/SketchToIsoModule").then((m) => ({ default: m.SketchToIsoModule }))
 );
@@ -146,7 +149,15 @@ import {
 } from "../../lib/clarityLifecycle";
 
 export type PdiModule = "home" | "isometric" | "drive" | "vision" | "sketch" | "cad" | "json" | "pdf" | "projects" | "assistant" | "profile" | "subscription" | "super_admin_console" | "license_keys";
-export type PdiWorkspaceTab = { id: string; title: string; module: PdiModule; projectId: string; dirty?: boolean; createdAt: string };
+export type PdiWorkspaceTab = {
+  id: string;
+  title: string;
+  module: PdiModule;
+  projectId: string;
+  dirty?: boolean;
+  createdAt: string;
+  demoOrigin?: PdiDemoOrigin;
+};
 
 // PATCH 004c : cle de session de l'etape publique.
 const PDI_STAGE_KEY = "pdi.stage.v4";
@@ -784,16 +795,103 @@ export function orchestrateMultiProjectJsonImport(params: {
   const { tabsKey, activeTabKey } = resolveScopedTabsStorageKeys(normalizedUid, env);
   const indexStorageKey = resolveProjectIndexStorageKey(env, normalizedUid);
 
-  // R22.4 + FIX-01.2 — Résolution d'identité et inspection stricte des emplacements existants
+  // R22.4 + FIX-01.2 + FIX-02 R2.4/R2.5 — Résolution d'identité et inspection stricte des emplacements existants
+  const incomingDemoOrigin = cloneDemoOrigin(payload.snapshot.project.demoOrigin);
+  const incomingModelFingerprint = incomingDemoOrigin
+    ? computeCanonicalModelFingerprint(payload.snapshot)
+    : null;
   const importedFingerprint = computeCanonicalImportContentFingerprint(payload.snapshot);
   const candidateSourceId =
     payload.sourceProjectIdStatus === "valid" && payload.sourceProjectId
       ? payload.sourceProjectId
       : null;
 
+  const isSameDemoOrigin = (a?: PdiDemoOrigin | null, b?: PdiDemoOrigin | null): boolean =>
+    Boolean(a && b && a.sourceType === b.sourceType && a.sourceDemoId === b.sourceDemoId);
+
+  const reactivateExistingTabAtomically = (paramsReactivate: {
+    targetTab: PdiWorkspaceTab;
+    alreadyModified?: boolean;
+    reactivationReason?: string;
+  }): OrchestratedMultiProjectImportResult => {
+    const capTabs = captureStorageKeyState(storage, tabsKey, protectedKeysA);
+    if (!capTabs.ok) {
+      return {
+        ok: false,
+        action: "rejected",
+        reason: `Réactivation impossible : ${capTabs.reason}`,
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+    const capActiveTab = captureStorageKeyState(storage, activeTabKey, protectedKeysA);
+    if (!capActiveTab.ok) {
+      return {
+        ok: false,
+        action: "rejected",
+        reason: `Réactivation impossible : ${capActiveTab.reason}`,
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+
+    const touchedReactivation: CapturedStorageEntry[] = [];
+    const writeTabsRes = writeAndVerifyStorageKey(
+      storage,
+      tabsKey,
+      JSON.stringify(baseTabs),
+      protectedKeysA,
+    );
+    if (!writeTabsRes.ok) {
+      return {
+        ok: false,
+        action: "rejected",
+        reason: `Échec de persistance de l'index des onglets lors de la réactivation : ${writeTabsRes.reason}`,
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+      };
+    }
+    touchedReactivation.push(capTabs.entry);
+
+    const writeActiveTabRes = writeAndVerifyStorageKey(
+      storage,
+      activeTabKey,
+      paramsReactivate.targetTab.id,
+      protectedKeysA,
+    );
+    if (!writeActiveTabRes.ok) {
+      const rollback = rollbackCapturedEntries(storage, touchedReactivation, protectedKeysA);
+      return {
+        ok: false,
+        action: "rejected",
+        reason: formatFailureWithRollback(
+          `Échec d'activation de l'onglet existant : ${writeActiveTabRes.reason}`,
+          rollback,
+        ),
+        nextTabs: workspaceTabs,
+        nextActiveTabId: activeTabId,
+        rollbackOk: rollback.ok,
+        rollbackFailedKeys: rollback.failedKeys.length ? rollback.failedKeys : undefined,
+      };
+    }
+
+    return {
+      ok: true,
+      action: "reactivated_existing_tab",
+      targetProjectId: paramsReactivate.targetTab.projectId,
+      targetTabId: paramsReactivate.targetTab.id,
+      reassignedProjectId: false,
+      ...(paramsReactivate.alreadyModified !== undefined ? { alreadyModified: paramsReactivate.alreadyModified } : {}),
+      ...(paramsReactivate.reactivationReason ? { reason: paramsReactivate.reactivationReason } : {}),
+      nextTabs: baseTabs,
+      nextActiveTabId: paramsReactivate.targetTab.id,
+    };
+  };
+
   let targetProjectId: string;
   let action: "opened_new_tab" | "reactivated_existing_tab" | "opened_copy_new_id";
   let reassignedProjectId = false;
+  let alreadyModified: boolean | undefined;
   let shouldPersistProjectData = true;
   let reason: string | undefined;
 
@@ -823,6 +921,257 @@ export function orchestrateMultiProjectJsonImport(params: {
       payload.sourceProjectIdStatus === "invalid"
         ? `Identifiant source invalide (${payload.rawSourceProjectId || ""}) remplacé par un nouvel ID unique.`
         : "Aucun identifiant source dans le JSON : nouvel ID unique généré.";
+  } else if (incomingDemoOrigin && incomingModelFingerprint !== null) {
+    // LOT P0-1 R2.2 FIX-02 R2.4 & R2.5 — Déduplication métier dédiée aux Démos & Exemples
+    const slotInspection = inspectStoredProjectSlot(storage, normalizedUid, candidateSourceId, env);
+
+    // 1. Recherche prioritaire par canonicalProjectId dans les onglets ouverts du même utilisateur
+    let matchedDemoTab: PdiWorkspaceTab | undefined = baseTabs.find(
+      (t) => t.projectId === candidateSourceId
+    );
+    let matchedDemoSlot: StoredProjectSlotInspection | null = matchedDemoTab ? slotInspection : null;
+
+    // 2. Recherche secondaire par provenance persistée (sourceType, sourceDemoId) dans les onglets ouverts
+    if (!matchedDemoTab) {
+      let metadataFallbackTab: PdiWorkspaceTab | undefined;
+      let metadataFallbackSlot: StoredProjectSlotInspection | null = null;
+      for (const tab of baseTabs) {
+        const tabSlot = inspectStoredProjectSlot(storage, normalizedUid, tab.projectId, env);
+        if (
+          tabSlot.status === "readable" &&
+          tabSlot.snapshot &&
+          tabSlot.snapshot.project.id === tab.projectId &&
+          tabSlot.snapshot.project.ownerUid === normalizedUid
+        ) {
+          const tabOrigin = cloneDemoOrigin(tabSlot.snapshot.project.demoOrigin);
+          if (isSameDemoOrigin(tabOrigin, incomingDemoOrigin)) {
+            matchedDemoTab = tab;
+            matchedDemoSlot = tabSlot;
+            break;
+          }
+        } else if (isSameDemoOrigin(cloneDemoOrigin(tab.demoOrigin), incomingDemoOrigin)) {
+          metadataFallbackTab = tab;
+          metadataFallbackSlot = tabSlot;
+        }
+      }
+      if (!matchedDemoTab && metadataFallbackTab) {
+        matchedDemoTab = metadataFallbackTab;
+        matchedDemoSlot = metadataFallbackSlot;
+      }
+    }
+
+    if (matchedDemoTab && matchedDemoSlot) {
+      if (
+        matchedDemoSlot.status === "readable" &&
+        matchedDemoSlot.snapshot &&
+        matchedDemoSlot.snapshot.project.id === matchedDemoTab.projectId &&
+        matchedDemoSlot.snapshot.project.ownerUid === normalizedUid
+      ) {
+        const existingOrigin = cloneDemoOrigin(matchedDemoSlot.snapshot.project.demoOrigin);
+        if (existingOrigin && !isSameDemoOrigin(existingOrigin, incomingDemoOrigin)) {
+          // Conflit d'origine sur le même ID : ne jamais écraser ni réactiver l'autre démo
+          const allocation = allocateUnusedProjectId(
+            normalizedUid,
+            normalizedActiveProjectId,
+            baseTabs,
+            storage,
+            generateProjectId,
+            env,
+            params.maxIdAllocationAttempts,
+          );
+          if (!allocation.ok) {
+            return {
+              ok: false,
+              action: "rejected",
+              reason: allocation.reason,
+              nextTabs: workspaceTabs,
+              nextActiveTabId: activeTabId,
+            };
+          }
+          targetProjectId = allocation.projectId;
+          action = "opened_copy_new_id";
+          reassignedProjectId = true;
+          reason =
+            "Conflit d'origine démo sur cet identifiant : copie créée avec un nouvel ID unique sans écrasement.";
+        } else {
+          const existingModelFingerprint = computeCanonicalModelFingerprint(matchedDemoSlot.snapshot);
+          const isDivergedFromBase =
+            Boolean(existingOrigin?.baseModelFingerprint) &&
+            existingModelFingerprint !== existingOrigin!.baseModelFingerprint;
+          const isModified =
+            existingModelFingerprint !== incomingModelFingerprint || isDivergedFromBase;
+
+          // Cas A (identique) & Cas B (modifié) : réactiver l'onglet existant sans jamais écraser
+          return reactivateExistingTabAtomically({
+            targetTab: matchedDemoTab,
+            alreadyModified: isModified,
+            reactivationReason: isModified
+              ? "Cette démo est déjà ouverte et contient des modifications utilisateur — onglet réactivé sans écrasement."
+              : undefined,
+          });
+        }
+      } else {
+        // Emplacement ouvert correspondant à cette démo mais illisible / owner_mismatch / erreur stockage
+        return {
+          ok: false,
+          action: "rejected",
+          reason:
+            matchedDemoSlot.reason ||
+            `Emplacement de la démo existante non réutilisable (${matchedDemoSlot.status}) : aucune réactivation ni écrasement.`,
+          nextTabs: workspaceTabs,
+          nextActiveTabId: activeTabId,
+        };
+      }
+    } else {
+      // 3. Compatibilité historique contrôlée (FIX-02 R2.5) :
+      // onglet ouvert sans demoOrigin, lisible, même ownerUid, modèle strictement identique.
+      const historicalMatches: PdiWorkspaceTab[] = [];
+      if (hasPersistableProjectContent(payload.snapshot)) {
+        for (const tab of baseTabs) {
+          const tabSlot = inspectStoredProjectSlot(storage, normalizedUid, tab.projectId, env);
+          if (
+            tabSlot.status !== "readable" ||
+            !tabSlot.snapshot ||
+            tabSlot.snapshot.project.id !== tab.projectId ||
+            tabSlot.snapshot.project.ownerUid !== normalizedUid
+          ) {
+            continue;
+          }
+          if (cloneDemoOrigin(tabSlot.snapshot.project.demoOrigin)) {
+            continue;
+          }
+          const existingModelFingerprint = computeCanonicalModelFingerprint(tabSlot.snapshot);
+          if (existingModelFingerprint === incomingModelFingerprint) {
+            historicalMatches.push(tab);
+          }
+        }
+      }
+
+      if (historicalMatches.length === 1) {
+        return reactivateExistingTabAtomically({
+          targetTab: historicalMatches[0],
+          alreadyModified: false,
+          reactivationReason:
+            "Onglet démo historique reconnu par empreinte métier identique — réactivé sans créer de doublon.",
+        });
+      }
+
+      if (historicalMatches.length > 1) {
+        return {
+          ok: false,
+          action: "rejected",
+          reason:
+            "Plusieurs onglets historiques identiques détectés sans origine démo : aucune fusion ni suppression automatique effectuée.",
+          nextTabs: workspaceTabs,
+          nextActiveTabId: activeTabId,
+        };
+      }
+
+      // Aucun onglet ouvert correspondant : vérifier l'emplacement canonique en stockage (fermé / absent / conflit)
+      if (slotInspection.status === "absent") {
+        const candidateKeys = buildIsometricAutosaveKeys(normalizedUid, candidateSourceId, env);
+        const candidateSetupKey = buildScopedProjectSetupKey(normalizedUid, candidateSourceId, env);
+        const setupCheck = inspectStorageKeyAbsence(storage, candidateSetupKey);
+        const prevCheck = inspectStorageKeyAbsence(storage, candidateKeys.previous);
+        if (!setupCheck.absent || !prevCheck.absent) {
+          const allocation = allocateUnusedProjectId(
+            normalizedUid,
+            normalizedActiveProjectId,
+            baseTabs,
+            storage,
+            generateProjectId,
+            env,
+            params.maxIdAllocationAttempts,
+          );
+          if (!allocation.ok) {
+            return {
+              ok: false,
+              action: "rejected",
+              reason: allocation.reason,
+              nextTabs: workspaceTabs,
+              nextActiveTabId: activeTabId,
+            };
+          }
+          targetProjectId = allocation.projectId;
+          action = "opened_copy_new_id";
+          reassignedProjectId = true;
+          reason = "Emplacement secondaire déjà occupé ou inaccessible : copie créée avec un nouvel ID unique.";
+        } else {
+          targetProjectId = candidateSourceId;
+          action = "opened_new_tab";
+        }
+      } else if (slotInspection.status === "readable" && slotInspection.snapshot) {
+        const existingOrigin = cloneDemoOrigin(slotInspection.snapshot.project.demoOrigin);
+        if (
+          slotInspection.snapshot.project.ownerUid === normalizedUid &&
+          isSameDemoOrigin(existingOrigin, incomingDemoOrigin)
+        ) {
+          const existingModelFingerprint = computeCanonicalModelFingerprint(slotInspection.snapshot);
+          const isModified =
+            existingModelFingerprint !== incomingModelFingerprint ||
+            (Boolean(existingOrigin?.baseModelFingerprint) &&
+              existingModelFingerprint !== existingOrigin!.baseModelFingerprint);
+          targetProjectId = candidateSourceId;
+          action = "opened_new_tab";
+          shouldPersistProjectData = false;
+          if (isModified) {
+            alreadyModified = true;
+            reason =
+              "Projet démo déjà enregistré avec des modifications utilisateur — rouvert sans écrasement.";
+          }
+        } else {
+          const allocation = allocateUnusedProjectId(
+            normalizedUid,
+            normalizedActiveProjectId,
+            baseTabs,
+            storage,
+            generateProjectId,
+            env,
+            params.maxIdAllocationAttempts,
+          );
+          if (!allocation.ok) {
+            return {
+              ok: false,
+              action: "rejected",
+              reason: allocation.reason,
+              nextTabs: workspaceTabs,
+              nextActiveTabId: activeTabId,
+            };
+          }
+          targetProjectId = allocation.projectId;
+          action = "opened_copy_new_id";
+          reassignedProjectId = true;
+          reason =
+            "Conflit avec un projet enregistré sur l'identifiant démo : copie créée avec un nouvel ID unique sans écrasement.";
+        }
+      } else {
+        // Emplacement existant mais invalid_json / owner_mismatch / storage_error / key_unavailable -> JAMAIS écraser ni réutiliser
+        const allocation = allocateUnusedProjectId(
+          normalizedUid,
+          normalizedActiveProjectId,
+          baseTabs,
+          storage,
+          generateProjectId,
+          env,
+          params.maxIdAllocationAttempts,
+        );
+        if (!allocation.ok) {
+          return {
+            ok: false,
+            action: "rejected",
+            reason: `${slotInspection.reason || "Emplacement existant occupé ou inaccessible."} ${allocation.reason}`,
+            nextTabs: workspaceTabs,
+            nextActiveTabId: activeTabId,
+          };
+        }
+        targetProjectId = allocation.projectId;
+        action = "opened_copy_new_id";
+        reassignedProjectId = true;
+        reason =
+          slotInspection.reason ||
+          `Emplacement existant non vérifiable (${slotInspection.status}) : copie créée avec un nouvel ID unique sans écrasement.`;
+      }
+    }
   } else {
     const existingTab = baseTabs.find((t) => t.projectId === candidateSourceId);
     const slotInspection = inspectStoredProjectSlot(storage, normalizedUid, candidateSourceId, env);
@@ -837,76 +1186,7 @@ export function orchestrateMultiProjectJsonImport(params: {
       ) {
         const existingFingerprint = computeCanonicalImportContentFingerprint(slotInspection.snapshot);
         if (existingFingerprint === importedFingerprint) {
-          const capTabs = captureStorageKeyState(storage, tabsKey, protectedKeysA);
-          if (!capTabs.ok) {
-            return {
-              ok: false,
-              action: "rejected",
-              reason: `Réactivation impossible : ${capTabs.reason}`,
-              nextTabs: workspaceTabs,
-              nextActiveTabId: activeTabId,
-            };
-          }
-          const capActiveTab = captureStorageKeyState(storage, activeTabKey, protectedKeysA);
-          if (!capActiveTab.ok) {
-            return {
-              ok: false,
-              action: "rejected",
-              reason: `Réactivation impossible : ${capActiveTab.reason}`,
-              nextTabs: workspaceTabs,
-              nextActiveTabId: activeTabId,
-            };
-          }
-
-          const touchedReactivation: CapturedStorageEntry[] = [];
-          const writeTabsRes = writeAndVerifyStorageKey(
-            storage,
-            tabsKey,
-            JSON.stringify(baseTabs),
-            protectedKeysA,
-          );
-          if (!writeTabsRes.ok) {
-            return {
-              ok: false,
-              action: "rejected",
-              reason: `Échec de persistance de l'index des onglets lors de la réactivation : ${writeTabsRes.reason}`,
-              nextTabs: workspaceTabs,
-              nextActiveTabId: activeTabId,
-            };
-          }
-          touchedReactivation.push(capTabs.entry);
-
-          const writeActiveTabRes = writeAndVerifyStorageKey(
-            storage,
-            activeTabKey,
-            existingTab.id,
-            protectedKeysA,
-          );
-          if (!writeActiveTabRes.ok) {
-            const rollback = rollbackCapturedEntries(storage, touchedReactivation, protectedKeysA);
-            return {
-              ok: false,
-              action: "rejected",
-              reason: formatFailureWithRollback(
-                `Échec d'activation de l'onglet existant : ${writeActiveTabRes.reason}`,
-                rollback,
-              ),
-              nextTabs: workspaceTabs,
-              nextActiveTabId: activeTabId,
-              rollbackOk: rollback.ok,
-              rollbackFailedKeys: rollback.failedKeys.length ? rollback.failedKeys : undefined,
-            };
-          }
-
-          return {
-            ok: true,
-            action: "reactivated_existing_tab",
-            targetProjectId: existingTab.projectId,
-            targetTabId: existingTab.id,
-            reassignedProjectId: false,
-            nextTabs: baseTabs,
-            nextActiveTabId: existingTab.id,
-          };
+          return reactivateExistingTabAtomically({ targetTab: existingTab });
         }
       }
 
@@ -1162,6 +1442,7 @@ export function orchestrateMultiProjectJsonImport(params: {
       ...payload.snapshot.project,
       id: targetProjectId,
       ownerUid: normalizedUid,
+      ...(incomingDemoOrigin ? { demoOrigin: incomingDemoOrigin } : {}),
     },
   };
 
@@ -1174,6 +1455,7 @@ export function orchestrateMultiProjectJsonImport(params: {
     projectId: targetProjectId,
     dirty: false,
     createdAt: new Date().toISOString(),
+    ...(incomingDemoOrigin ? { demoOrigin: incomingDemoOrigin } : {}),
   };
   const nextTabs = [...baseTabs, nextTab];
 
@@ -1183,12 +1465,16 @@ export function orchestrateMultiProjectJsonImport(params: {
     existingEntry.title = resolvedTitle;
     existingEntry.module = "isometric";
     existingEntry.updatedAt = nowIso;
+    if (incomingDemoOrigin) {
+      existingEntry.demoOrigin = incomingDemoOrigin;
+    }
   } else {
     nextProjectIndexList.push({
       projectId: targetProjectId,
       title: resolvedTitle,
       module: "isometric",
       updatedAt: nowIso,
+      ...(incomingDemoOrigin ? { demoOrigin: incomingDemoOrigin } : {}),
     });
   }
 
@@ -1353,6 +1639,7 @@ export function orchestrateMultiProjectJsonImport(params: {
     targetProjectId,
     targetTabId: nextTabId,
     reassignedProjectId,
+    ...(alreadyModified !== undefined ? { alreadyModified } : {}),
     reason,
     nextTabs,
     nextActiveTabId: nextTabId,
@@ -1392,7 +1679,13 @@ function resolveProjectIndexStorageKey(
   return resolveScopedStorageKey(baseKey, explicitEnv);
 }
 
-type PdiProjectIndexEntry = { projectId: string; title: string; module: PdiModule; updatedAt: string };
+type PdiProjectIndexEntry = {
+  projectId: string;
+  title: string;
+  module: PdiModule;
+  updatedAt: string;
+  demoOrigin?: PdiDemoOrigin;
+};
 
 export function pdiReadProjectIndex(
   explicitEnv?: Record<string, unknown>,
@@ -2529,6 +2822,7 @@ export default function PdiUnifiedApp() {
       targetProjectId: result.targetProjectId,
       targetTabId: result.targetTabId,
       reassignedProjectId: result.reassignedProjectId,
+      ...(result.alreadyModified !== undefined ? { alreadyModified: result.alreadyModified } : {}),
       reason: result.reason,
     };
   };

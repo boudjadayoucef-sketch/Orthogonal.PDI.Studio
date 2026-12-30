@@ -690,7 +690,7 @@ describe("P0-1 R2.2 FIX-02 R1 — Raccordement des Exemples & Démos au multi-on
     expect(readStoredSnapshot(memoryStorage, UID_A, rDemo.targetProjectId!).project.id).toBe(rDemo.targetProjectId);
   });
 
-  it("DEMO-MP-13 — Les 50 plans du catalogue et 5 présets passent la validation ; réouvrir un démo modifié crée une copie isolée", () => {
+  it("DEMO-MP-13 — Les 50 plans du catalogue et 5 présets passent la validation ; réouvrir un démo modifié réactive l'onglet existant sans écrasement ni doublon (FIX-02 R2 Cas B)", () => {
     for (const presetKey of ALL_PRESET_KEYS) {
       const built = buildValidatedDemoProjectImport({
         request: { kind: "preset", presetKey },
@@ -698,6 +698,7 @@ describe("P0-1 R2.2 FIX-02 R1 — Raccordement des Exemples & Démos au multi-on
       });
       expect(built.prepared.sourceProjectIdStatus).toBe("valid");
       expect(built.prepared.compatibility.nodesCount).toBeGreaterThan(0);
+      expect(built.prepared.snapshot.project.demoOrigin?.sourceType).toBe("demo_preset");
     }
 
     for (const plan of PDI_DEMO_PLANS_50) {
@@ -708,9 +709,10 @@ describe("P0-1 R2.2 FIX-02 R1 — Raccordement des Exemples & Démos au multi-on
       expect(built.prepared.sourceProjectIdStatus).toBe("valid");
       expect(built.prepared.compatibility.nodesCount).toBeGreaterThan(0);
       expect(built.prepared.compatibility.segmentsCount).toBeGreaterThan(0);
+      expect(built.prepared.snapshot.project.demoOrigin?.sourceType).toBe("demo_catalog");
     }
 
-    // Collision divergente : un utilisateur a modifié un démo déjà ouvert, puis réouvre l'original
+    // FIX-02 R2 Cas B : un utilisateur a modifié un démo déjà ouvert, puis réouvre l'original
     const seededA = seedActiveUserProject(memoryStorage, UID_A, PROJECT_USER_A, "Projet A");
     const first = buildValidatedDemoProjectImport({
       request: { kind: "catalog", demoId: PR_DEMO_02 },
@@ -753,12 +755,15 @@ describe("P0-1 R2.2 FIX-02 R1 — Raccordement des Exemples & Démos au multi-on
     });
 
     expect(r2.ok).toBe(true);
-    expect(r2.action).toBe("opened_copy_new_id");
-    expect(r2.targetProjectId).not.toBe(r1.targetProjectId);
+    expect(r2.action).toBe("reactivated_existing_tab");
+    expect(r2.alreadyModified).toBe(true);
+    expect(r2.reason).toMatch(/modifications utilisateur/i);
+    expect(r2.targetProjectId).toBe(r1.targetProjectId);
+    expect(r2.targetTabId).toBe(r1.targetTabId);
     expect(readStoredSnapshot(memoryStorage, UID_A, r1.targetProjectId!).project.name).toBe(
       "PR-02 modifié par l'utilisateur"
     );
-    expect(r2.nextTabs).toHaveLength(3);
+    expect(r2.nextTabs).toHaveLength(2);
   });
 
   it("DEMO-MP-14 — Un identifiant catalogue inconnu lève une erreur explicite sans aucune mutation du stockage ou des onglets", () => {

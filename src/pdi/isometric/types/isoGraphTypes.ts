@@ -317,6 +317,16 @@ export interface IsoWorkspaceVisualStyle {
   colorByService: boolean;
 }
 
+export type PdiDemoOriginSourceType = "demo_catalog" | "demo_preset";
+
+export interface PdiDemoOrigin {
+  sourceType: PdiDemoOriginSourceType;
+  sourceDemoId: string;
+  sourceVersion: string;
+  canonicalProjectId: string;
+  baseModelFingerprint: string;
+}
+
 export interface IsoProjectFileV474 {
   schemaVersion: "4.7.4";
   exportedAt: string;
@@ -332,6 +342,7 @@ export interface IsoProjectFileV474 {
     updatedAt: string;
     unitSystem?: "metric" | "imperial";
     projectSetup?: PdiProjectSetup;
+    demoOrigin?: PdiDemoOrigin;
     [key: string]: unknown;
   };
   model: {
