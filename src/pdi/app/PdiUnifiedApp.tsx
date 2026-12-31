@@ -4,7 +4,7 @@
 // PATCH 009 — User profile account space
 // PATCH 008 — SaaS tabs flow
 // PATCH 007e — compact floating props landing restore
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { PDI_PATCH_VERSION } from "../pdiVersion";
 import { PDI_DEFAULT_PROJECT_SETUP } from "../isometric/engine/pdiTagging";
 
@@ -61,7 +61,7 @@ class PdiModuleErrorBoundary extends React.Component<
 }
 import PdiBrandMark from "./PdiBrandMark";
 import { PdiClientNotificationCenter } from "../notifications/PdiClientNotificationCenter";
-import { Folder, FolderOpen, Plus, X, Layers, FileText, Pin, Trash2, LayoutGrid, Search, CheckSquare, Square, Home, Box, HardDrive, PenTool, FileCode, Code2, Printer, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { Folder, FolderOpen, Plus, X, Layers, FileText, Pin, Trash2, LayoutGrid, Search, CheckSquare, Square, Home, Box, HardDrive, PenTool, FileCode, Code2, Printer, PanelLeftClose, PanelLeftOpen, Info } from "lucide-react";
 import PdiIsometricEditor from "../isometric/PdiIsometricEditor";
 import {
   buildScopedProjectSetupKey,
@@ -73,11 +73,21 @@ import {
   hasPersistableProjectContent,
   migrateProjectFileV474,
   writeGuardedScopedProjectSetup,
+  type ActiveDocumentInfoController,
   type MultiProjectImportOutcome,
   type ValidatedJsonProjectImportPayload,
 } from "../isometric/engine/IsometrieModuleV48d";
 import { buildIsometricAutosaveKeys } from "../isometric/state/isometricIdentityMigration";
-import type { IsoProjectFileV474, PdiDemoOrigin } from "../isometric/types/isoGraphTypes";
+import type { IsoProjectFileV474, PdiDemoOrigin, PdiProjectDocumentInfo } from "../isometric/types/isoGraphTypes";
+import { ProjectDocumentInfoModal } from "../project/ProjectDocumentInfoModal";
+import {
+  buildSafeCurrentProfileHint,
+  readProjectDocumentInfoSnapshot,
+  resolveTabContextMenuPosition,
+  resolveTabDocumentInfoTarget,
+  saveProjectDocumentInfoAtomically,
+  type DocumentInfoSaveResult,
+} from "../project/pdiDocumentInfoController";
 const SketchToIsoModule = React.lazy(() =>
   import("../sketch/SketchToIsoModule").then((m) => ({ default: m.SketchToIsoModule }))
 );
@@ -2496,6 +2506,162 @@ export default function PdiUnifiedApp() {
   const activeWorkspaceTab = workspaceTabs.find((t) => t.id === activeTabId) || null;
   const activeProjectId = activeWorkspaceTab?.projectId || "default";
 
+  // LOT P0-1 R3.2 : contrôleur documentaire actif + menu contextuel & modale « Informations du projet ».
+  const activeDocInfoControllerRef = React.useRef<ActiveDocumentInfoController | null>(null);
+  const docInfoTriggerRef = React.useRef<HTMLElement | null>(null);
+  const tabContextMenuRef = React.useRef<HTMLDivElement | null>(null);
+  const handleRegisterActiveDocInfoController = useCallback(
+    (controller: ActiveDocumentInfoController | null) => {
+      activeDocInfoControllerRef.current = controller;
+    },
+    []
+  );
+  const [tabContextMenu, setTabContextMenu] = useState<{
+    x: number;
+    y: number;
+    tab: PdiWorkspaceTab;
+  } | null>(null);
+  const [docInfoModal, setDocInfoModal] = useState<{
+    isOpen: boolean;
+    projectId: string;
+    projectTitle: string;
+    isInactiveTab: boolean;
+    loading: boolean;
+    loadError: string | null;
+    initialDocumentInfo: PdiProjectDocumentInfo | null;
+    hasExistingDocumentInfo: boolean;
+  }>({
+    isOpen: false,
+    projectId: "",
+    projectTitle: "",
+    isInactiveTab: false,
+    loading: false,
+    loadError: null,
+    initialDocumentInfo: null,
+    hasExistingDocumentInfo: false,
+  });
+
+  const safeDocInfoProfileHint = useMemo(
+    () => buildSafeCurrentProfileHint(verifiedSession?.profile || savedUserProfile),
+    [verifiedSession?.profile, savedUserProfile]
+  );
+
+  // Fermeture propre du menu contextuel d'onglet (clic extérieur, Escape, fermeture du dock).
+  useEffect(() => {
+    if (!tabContextMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (tabContextMenuRef.current && tabContextMenuRef.current.contains(e.target as Node)) return;
+      setTabContextMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setTabContextMenu(null);
+      }
+    };
+    const onBlur = () => setTabContextMenu(null);
+    document.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [tabContextMenu]);
+
+  useEffect(() => {
+    if (!isoTabDockOpen && tabContextMenu) {
+      setTabContextMenu(null);
+    }
+  }, [isoTabDockOpen, tabContextMenu]);
+
+  const openProjectDocumentInfoModal = useCallback(
+    (tab: PdiWorkspaceTab, triggerEl?: HTMLElement | null) => {
+      docInfoTriggerRef.current = triggerEl || null;
+      setTabContextMenu(null);
+      const target = resolveTabDocumentInfoTarget({
+        tab,
+        activeProjectId,
+      });
+      setDocInfoModal({
+        isOpen: true,
+        projectId: target.projectId,
+        projectTitle: target.title,
+        isInactiveTab: target.isInactive,
+        loading: true,
+        loadError: null,
+        initialDocumentInfo: null,
+        hasExistingDocumentInfo: false,
+      });
+      const readRes = readProjectDocumentInfoSnapshot({
+        storage: typeof window !== "undefined" ? window.localStorage : null,
+        ownerUid: currentOwnerUidRef.current,
+        targetProjectId: target.projectId,
+        activeProjectId,
+        activeController: activeDocInfoControllerRef.current,
+        targetProjectTitle: target.title,
+      });
+      if (readRes.ok === false) {
+        const errRes = readRes as { ok: false; code: string; error: string };
+        setDocInfoModal({
+          isOpen: true,
+          projectId: target.projectId,
+          projectTitle: target.title,
+          isInactiveTab: target.isInactive,
+          loading: false,
+          loadError: errRes.error,
+          initialDocumentInfo: null,
+          hasExistingDocumentInfo: false,
+        });
+        return;
+      }
+      setDocInfoModal({
+        isOpen: true,
+        projectId: readRes.projectId,
+        projectTitle: readRes.projectName,
+        isInactiveTab: readRes.isInactiveTab,
+        loading: false,
+        loadError: null,
+        initialDocumentInfo: readRes.documentInfo,
+        hasExistingDocumentInfo: readRes.hasExistingDocumentInfo,
+      });
+    },
+    [activeProjectId]
+  );
+
+  const handleSaveDocumentInfoModal = useCallback(
+    (draft: PdiProjectDocumentInfo): DocumentInfoSaveResult => {
+      const targetProjectId = docInfoModal.projectId;
+      const res = saveProjectDocumentInfoAtomically({
+        storage: typeof window !== "undefined" ? window.localStorage : null,
+        ownerUid: currentOwnerUidRef.current,
+        targetProjectId,
+        activeProjectId,
+        activeController: activeDocInfoControllerRef.current,
+        draftDocumentInfo: draft,
+      });
+      if (res.ok) {
+        setDocInfoModal((prev) => ({
+          ...prev,
+          hasExistingDocumentInfo: true,
+          initialDocumentInfo: res.documentInfo,
+        }));
+      }
+      return res;
+    },
+    [docInfoModal.projectId, activeProjectId]
+  );
+
+  const handleCancelDocumentInfoModal = useCallback(() => {
+    setDocInfoModal((prev) => ({
+      ...prev,
+      isOpen: false,
+      loading: false,
+      loadError: null,
+    }));
+  }, []);
+
   // LOT P0-1.5 : Isolation stricte entre comptes A et B en mémoire (sans supprimer les données stockées du compte sortant).
   const lastScopedOwnerUidRef = React.useRef<string | null>(currentOwnerUid);
   useEffect(() => {
@@ -2505,6 +2671,8 @@ export default function PdiUnifiedApp() {
     setProjectSearchQuery("");
     setRenamingTabId(null);
     setRenameDraft("");
+    setTabContextMenu(null);
+    setDocInfoModal((prev) => ({ ...prev, isOpen: false, loadError: null, initialDocumentInfo: null }));
     if (!currentOwnerUid) {
       setWorkspaceTabs([]);
       setActiveTabId(null);
@@ -3488,12 +3656,12 @@ export default function PdiUnifiedApp() {
                 return (
                   <div
                     key={tab.id}
-                    title={`${tab.title} (Double-clic pour renommer)`}
+                    title={`${tab.title} (Double-clic pour renommer · Clic droit pour les options)`}
                     style={{
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "between",
-                      padding: "8px 12px",
+                      padding: "8px 10px 8px 12px",
                       borderRadius: 8,
                       background: isActive ? "rgba(255, 255, 255, 0.05)" : "transparent",
                       border: isActive ? "1px solid rgba(255, 255, 255, 0.08)" : "1px solid transparent",
@@ -3503,6 +3671,12 @@ export default function PdiUnifiedApp() {
                     }}
                     onClick={() => switchTab(tab.id)}
                     onDoubleClick={() => beginRenameTab(tab)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      docInfoTriggerRef.current = e.currentTarget;
+                      setTabContextMenu({ x: e.clientX, y: e.clientY, tab });
+                    }}
                     className="group"
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
@@ -3556,10 +3730,39 @@ export default function PdiUnifiedApp() {
                       style={{
                         display: "flex",
                         alignItems: "center",
-                        gap: 8,
-                        marginLeft: 8,
+                        gap: 4,
+                        marginLeft: 6,
                       }}
                     >
+                      {/* Discrete info button — opens Informations du projet without switching active tab */}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openProjectDocumentInfoModal(tab, e.currentTarget);
+                        }}
+                        style={{
+                          background: "none",
+                          border: "none",
+                          padding: 4,
+                          borderRadius: 4,
+                          cursor: "pointer",
+                          color: "#71717a",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          transition: "all 0.15s ease",
+                        }}
+                        onMouseEnter={(e) => (e.currentTarget.style.color = "#38bdf8")}
+                        onMouseLeave={(e) => (e.currentTarget.style.color = "#71717a")}
+                        onFocus={(e) => (e.currentTarget.style.color = "#38bdf8")}
+                        onBlur={(e) => (e.currentTarget.style.color = "#71717a")}
+                        title="Informations du projet"
+                        aria-label={`Informations du projet ${tab.title}`}
+                      >
+                        <Info style={{ width: 13, height: 13 }} />
+                      </button>
+
                       {/* Close button */}
                       <button
                         type="button"
@@ -3773,12 +3976,151 @@ export default function PdiUnifiedApp() {
           +
         </button>
       </div>
-      {/* PATCH 017F1, LOT P0-1.5, R2.2 & FIX-02 R1 : remontage propre du moteur à chaque changement de compte/projet + import JSON & démos délégués. */}
+      {/* LOT P0-1 R3.2 : menu contextuel d'onglet dans PLANS OUVERTS (sans activation de l'onglet cliqué) */}
+      {tabContextMenu && (() => {
+        const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+        const vh = typeof window !== "undefined" ? window.innerHeight : 720;
+        const pos = resolveTabContextMenuPosition({
+          clientX: tabContextMenu.x,
+          clientY: tabContextMenu.y,
+          viewportWidth: vw,
+          viewportHeight: vh,
+          menuWidth: 232,
+          menuHeight: 128,
+        });
+        const targetTab = tabContextMenu.tab;
+        return (
+          <div
+            ref={tabContextMenuRef}
+            role="menu"
+            aria-label={`Actions pour ${targetTab.title}`}
+            style={{
+              position: "fixed",
+              left: pos.left,
+              top: pos.top,
+              width: 232,
+              zIndex: 10055,
+              background: "#121215",
+              border: "1px solid rgba(255,255,255,0.14)",
+              borderRadius: 10,
+              boxShadow: "0 18px 48px rgba(0,0,0,0.82)",
+              padding: 6,
+              display: "flex",
+              flexDirection: "column",
+              gap: 2,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              autoFocus
+              onClick={() => openProjectDocumentInfoModal(targetTab, docInfoTriggerRef.current)}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 9,
+                width: "100%",
+                padding: "8px 10px",
+                borderRadius: 7,
+                border: "none",
+                background: "transparent",
+                color: "#e0f2fe",
+                fontSize: 12.5,
+                fontWeight: 700,
+                cursor: "pointer",
+                textAlign: "left",
+              }}
+              onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(56,189,248,0.12)")}
+              onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+            >
+              <Info style={{ width: 14, height: 14, color: "#38bdf8", flexShrink: 0 }} />
+              <span>Informations du projet</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setTabContextMenu(null);
+                beginRenameTab(targetTab);
+              }}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 9,
+                width: "100%",
+                padding: "8px 10px",
+                borderRadius: 7,
+                border: "none",
+                background: "transparent",
+                color: "#e4e4e7",
+                fontSize: 12.5,
+                fontWeight: 500,
+                cursor: "pointer",
+                textAlign: "left",
+              }}
+              onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(255,255,255,0.06)")}
+              onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+            >
+              <FileText style={{ width: 14, height: 14, color: "#a1a1aa", flexShrink: 0 }} />
+              <span>Renommer l&apos;onglet</span>
+            </button>
+            <div style={{ height: 1, background: "rgba(255,255,255,0.08)", margin: "2px 4px" }} />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setTabContextMenu(null);
+                closeTab(targetTab.id);
+              }}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 9,
+                width: "100%",
+                padding: "8px 10px",
+                borderRadius: 7,
+                border: "none",
+                background: "transparent",
+                color: "#fca5a5",
+                fontSize: 12.5,
+                fontWeight: 500,
+                cursor: "pointer",
+                textAlign: "left",
+              }}
+              onMouseEnter={(e) => (e.currentTarget.style.background = "rgba(248,113,113,0.1)")}
+              onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+            >
+              <X style={{ width: 14, height: 14, color: "#f87171", flexShrink: 0 }} />
+              <span>Fermer ce plan</span>
+            </button>
+          </div>
+        );
+      })()}
+
+      {/* LOT P0-1 R3.2 : Modale documentaire contrôlée (actif ou inactif, sans changement d'onglet actif) */}
+      <ProjectDocumentInfoModal
+        isOpen={docInfoModal.isOpen}
+        projectId={docInfoModal.projectId}
+        projectTitle={docInfoModal.projectTitle}
+        isInactiveTab={docInfoModal.isInactiveTab}
+        loading={docInfoModal.loading}
+        loadError={docInfoModal.loadError}
+        initialDocumentInfo={docInfoModal.initialDocumentInfo}
+        hasExistingDocumentInfo={docInfoModal.hasExistingDocumentInfo}
+        onSave={handleSaveDocumentInfoModal}
+        onCancel={handleCancelDocumentInfoModal}
+        currentProfileHint={safeDocInfoProfileHint}
+        triggerElementRef={docInfoTriggerRef}
+      />
+
+      {/* PATCH 017F1, LOT P0-1.5, R2.2, FIX-02 R1 & R3.2 : remontage propre du moteur + import JSON, démos & contrôleur documentaire. */}
       <div key={`${currentOwnerUid || "anon"}::${activeProjectId}`} style={{ width: "100%", height: "100%" }}>
         <PdiIsometricEditor
           projectId={activeProjectId}
           onImportValidatedProject={handleImportValidatedIsoProject}
           onOpenDemoProject={handleOpenDemoIsoProject}
+          onRegisterActiveDocumentInfoController={handleRegisterActiveDocInfoController}
         />
       </div>
     </PdiModuleErrorBoundary>

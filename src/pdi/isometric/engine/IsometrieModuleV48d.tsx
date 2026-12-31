@@ -2301,10 +2301,46 @@ export type OnOpenPreparedDemoProject = (
   payload: ValidatedJsonProjectImportPayload
 ) => MultiProjectImportOutcome;
 
+export type DocumentInfoSaveResult =
+  | {
+      ok: true;
+      documentInfo: PdiProjectDocumentInfo;
+      savedAt: string;
+    }
+  | {
+      ok: false;
+      code: string;
+      error: string;
+      validationErrors?: PdiDocumentInfoValidationIssue[];
+      isQuotaError?: boolean;
+      blocked?: boolean;
+    };
+
+export interface ActiveDocumentInfoController {
+  projectId: string;
+  ownerUid: string;
+  getSnapshot: () => {
+    projectId: string;
+    ownerUid: string;
+    projectName: string;
+    hasExistingDocumentInfo: boolean;
+    documentInfo: PdiProjectDocumentInfo | undefined;
+  };
+  saveDocumentInfo: (params: {
+    expectedOwnerUid: string;
+    expectedProjectId: string;
+    nextDocumentInfo: PdiProjectDocumentInfo;
+    savedAt: string;
+  }) => DocumentInfoSaveResult;
+}
+
 export interface IsometrieModuleProps {
   projectId?: string;
   onImportValidatedProject?: OnImportValidatedJsonProject;
   onOpenDemoProject?: OnOpenPreparedDemoProject;
+  onRegisterActiveDocumentInfoController?: (
+    controller: ActiveDocumentInfoController | null
+  ) => void;
 }
 
 /**
@@ -10483,6 +10519,186 @@ function IsometrieModule(props: IsometrieModuleProps) {
     }
     return res;
   };
+
+  // LOT P0-1 R3.2 : enregistrement d'un contrôleur documentaire unique pour le projet actif.
+  // Permet la lecture/sauvegarde synchrone vérifiée de `documentInfoRef` sans écrasement par l'autosave
+  // et sans muter la géométrie, project.id, ownerUid, demoOrigin ou projectSetup.
+  const activeDocInfoStateRef = useRef<{
+    userUid: string | null;
+    activeProjectKey: string;
+    projectName: string;
+    authReady: boolean;
+    recoveryChecked: boolean;
+    recoveryCandidate: IsoProjectFileV474 | null;
+    recoveryFailure: string | null;
+    currentKey: string;
+    previousKey: string;
+    buildSnapshot: () => IsoProjectFileV474;
+    onRegister: IsometrieModuleProps["onRegisterActiveDocumentInfoController"];
+    setLastSavedAt: (t: string) => void;
+    setSaveState: (s: "idle" | "modified" | "autosaved" | "error") => void;
+    setStatusMessage: (m: string) => void;
+  }>({
+    userUid,
+    activeProjectKey,
+    projectName,
+    authReady,
+    recoveryChecked,
+    recoveryCandidate,
+    recoveryFailure,
+    currentKey: AUTOSAVE_CURRENT_KEY,
+    previousKey: AUTOSAVE_PREVIOUS_KEY,
+    buildSnapshot: buildProjectFileV474,
+    onRegister: props.onRegisterActiveDocumentInfoController,
+    setLastSavedAt,
+    setSaveState,
+    setStatusMessage,
+  });
+  activeDocInfoStateRef.current = {
+    userUid,
+    activeProjectKey,
+    projectName,
+    authReady,
+    recoveryChecked,
+    recoveryCandidate,
+    recoveryFailure,
+    currentKey: AUTOSAVE_CURRENT_KEY,
+    previousKey: AUTOSAVE_PREVIOUS_KEY,
+    buildSnapshot: buildProjectFileV474,
+    onRegister: props.onRegisterActiveDocumentInfoController,
+    setLastSavedAt,
+    setSaveState,
+    setStatusMessage,
+  };
+
+  useEffect(() => {
+    const register = activeDocInfoStateRef.current.onRegister;
+    if (!register) return;
+    if (!userUid || !activeProjectKey) {
+      register(null);
+      return;
+    }
+    const controller: ActiveDocumentInfoController = {
+      projectId: activeProjectKey,
+      ownerUid: userUid,
+      getSnapshot: () => {
+        const cur = activeDocInfoStateRef.current;
+        const raw = documentInfoRef.current;
+        const cloned = raw ? cloneProjectDocumentInfo(raw) : undefined;
+        return {
+          projectId: projectIdRef.current,
+          ownerUid: cur.userUid || "",
+          projectName: cur.projectName,
+          hasExistingDocumentInfo: Boolean(cloned),
+          documentInfo: cloned,
+        };
+      },
+      saveDocumentInfo: ({ expectedOwnerUid, expectedProjectId, nextDocumentInfo, savedAt }) => {
+        const cur = activeDocInfoStateRef.current;
+        if (!cur.userUid || cur.userUid !== expectedOwnerUid) {
+          return {
+            ok: false,
+            code: "OWNER_UID_MISMATCH",
+            error: "Identité utilisateur modifiée : sauvegarde documentaire refusée.",
+            blocked: true,
+          };
+        }
+        if (
+          cur.activeProjectKey !== expectedProjectId ||
+          projectIdRef.current !== expectedProjectId
+        ) {
+          return {
+            ok: false,
+            code: "PROJECT_ID_MISMATCH",
+            error: "Le projet actif a changé : sauvegarde documentaire refusée.",
+            blocked: true,
+          };
+        }
+        if (!cur.currentKey || !cur.previousKey) {
+          return {
+            ok: false,
+            code: "MISSING_STORAGE_KEYS",
+            error: "Clés de sauvegarde indisponibles pour ce projet.",
+            blocked: true,
+          };
+        }
+        if (!cur.recoveryChecked || cur.recoveryCandidate || cur.recoveryFailure) {
+          return {
+            ok: false,
+            code: "RECOVERY_NOT_FINALIZED",
+            error: "Récupération du projet actif non finalisée : sauvegarde documentaire bloquée par sécurité.",
+            blocked: true,
+          };
+        }
+        const validation = validateProjectDocumentInfo(nextDocumentInfo);
+        if (!validation.ok || !validation.normalized) {
+          return {
+            ok: false,
+            code: validation.errors[0]?.code || "VALIDATION_FAILED",
+            error: validation.errors[0]?.message || "Informations documentaires invalides.",
+            validationErrors: validation.errors,
+          };
+        }
+
+        const prevDocInfo = documentInfoRef.current
+          ? cloneProjectDocumentInfo(documentInfoRef.current) || null
+          : null;
+        const normalizedNext = cloneProjectDocumentInfo(validation.normalized) || validation.normalized;
+        documentInfoRef.current = normalizedNext;
+
+        const snapshot = cur.buildSnapshot();
+        const res = flushProjectSnapshotToStorage({
+          snapshot,
+          currentKey: cur.currentKey,
+          previousKey: cur.previousKey,
+          expectedUserUid: cur.userUid,
+          activeProjectKey: cur.activeProjectKey,
+          engineProjectIdRef: projectIdRef.current,
+          lastWrittenFingerprint: autosaveBaselineRef.current,
+        });
+
+        if (!res.ok) {
+          documentInfoRef.current = prevDocInfo;
+          cur.setSaveState("error");
+          cur.setStatusMessage(
+            res.blocked
+              ? "Sauvegarde documentaire bloquée par le garde-fou d'identité"
+              : res.isQuotaError
+                ? "Erreur de sauvegarde documentaire : quota de stockage local saturé"
+                : "Erreur de sauvegarde documentaire locale"
+          );
+          return {
+            ok: false,
+            code: res.blocked
+              ? "IDENTITY_GUARD_BLOCKED"
+              : res.isQuotaError
+                ? "STORAGE_QUOTA_EXCEEDED"
+                : "SNAPSHOT_WRITE_FAILED",
+            error: res.error || "Échec de la sauvegarde locale vérifiée.",
+            isQuotaError: res.isQuotaError,
+            blocked: res.blocked,
+          };
+        }
+
+        if (!res.skipped) {
+          autosaveBaselineRef.current = res.fingerprint;
+        }
+        const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        cur.setLastSavedAt(time);
+        cur.setSaveState("autosaved");
+        cur.setStatusMessage("Informations documentaires enregistrées");
+        return {
+          ok: true,
+          documentInfo: cloneProjectDocumentInfo(normalizedNext) || normalizedNext,
+          savedAt,
+        };
+      },
+    };
+    register(controller);
+    return () => {
+      register(null);
+    };
+  }, [userUid, activeProjectKey, props.onRegisterActiveDocumentInfoController]);
 
   useEffect(()=>{
     if(!authReady||!userUid||!recoveryChecked||recoveryCandidate||recoveryFailure)return;

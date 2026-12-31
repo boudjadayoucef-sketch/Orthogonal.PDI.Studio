@@ -13,15 +13,19 @@
 
 import React from "react";
 import IsometrieModule, {
+  type ActiveDocumentInfoController,
   type OnImportValidatedJsonProject,
   type OnOpenPreparedDemoProject,
 } from "./engine/IsometrieModuleV48d";
 
-// PATCH 017F1 & LOT P0-1 R2.2 FIX-02 R1 : le wrapper transmet le projet actif, l'import JSON délégué et l'ouverture démo multi-onglets.
+// PATCH 017F1, LOT P0-1 R2.2 FIX-02 R1 & LOT P0-1 R3.2 : le wrapper transmet le projet actif, l'import JSON délégué, l'ouverture démo multi-onglets et le contrôleur documentaire actif.
 export default function PdiIsometricEditor(props: {
   projectId?: string;
   onImportValidatedProject?: OnImportValidatedJsonProject;
   onOpenDemoProject?: OnOpenPreparedDemoProject;
+  onRegisterActiveDocumentInfoController?: (
+    controller: ActiveDocumentInfoController | null
+  ) => void;
 }) {
   return (
     <div
@@ -38,6 +42,7 @@ export default function PdiIsometricEditor(props: {
         projectId={props.projectId}
         onImportValidatedProject={props.onImportValidatedProject}
         onOpenDemoProject={props.onOpenDemoProject}
+        onRegisterActiveDocumentInfoController={props.onRegisterActiveDocumentInfoController}
       />
     </div>
   );
