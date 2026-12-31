@@ -199,6 +199,12 @@ import {
   type IsoWorkspaceVisualStyle,
   type IsoProjectFileV474,
   type PdiDemoOrigin,
+  PDI_DOCUMENT_INFO_SCHEMA_VERSION,
+  PDI_DOCUMENT_STATUSES,
+  type PdiDocumentStatus,
+  type PdiActorRef,
+  type PdiDocumentRevision,
+  type PdiProjectDocumentInfo,
   type IsoEquipmentType,
   type IsoPortRole,
   type IsoPort,
@@ -448,6 +454,715 @@ export function cloneDemoOrigin(raw: unknown): PdiDemoOrigin | undefined {
     canonicalProjectId,
     baseModelFingerprint,
   };
+}
+
+// =============================================================================
+// LOT P0-1 R3.1 — MODÈLE DOCUMENTAIRE DU PROJET (validation / normalisation pure)
+// Aucune dépendance réseau, aucun appel Supabase, aucune UI.
+// =============================================================================
+
+export const PDI_DOCUMENT_INFO_MAX_LENGTHS = {
+  schemaVersion: 32,
+  projectReference: 100,
+  projectName: 200,
+  description: 2000,
+  projectType: 120,
+  clientName: 160,
+  clientCompany: 160,
+  siteName: 160,
+  siteLocation: 300,
+  displayNameSnapshot: 120,
+  companySnapshot: 150,
+  roleLabel: 120,
+  userId: 128,
+  currentRevision: 32,
+  revisionId: 120,
+  revisionNumber: 32,
+  revisionDescription: 500,
+  notes: 4000,
+  maxRevisions: 500,
+} as const;
+
+const PDI_DOCUMENT_STATUS_SET = new Set<string>(PDI_DOCUMENT_STATUSES);
+
+const PDI_ACTOR_UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const PDI_DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+const PDI_ISO_DATETIME_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/;
+
+const PDI_FORBIDDEN_DOCUMENT_INFO_KEYS = new Set<string>([
+  "email",
+  "useremail",
+  "personalemail",
+  "contactemail",
+  "phone",
+  "phonenumber",
+  "telephone",
+  "mobile",
+  "jwt",
+  "token",
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "authorization",
+  "secret",
+  "password",
+  "apikey",
+  "firebase_uid",
+  "firebaseuid",
+  "payment_gateway",
+  "paymentgateway",
+  "billing",
+  "billinginfo",
+  "invoice",
+  "cardlast4",
+  "stripe",
+  "paddle",
+  "currency",
+  "login_count",
+  "logincount",
+  "projects_count",
+  "projectscount",
+  "storage_used_kb",
+  "storageusedkb",
+  "last_login_at",
+  "lastloginat",
+  "systemrole",
+  "issuperadmin",
+  "super_admin",
+]);
+
+const PDI_KNOWN_DOCUMENT_INFO_KEYS = new Set<string>([
+  "schemaVersion",
+  "projectReference",
+  "projectName",
+  "description",
+  "projectType",
+  "clientName",
+  "clientCompany",
+  "siteName",
+  "siteLocation",
+  "author",
+  "checker",
+  "approver",
+  "projectManager",
+  "createdAt",
+  "lastModifiedAt",
+  "documentStatus",
+  "currentRevision",
+  "notes",
+  "revisions",
+  "id", // Never duplicate project.id inside documentInfo
+]);
+
+const PDI_KNOWN_REVISION_KEYS = new Set<string>([
+  "revisionId",
+  "revisionNumber",
+  "date",
+  "author",
+  "description",
+  "status",
+  "notes",
+]);
+
+export interface PdiDocumentInfoValidationIssue {
+  field: string;
+  code: string;
+  message: string;
+}
+
+export interface PdiDocumentInfoValidationResult {
+  ok: boolean;
+  errors: PdiDocumentInfoValidationIssue[];
+  normalized: PdiProjectDocumentInfo | undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isForbiddenDocumentInfoKey(key: string): boolean {
+  const lowered = key.trim().toLowerCase();
+  return PDI_FORBIDDEN_DOCUMENT_INFO_KEYS.has(lowered);
+}
+
+function normalizeBoundedString(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxLength ? trimmed.slice(0, maxLength) : trimmed;
+}
+
+function cloneSafeUnknownValue(value: unknown, depth = 0): unknown {
+  if (depth > 8 || value === null || value === undefined) return value;
+  const t = typeof value;
+  if (t === "string" || t === "number" || t === "boolean") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneSafeUnknownValue(item, depth + 1));
+  }
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (isForbiddenDocumentInfoKey(k)) continue;
+      out[k] = cloneSafeUnknownValue(v, depth + 1);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+export function isValidDocumentIsoDate(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+
+  const dateOnlyMatch = PDI_DATE_ONLY_REGEX.exec(trimmed);
+  if (dateOnlyMatch) {
+    const y = Number(dateOnlyMatch[1]);
+    const m = Number(dateOnlyMatch[2]);
+    const d = Number(dateOnlyMatch[3]);
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return (
+      dt.getUTCFullYear() === y &&
+      dt.getUTCMonth() === m - 1 &&
+      dt.getUTCDate() === d
+    );
+  }
+
+  const dtMatch = PDI_ISO_DATETIME_REGEX.exec(trimmed);
+  if (!dtMatch) return false;
+  const y = Number(dtMatch[1]);
+  const m = Number(dtMatch[2]);
+  const d = Number(dtMatch[3]);
+  const hh = Number(dtMatch[4]);
+  const mm = Number(dtMatch[5]);
+  const ss = Number(dtMatch[6]);
+  if (m < 1 || m > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return false;
+  const calCheck = new Date(Date.UTC(y, m - 1, d));
+  if (
+    calCheck.getUTCFullYear() !== y ||
+    calCheck.getUTCMonth() !== m - 1 ||
+    calCheck.getUTCDate() !== d
+  ) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(trimmed));
+}
+
+export function normalizeDocumentStatus(raw: unknown): PdiDocumentStatus | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return PDI_DOCUMENT_STATUS_SET.has(trimmed) ? (trimmed as PdiDocumentStatus) : undefined;
+}
+
+export function isValidActorUserId(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > PDI_DOCUMENT_INFO_MAX_LENGTHS.userId) return false;
+  return PDI_ACTOR_UUID_REGEX.test(trimmed);
+}
+
+export function normalizeActorRef(raw: unknown): PdiActorRef | undefined {
+  if (typeof raw === "string") {
+    const displayNameSnapshot = normalizeBoundedString(
+      raw,
+      PDI_DOCUMENT_INFO_MAX_LENGTHS.displayNameSnapshot
+    );
+    if (!displayNameSnapshot) return undefined;
+    // Compatibilité historique stricte : ne jamais inventer de userId à partir d'une chaîne libre.
+    return { displayNameSnapshot };
+  }
+
+  if (!isPlainRecord(raw)) return undefined;
+
+  const displayNameSnapshot = normalizeBoundedString(
+    raw.displayNameSnapshot ?? raw.displayName ?? raw.name,
+    PDI_DOCUMENT_INFO_MAX_LENGTHS.displayNameSnapshot
+  );
+  if (!displayNameSnapshot) return undefined;
+
+  const result: PdiActorRef = { displayNameSnapshot };
+
+  if (typeof raw.userId === "string" && isValidActorUserId(raw.userId)) {
+    result.userId = raw.userId.trim();
+  }
+
+  const companySnapshot = normalizeBoundedString(
+    raw.companySnapshot ?? raw.company,
+    PDI_DOCUMENT_INFO_MAX_LENGTHS.companySnapshot
+  );
+  if (companySnapshot) {
+    result.companySnapshot = companySnapshot;
+  }
+
+  const rawRoleLabel = normalizeBoundedString(
+    raw.roleLabel,
+    PDI_DOCUMENT_INFO_MAX_LENGTHS.roleLabel
+  );
+  if (rawRoleLabel && rawRoleLabel.toLowerCase() !== "super_admin") {
+    result.roleLabel = rawRoleLabel;
+  }
+
+  return result;
+}
+
+function normalizeDocumentRevisionWithSet(
+  raw: unknown,
+  seenIds: Set<string>,
+  fallbackIndex: number
+): PdiDocumentRevision | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+
+  const revisionNumber =
+    normalizeBoundedString(raw.revisionNumber, PDI_DOCUMENT_INFO_MAX_LENGTHS.revisionNumber) ||
+    String(fallbackIndex);
+  const baseRevisionId =
+    normalizeBoundedString(raw.revisionId, PDI_DOCUMENT_INFO_MAX_LENGTHS.revisionId) ||
+    `rev-${fallbackIndex + 1}`;
+
+  let uniqueRevisionId = baseRevisionId;
+  let dupCounter = 2;
+  while (seenIds.has(uniqueRevisionId)) {
+    const suffix = `__dup_${dupCounter}`;
+    const maxBase = Math.max(1, PDI_DOCUMENT_INFO_MAX_LENGTHS.revisionId - suffix.length);
+    uniqueRevisionId = `${baseRevisionId.slice(0, maxBase)}${suffix}`;
+    dupCounter += 1;
+  }
+  seenIds.add(uniqueRevisionId);
+
+  const author = normalizeActorRef(raw.author) || { displayNameSnapshot: "Non renseigné" };
+  const date = typeof raw.date === "string" && isValidDocumentIsoDate(raw.date) ? raw.date.trim() : "";
+  const description =
+    normalizeBoundedString(raw.description, PDI_DOCUMENT_INFO_MAX_LENGTHS.revisionDescription) || "";
+  const status = normalizeDocumentStatus(raw.status) || "Draft";
+  const notes = normalizeBoundedString(raw.notes, PDI_DOCUMENT_INFO_MAX_LENGTHS.notes);
+
+  const extras: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (PDI_KNOWN_REVISION_KEYS.has(k) || isForbiddenDocumentInfoKey(k)) continue;
+    const cloned = cloneSafeUnknownValue(v);
+    if (cloned !== undefined) extras[k] = cloned;
+  }
+
+  return {
+    ...extras,
+    revisionId: uniqueRevisionId,
+    revisionNumber,
+    date,
+    author,
+    description,
+    status,
+    ...(notes !== undefined ? { notes } : {}),
+  };
+}
+
+export function normalizeProjectDocumentInfo(raw: unknown): PdiProjectDocumentInfo | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+
+  const schemaVersion =
+    normalizeBoundedString(raw.schemaVersion, PDI_DOCUMENT_INFO_MAX_LENGTHS.schemaVersion) ||
+    PDI_DOCUMENT_INFO_SCHEMA_VERSION;
+
+  const result: PdiProjectDocumentInfo = { schemaVersion };
+
+  // A. Identification documentaire (sans jamais dupliquer project.id)
+  const stringFields: Array<[keyof PdiProjectDocumentInfo, number]> = [
+    ["projectReference", PDI_DOCUMENT_INFO_MAX_LENGTHS.projectReference],
+    ["projectName", PDI_DOCUMENT_INFO_MAX_LENGTHS.projectName],
+    ["description", PDI_DOCUMENT_INFO_MAX_LENGTHS.description],
+    ["projectType", PDI_DOCUMENT_INFO_MAX_LENGTHS.projectType],
+    ["clientName", PDI_DOCUMENT_INFO_MAX_LENGTHS.clientName],
+    ["clientCompany", PDI_DOCUMENT_INFO_MAX_LENGTHS.clientCompany],
+    ["siteName", PDI_DOCUMENT_INFO_MAX_LENGTHS.siteName],
+    ["siteLocation", PDI_DOCUMENT_INFO_MAX_LENGTHS.siteLocation],
+    ["currentRevision", PDI_DOCUMENT_INFO_MAX_LENGTHS.currentRevision],
+    ["notes", PDI_DOCUMENT_INFO_MAX_LENGTHS.notes],
+  ];
+
+  for (const [field, maxLen] of stringFields) {
+    const normalized = normalizeBoundedString(raw[field as string], maxLen);
+    if (normalized !== undefined) {
+      result[field as string] = normalized;
+    }
+  }
+
+  // B. Responsabilités et acteurs (compatibilité chaîne simple + filtrage strict)
+  const actorFields: Array<"author" | "checker" | "approver" | "projectManager"> = [
+    "author",
+    "checker",
+    "approver",
+    "projectManager",
+  ];
+  for (const actorKey of actorFields) {
+    const actor = normalizeActorRef(raw[actorKey]);
+    if (actor) {
+      result[actorKey] = actor;
+    }
+  }
+
+  // C. Informations documentaires complémentaires
+  if (typeof raw.createdAt === "string" && isValidDocumentIsoDate(raw.createdAt)) {
+    result.createdAt = raw.createdAt.trim();
+  }
+  if (typeof raw.lastModifiedAt === "string" && isValidDocumentIsoDate(raw.lastModifiedAt)) {
+    result.lastModifiedAt = raw.lastModifiedAt.trim();
+  }
+  const normalizedStatus = normalizeDocumentStatus(raw.documentStatus);
+  if (normalizedStatus) {
+    result.documentStatus = normalizedStatus;
+  }
+
+  // D. Historique des révisions (préservation + déduplication déterministe de revisionId)
+  if (Array.isArray(raw.revisions)) {
+    const seenIds = new Set<string>();
+    const normalizedRevisions: PdiDocumentRevision[] = [];
+    const limited = raw.revisions.slice(0, PDI_DOCUMENT_INFO_MAX_LENGTHS.maxRevisions);
+    limited.forEach((entry, idx) => {
+      const rev = normalizeDocumentRevisionWithSet(entry, seenIds, idx);
+      if (rev) normalizedRevisions.push(rev);
+    });
+    result.revisions = normalizedRevisions;
+  }
+
+  // E. Préservation non destructive des champs inconnus non sensibles
+  for (const [k, v] of Object.entries(raw)) {
+    if (PDI_KNOWN_DOCUMENT_INFO_KEYS.has(k) || isForbiddenDocumentInfoKey(k)) continue;
+    const cloned = cloneSafeUnknownValue(v);
+    if (cloned !== undefined) {
+      result[k] = cloned;
+    }
+  }
+
+  return result;
+}
+
+export function cloneProjectDocumentInfo(raw: unknown): PdiProjectDocumentInfo | undefined {
+  return normalizeProjectDocumentInfo(raw);
+}
+
+export function createInitialProjectDocumentInfo(seed?: {
+  projectName?: string;
+  siteName?: string;
+  createdAt?: string;
+  lastModifiedAt?: string;
+  author?: PdiActorRef | string;
+  documentStatus?: PdiDocumentStatus;
+  currentRevision?: string;
+}): PdiProjectDocumentInfo {
+  const base: Record<string, unknown> = {
+    schemaVersion: PDI_DOCUMENT_INFO_SCHEMA_VERSION,
+    documentStatus: seed?.documentStatus ?? "Draft",
+    revisions: [],
+  };
+  if (seed?.projectName) base.projectName = seed.projectName;
+  if (seed?.siteName) base.siteName = seed.siteName;
+  if (seed?.createdAt) base.createdAt = seed.createdAt;
+  if (seed?.lastModifiedAt) base.lastModifiedAt = seed.lastModifiedAt;
+  if (seed?.author) base.author = seed.author;
+  if (seed?.currentRevision) base.currentRevision = seed.currentRevision;
+  return normalizeProjectDocumentInfo(base) as PdiProjectDocumentInfo;
+}
+
+function collectForbiddenKeyIssues(
+  obj: Record<string, unknown>,
+  prefix: string,
+  errors: PdiDocumentInfoValidationIssue[]
+) {
+  for (const key of Object.keys(obj)) {
+    if (isForbiddenDocumentInfoKey(key)) {
+      errors.push({
+        field: prefix ? `${prefix}.${key}` : key,
+        code: "FORBIDDEN_SENSITIVE_FIELD",
+        message: `Le champ sensible '${key}' n'est pas autorisé dans project.documentInfo.`,
+      });
+    }
+  }
+}
+
+export function validateProjectDocumentInfo(raw: unknown): PdiDocumentInfoValidationResult {
+  const errors: PdiDocumentInfoValidationIssue[] = [];
+
+  if (raw === undefined || raw === null) {
+    return { ok: true, errors, normalized: undefined };
+  }
+  if (!isPlainRecord(raw)) {
+    return {
+      ok: false,
+      errors: [
+        {
+          field: "documentInfo",
+          code: "INVALID_DOCUMENT_INFO_TYPE",
+          message: "documentInfo doit être un objet JSON.",
+        },
+      ],
+      normalized: undefined,
+    };
+  }
+
+  collectForbiddenKeyIssues(raw, "documentInfo", errors);
+
+  const lengthChecks: Array<[string, number]> = [
+    ["schemaVersion", PDI_DOCUMENT_INFO_MAX_LENGTHS.schemaVersion],
+    ["projectReference", PDI_DOCUMENT_INFO_MAX_LENGTHS.projectReference],
+    ["projectName", PDI_DOCUMENT_INFO_MAX_LENGTHS.projectName],
+    ["description", PDI_DOCUMENT_INFO_MAX_LENGTHS.description],
+    ["projectType", PDI_DOCUMENT_INFO_MAX_LENGTHS.projectType],
+    ["clientName", PDI_DOCUMENT_INFO_MAX_LENGTHS.clientName],
+    ["clientCompany", PDI_DOCUMENT_INFO_MAX_LENGTHS.clientCompany],
+    ["siteName", PDI_DOCUMENT_INFO_MAX_LENGTHS.siteName],
+    ["siteLocation", PDI_DOCUMENT_INFO_MAX_LENGTHS.siteLocation],
+    ["currentRevision", PDI_DOCUMENT_INFO_MAX_LENGTHS.currentRevision],
+    ["notes", PDI_DOCUMENT_INFO_MAX_LENGTHS.notes],
+  ];
+
+  for (const [key, maxLen] of lengthChecks) {
+    const val = raw[key];
+    if (val === undefined || val === null) continue;
+    if (typeof val !== "string") {
+      errors.push({
+        field: `documentInfo.${key}`,
+        code: "INVALID_STRING_TYPE",
+        message: `Le champ '${key}' doit être une chaîne de caractères.`,
+      });
+    } else if (val.trim().length > maxLen) {
+      errors.push({
+        field: `documentInfo.${key}`,
+        code: "MAX_LENGTH_EXCEEDED",
+        message: `Le champ '${key}' dépasse la longueur maximale autorisée (${maxLen}).`,
+      });
+    }
+  }
+
+  if (raw.documentStatus !== undefined && raw.documentStatus !== null && raw.documentStatus !== "") {
+    if (!normalizeDocumentStatus(raw.documentStatus)) {
+      errors.push({
+        field: "documentInfo.documentStatus",
+        code: "INVALID_DOCUMENT_STATUS",
+        message: `Statut documentaire invalide. Valeurs autorisées : ${PDI_DOCUMENT_STATUSES.join(", ")}.`,
+      });
+    }
+  }
+
+  for (const dateKey of ["createdAt", "lastModifiedAt"] as const) {
+    const val = raw[dateKey];
+    if (val !== undefined && val !== null && val !== "") {
+      if (!isValidDocumentIsoDate(val)) {
+        errors.push({
+          field: `documentInfo.${dateKey}`,
+          code: "INVALID_ISO_DATE",
+          message: `Date invalide pour '${dateKey}' (format ISO attendu).`,
+        });
+      }
+    }
+  }
+
+  const validateActorField = (actorRaw: unknown, path: string) => {
+    if (actorRaw === undefined || actorRaw === null || actorRaw === "") return;
+    if (typeof actorRaw === "string") {
+      if (actorRaw.trim().length > PDI_DOCUMENT_INFO_MAX_LENGTHS.displayNameSnapshot) {
+        errors.push({
+          field: path,
+          code: "MAX_LENGTH_EXCEEDED",
+          message: `Le nom affiché dépasse ${PDI_DOCUMENT_INFO_MAX_LENGTHS.displayNameSnapshot} caractères.`,
+        });
+      }
+      return;
+    }
+    if (!isPlainRecord(actorRaw)) {
+      errors.push({
+        field: path,
+        code: "INVALID_ACTOR_REF",
+        message: "La référence d'acteur doit être une chaîne ou un objet PdiActorRef.",
+      });
+      return;
+    }
+    collectForbiddenKeyIssues(actorRaw, path, errors);
+    if (actorRaw.userId !== undefined && actorRaw.userId !== null && actorRaw.userId !== "") {
+      if (!isValidActorUserId(actorRaw.userId)) {
+        errors.push({
+          field: `${path}.userId`,
+          code: "INVALID_ACTOR_USER_ID",
+          message: "userId doit être un identifiant UUID valide.",
+        });
+      }
+    }
+    if (
+      typeof actorRaw.roleLabel === "string" &&
+      actorRaw.roleLabel.trim().toLowerCase() === "super_admin"
+    ) {
+      errors.push({
+        field: `${path}.roleLabel`,
+        code: "FORBIDDEN_SYSTEM_ROLE",
+        message: "Le rôle système 'super_admin' ne peut pas être utilisé comme roleLabel documentaire.",
+      });
+    }
+  };
+
+  for (const actorKey of ["author", "checker", "approver", "projectManager"] as const) {
+    validateActorField(raw[actorKey], `documentInfo.${actorKey}`);
+  }
+
+  if (raw.revisions !== undefined && raw.revisions !== null) {
+    if (!Array.isArray(raw.revisions)) {
+      errors.push({
+        field: "documentInfo.revisions",
+        code: "INVALID_REVISIONS_ARRAY",
+        message: "revisions doit être un tableau.",
+      });
+    } else {
+      if (raw.revisions.length > PDI_DOCUMENT_INFO_MAX_LENGTHS.maxRevisions) {
+        errors.push({
+          field: "documentInfo.revisions",
+          code: "TOO_MANY_REVISIONS",
+          message: `Le nombre de révisions dépasse ${PDI_DOCUMENT_INFO_MAX_LENGTHS.maxRevisions}.`,
+        });
+      }
+      const seenIds = new Set<string>();
+      raw.revisions.forEach((entry, index) => {
+        const entryPath = `documentInfo.revisions[${index}]`;
+        if (!isPlainRecord(entry)) {
+          errors.push({
+            field: entryPath,
+            code: "INVALID_REVISION_ENTRY",
+            message: "Chaque révision doit être un objet.",
+          });
+          return;
+        }
+        collectForbiddenKeyIssues(entry, entryPath, errors);
+        const revId = typeof entry.revisionId === "string" ? entry.revisionId.trim() : "";
+        if (!revId) {
+          errors.push({
+            field: `${entryPath}.revisionId`,
+            code: "MISSING_REVISION_ID",
+            message: "revisionId est obligatoire.",
+          });
+        } else if (seenIds.has(revId)) {
+          errors.push({
+            field: `${entryPath}.revisionId`,
+            code: "DUPLICATE_REVISION_ID",
+            message: `revisionId dupliqué détecté : '${revId}'.`,
+          });
+        } else {
+          seenIds.add(revId);
+        }
+        if (typeof entry.revisionNumber !== "string" || !entry.revisionNumber.trim()) {
+          errors.push({
+            field: `${entryPath}.revisionNumber`,
+            code: "MISSING_REVISION_NUMBER",
+            message: "revisionNumber est obligatoire.",
+          });
+        }
+        if (!isValidDocumentIsoDate(entry.date)) {
+          errors.push({
+            field: `${entryPath}.date`,
+            code: "INVALID_ISO_DATE",
+            message: "La date de révision doit être une date ISO valide.",
+          });
+        }
+        if (entry.status !== undefined && entry.status !== null && entry.status !== "") {
+          if (!normalizeDocumentStatus(entry.status)) {
+            errors.push({
+              field: `${entryPath}.status`,
+              code: "INVALID_DOCUMENT_STATUS",
+              message: `Statut de révision invalide. Valeurs autorisées : ${PDI_DOCUMENT_STATUSES.join(", ")}.`,
+            });
+          }
+        }
+        validateActorField(entry.author, `${entryPath}.author`);
+        if (!normalizeActorRef(entry.author)) {
+          errors.push({
+            field: `${entryPath}.author`,
+            code: "MISSING_REVISION_AUTHOR",
+            message: "L'auteur de la révision est obligatoire.",
+          });
+        }
+      });
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    normalized: normalizeProjectDocumentInfo(raw),
+  };
+}
+
+export function appendDocumentRevision(
+  current: PdiProjectDocumentInfo | undefined,
+  entry: unknown,
+  options?: { updateCurrentRevision?: boolean; lastModifiedAt?: string }
+):
+  | { ok: true; documentInfo: PdiProjectDocumentInfo }
+  | { ok: false; code: string; error: string } {
+  if (!isPlainRecord(entry)) {
+    return { ok: false, code: "INVALID_REVISION_ENTRY", error: "Entrée de révision invalide." };
+  }
+  const revId = typeof entry.revisionId === "string" ? entry.revisionId.trim() : "";
+  if (!revId) {
+    return { ok: false, code: "MISSING_REVISION_ID", error: "revisionId est obligatoire." };
+  }
+  if (typeof entry.revisionNumber !== "string" || !entry.revisionNumber.trim()) {
+    return { ok: false, code: "MISSING_REVISION_NUMBER", error: "revisionNumber est obligatoire." };
+  }
+  if (!isValidDocumentIsoDate(entry.date)) {
+    return { ok: false, code: "INVALID_ISO_DATE", error: "Date de révision ISO invalide." };
+  }
+  const status = normalizeDocumentStatus(entry.status);
+  if (!status) {
+    return { ok: false, code: "INVALID_DOCUMENT_STATUS", error: "Statut de révision invalide." };
+  }
+  const author = normalizeActorRef(entry.author);
+  if (!author) {
+    return { ok: false, code: "MISSING_REVISION_AUTHOR", error: "Auteur de révision invalide ou manquant." };
+  }
+
+  const forbiddenErrors: PdiDocumentInfoValidationIssue[] = [];
+  collectForbiddenKeyIssues(entry, "revision", forbiddenErrors);
+  if (isPlainRecord(entry.author)) {
+    collectForbiddenKeyIssues(entry.author, "revision.author", forbiddenErrors);
+  }
+  if (forbiddenErrors.length > 0) {
+    return { ok: false, code: "FORBIDDEN_SENSITIVE_FIELD", error: forbiddenErrors[0].message };
+  }
+
+  const base = normalizeProjectDocumentInfo(current) ?? createInitialProjectDocumentInfo();
+  const existingRevisions = Array.isArray(base.revisions) ? base.revisions : [];
+  if (existingRevisions.some((r) => r.revisionId === revId)) {
+    return {
+      ok: false,
+      code: "DUPLICATE_REVISION_ID",
+      error: `La révision '${revId}' existe déjà.`,
+    };
+  }
+  if (existingRevisions.length >= PDI_DOCUMENT_INFO_MAX_LENGTHS.maxRevisions) {
+    return {
+      ok: false,
+      code: "TOO_MANY_REVISIONS",
+      error: `Limite maximale de révisions atteinte (${PDI_DOCUMENT_INFO_MAX_LENGTHS.maxRevisions}).`,
+    };
+  }
+
+  const seenIds = new Set(existingRevisions.map((r) => r.revisionId));
+  const normalizedEntry = normalizeDocumentRevisionWithSet(entry, seenIds, existingRevisions.length);
+  if (!normalizedEntry) {
+    return { ok: false, code: "INVALID_REVISION_ENTRY", error: "Impossible de normaliser la révision." };
+  }
+
+  const nextDocInfo: PdiProjectDocumentInfo = {
+    ...base,
+    revisions: [...existingRevisions, normalizedEntry],
+    ...(options?.updateCurrentRevision !== false
+      ? { currentRevision: normalizedEntry.revisionNumber }
+      : {}),
+    ...(options?.lastModifiedAt && isValidDocumentIsoDate(options.lastModifiedAt)
+      ? { lastModifiedAt: options.lastModifiedAt.trim() }
+      : {}),
+  };
+
+  return { ok: true, documentInfo: nextDocInfo };
 }
 
 export function cloneProjectSetup(setup?: Partial<PdiProjectSetup> | null): PdiProjectSetup {
@@ -764,6 +1479,7 @@ export function migrateProjectFileV474(value: unknown, fallbackOwnerUid = ""): I
     unitSystem: _pus,
     projectSetup: _pps,
     demoOrigin: _pdo,
+    documentInfo: _pdi,
     ...extraProjectFields
   } = sourceProject;
 
@@ -804,6 +1520,7 @@ export function migrateProjectFileV474(value: unknown, fallbackOwnerUid = ""): I
 
   const migratedVisualStyle = cloneWorkspaceVisualStyle(sourceWorkspace.workspaceVisualStyle);
   const migratedDemoOrigin = cloneDemoOrigin(sourceProject.demoOrigin);
+  const migratedDocumentInfo = cloneProjectDocumentInfo(sourceProject.documentInfo);
 
   return {
     schemaVersion: "4.7.4",
@@ -820,6 +1537,7 @@ export function migrateProjectFileV474(value: unknown, fallbackOwnerUid = ""): I
       unitSystem: sourceProject.unitSystem === "imperial" ? "imperial" : "metric",
       ...(migratedProjectSetup ? { projectSetup: migratedProjectSetup } : {}),
       ...(migratedDemoOrigin ? { demoOrigin: migratedDemoOrigin } : {}),
+      ...(migratedDocumentInfo ? { documentInfo: migratedDocumentInfo } : {}),
     },
     model: {
       ...extraModelFields,
@@ -860,6 +1578,7 @@ export interface IsoPersistableEditorState {
   unitSystem: UnitSystem;
   projectSetup: PdiProjectSetup;
   demoOrigin?: PdiDemoOrigin;
+  documentInfo?: PdiProjectDocumentInfo;
   lines: PipingLine[];
   nodes: IsoNode[];
   segments: IsoSegment[];
@@ -885,6 +1604,7 @@ export interface IsoPersistableEditorState {
 export function buildProjectFileV474FromState(state: IsoPersistableEditorState): IsoProjectFileV474 {
   const now = state.updatedAt || new Date().toISOString();
   const validDemoOrigin = cloneDemoOrigin(state.demoOrigin);
+  const validDocumentInfo = cloneProjectDocumentInfo(state.documentInfo);
   return {
     schemaVersion: "4.7.4",
     exportedAt: now,
@@ -899,6 +1619,7 @@ export function buildProjectFileV474FromState(state: IsoPersistableEditorState):
       unitSystem: state.unitSystem === "imperial" ? "imperial" : "metric",
       projectSetup: cloneProjectSetup(state.projectSetup),
       ...(validDemoOrigin ? { demoOrigin: validDemoOrigin } : {}),
+      ...(validDocumentInfo ? { documentInfo: validDocumentInfo } : {}),
     },
     model: {
       lines: state.lines.map((l) => ({ ...l })),
@@ -1377,6 +2098,7 @@ export function extractEditorStateFromSnapshot(snapshot: IsoProjectFileV474) {
     unitSystem: (snapshot.project.unitSystem === "imperial" ? "imperial" : "metric") as UnitSystem,
     projectSetup: snapshot.project.projectSetup ? cloneProjectSetup(snapshot.project.projectSetup) : null,
     demoOrigin: cloneDemoOrigin(snapshot.project.demoOrigin) || null,
+    documentInfo: cloneProjectDocumentInfo(snapshot.project.documentInfo) || null,
     lines: snapshot.model.lines.map((l) => ({ ...l })),
     nodes: snapshot.model.nodes.map((n) => ({ ...n })),
     segments: snapshot.model.segments.map((s) => ({ ...s, fittings: Array.isArray(s.fittings) ? s.fittings.map((f) => ({ ...f })) : [] })),
@@ -1446,6 +2168,7 @@ export function buildPersistableEditorStateFromRestored(params: {
       ? cloneProjectSetup(restored.projectSetup)
       : cloneProjectSetup(PDI_DEFAULT_PROJECT_SETUP),
     ...(restored.demoOrigin ? { demoOrigin: { ...restored.demoOrigin } } : {}),
+    ...(restored.documentInfo ? { documentInfo: cloneProjectDocumentInfo(restored.documentInfo) } : {}),
     lines: restored.lines,
     nodes: restored.nodes,
     segments: restored.segments,
@@ -1679,6 +2402,7 @@ export function computeCanonicalModelFingerprint(snapshot: IsoProjectFileV474): 
     createdAt: _created,
     updatedAt: _updated,
     demoOrigin: _demoOrigin,
+    documentInfo: _documentInfo,
     projectSetup: rawSetup,
     ...stableProjectFields
   } = snapshot.project;
@@ -2514,6 +3238,7 @@ function IsometrieModule(props: IsometrieModuleProps) {
   const mountedProjectKeyRef = useRef<string>(activeProjectKey);
   const projectCreatedAtRef = useRef(new Date().toISOString());
   const demoOriginRef = useRef<PdiDemoOrigin | null>(null);
+  const documentInfoRef = useRef<PdiProjectDocumentInfo | null>(null);
 
   // IMPORTANT: aucun P01/P02/P03 par défaut.
   const [nodes,setNodesRaw]=useState<IsoNode[]>([]);
@@ -9300,6 +10025,7 @@ function IsometrieModule(props: IsometrieModuleProps) {
       unitSystem,
       projectSetup,
       demoOrigin: demoOriginRef.current || undefined,
+      documentInfo: documentInfoRef.current || undefined,
       lines,
       nodes,
       segments,
@@ -9351,6 +10077,7 @@ function IsometrieModule(props: IsometrieModuleProps) {
         projectIdRef.current = restored.projectId;
         projectCreatedAtRef.current = restored.createdAt;
         demoOriginRef.current = restored.demoOrigin || null;
+        documentInfoRef.current = restored.documentInfo ? cloneProjectDocumentInfo(restored.documentInfo) || null : null;
         setProjectName(restored.projectName);
         setWilaya(restored.wilaya);
         setPressDesign(restored.pressDesign);
@@ -9429,6 +10156,7 @@ function IsometrieModule(props: IsometrieModuleProps) {
     projectIdRef.current = activeProjectKey;
     projectCreatedAtRef.current = new Date().toISOString();
     demoOriginRef.current = null;
+    documentInfoRef.current = null;
     autosaveBaselineRef.current = null;
     clearSelection();
     setTimeout(() => { historyBusyRef.current = false; }, 0);

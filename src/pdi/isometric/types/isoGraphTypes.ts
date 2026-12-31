@@ -327,6 +327,72 @@ export interface PdiDemoOrigin {
   baseModelFingerprint: string;
 }
 
+export const PDI_DOCUMENT_INFO_SCHEMA_VERSION = "1.0.0" as const;
+
+export const PDI_DOCUMENT_STATUSES = [
+  "Draft",
+  "In Review",
+  "Approved",
+  "Released",
+  "Obsolete",
+] as const;
+
+export type PdiDocumentStatus = (typeof PDI_DOCUMENT_STATUSES)[number];
+
+/**
+ * Référence d'acteur documentaire compatible avec le futur raccordement Supabase (`public.profiles` / `public.project_members`).
+ * Ne contient jamais de données sensibles (email, téléphone, jeton, rôle système, facturation).
+ */
+export interface PdiActorRef {
+  userId?: string;
+  displayNameSnapshot: string;
+  companySnapshot?: string;
+  roleLabel?: string;
+}
+
+export interface PdiDocumentRevision {
+  revisionId: string;
+  revisionNumber: string;
+  date: string;
+  author: PdiActorRef;
+  description: string;
+  status: PdiDocumentStatus;
+  notes?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Informations documentaires du projet (LOT P0-1 R3.1).
+ * Strictement séparées de project.id, project.ownerUid, project.demoOrigin, project.projectSetup et workspace.
+ */
+export interface PdiProjectDocumentInfo {
+  schemaVersion: string;
+  // A. Identification documentaire (ne duplique jamais project.id)
+  projectReference?: string;
+  projectName?: string;
+  description?: string;
+  projectType?: string;
+  clientName?: string;
+  clientCompany?: string;
+  siteName?: string;
+  siteLocation?: string;
+  // B. Responsabilités et acteurs (aucune donnée sensible de profil)
+  author?: PdiActorRef;
+  checker?: PdiActorRef;
+  approver?: PdiActorRef;
+  projectManager?: PdiActorRef;
+  // C. Informations documentaires complémentaires
+  createdAt?: string;
+  lastModifiedAt?: string;
+  documentStatus?: PdiDocumentStatus;
+  currentRevision?: string;
+  notes?: string;
+  // D. Historique des révisions
+  revisions?: PdiDocumentRevision[];
+  // Préservation non destructive des champs inconnus non sensibles
+  [key: string]: unknown;
+}
+
 export interface IsoProjectFileV474 {
   schemaVersion: "4.7.4";
   exportedAt: string;
@@ -343,6 +409,7 @@ export interface IsoProjectFileV474 {
     unitSystem?: "metric" | "imperial";
     projectSetup?: PdiProjectSetup;
     demoOrigin?: PdiDemoOrigin;
+    documentInfo?: PdiProjectDocumentInfo;
     [key: string]: unknown;
   };
   model: {
